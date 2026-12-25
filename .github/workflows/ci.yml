@@ -51,6 +51,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
+      - name: Install ngspice for the transmission line comparison
+        run: sudo apt-get update && sudo apt-get install -y ngspice
       - run: cargo test --workspace
 
   licence:
