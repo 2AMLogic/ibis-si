@@ -8,8 +8,8 @@ the live queue is the issue tracker.
 
 ## Where it stands
 
-A seed skeleton. The licence gate, format, clippy and test jobs run in CI. There
-is no engine code.
+The library simulates lossless links with linear sources and loads. CI runs
+the licence gate, formatting, Clippy and tests including an ngspice comparison.
 
 ## Now
 

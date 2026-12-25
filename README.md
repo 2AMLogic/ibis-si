@@ -2,9 +2,10 @@
 
 A from-scratch, MIT-licensed Rust library and CLI for IBIS buffer models and high-speed channel signal integrity: parse and check `.ibs` files, simulate a driver and receiver through a channel, and report eye openings as bounded JSON.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary with its CI gate, and the Cargo workspace skeleton. There
-is no engine code yet.
+The Rust library now simulates lossless transmission lines with Thévenin
+drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
+includes a runnable JSON example. A report holds up to 1,000,000 voltage
+values across all nodes. Larger requests return an error.
 
 ## Why build this
 
@@ -24,8 +25,14 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 ## Correctness
 
-Every module is tested against cases with known exact answers and checked
-differentially against the IBIS Open Forum's `ibischk` parser and `ngspice` transient runs, both run strictly as external black-box programs, plus closed-form transmission-line reflection results. No oracle source code is shared.
+Link tests check reflection amplitudes, reactive loads, arrival times and
+stored energy. They also compare both ends of a mismatched line against an
+external `ngspice` run. The planned IBIS reader will use the IBIS Open Forum's
+`ibischk` parser as its external reference. No oracle source code is shared.
+
+Run `cargo test --workspace` with `ngspice` on your path to include the
+external link comparison. A missing executable produces a named skip
+locally and a failure in CI.
 
 ## Licence
 
