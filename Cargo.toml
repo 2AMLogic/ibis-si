@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["ibis-si"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/2AMLogic/ibis-si"
+homepage = "https://github.com/2AMLogic/ibis-si"
+authors = ["Two AM Logic, Inc"]
