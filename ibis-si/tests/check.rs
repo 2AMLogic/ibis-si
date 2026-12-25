@@ -253,8 +253,10 @@ fn coverage_requires_the_opposite_rail_even_without_its_table() {
     model.gnd_clamp = Some(table(&[-0.1, 0.1], |_| 0.0));
     let report = check_model(&model);
     let missing = of_kind(&report, FindingKind::MissingReference);
-    assert_eq!(missing.len(), 3);
-    assert!(missing
+    // One for the absent keyword itself, then one per corner that needs it.
+    assert_eq!(missing.len(), 4);
+    assert_eq!(missing[0].subject, Subject::Model);
+    assert!(missing[1..]
         .iter()
         .all(|f| f.subject == Subject::Table(TableKind::GndClamp)));
 
@@ -602,5 +604,107 @@ fn findings_are_capped_counted_and_deterministic() {
     assert_eq!(
         serde_json::to_string(&report).unwrap(),
         serde_json::to_string(&check_model(&model)).unwrap()
+    );
+}
+
+#[test]
+fn slow_reversal_cannot_hide_behind_grid_points() {
+    let mut model = buffer();
+    model.voltage_range = Some(Corners::uniform(1.0));
+    model.pullup = Some(table(&[-1.0, 2.0], |v| -v / R_UP));
+    // Peaks at 0.25 V, then falls by 14.55 pA up to 1 V.
+    model.pulldown = Some(table(&[-1.0, 0.25, 1.0, 2.0], |v| {
+        if v < 0.0 {
+            -1e-3
+        } else if v < 0.5 {
+            1e-3
+        } else {
+            1e-3 - 14.55e-12
+        }
+    }));
+    let coarse = check_model(&model);
+    assert_eq!(of_kind(&coarse, FindingKind::NonMonotonic).len(), 3);
+    // A zero-current clamp leaves the curve alone but splits the fall into
+    // steps below the 1 pA tolerance.
+    let mut grid = vec![-1.0];
+    grid.extend((0..=32).map(|k| 0.25 + 0.75 * f64::from(k) / 32.0));
+    model.gnd_clamp = Some(table(&grid, |_| 0.0));
+    let fine = check_model(&model);
+    assert_eq!(of_kind(&fine, FindingKind::NonMonotonic).len(), 3);
+}
+
+#[test]
+fn dc_level_rejects_conflicting_and_nonfinite_samples() {
+    let fixture = load(0.0);
+    let rows = |currents: [(f64, f64); 4]| {
+        currents
+            .map(|(voltage, current)| IvPoint {
+                voltage,
+                current: Corners::uniform(current),
+            })
+            .to_vec()
+    };
+    let mut points = [(-3.3, -0.132), (0.0, 0.0), (0.0, 0.1), (6.6, 0.264)];
+    let mut model = buffer();
+    for _ in 0..2 {
+        model.pulldown = Some(rows(points));
+        assert_eq!(
+            dc_level(&model, Corner::Typ, DrivenState::Low, &load(3.3)),
+            None
+        );
+        points.swap(1, 2);
+    }
+    for bad in [f64::INFINITY, f64::NAN] {
+        model.pulldown = Some(rows([
+            (-3.3, -0.132),
+            (0.0, bad),
+            (3.3, 0.132),
+            (6.6, 0.264),
+        ]));
+        assert_eq!(
+            dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
+            None
+        );
+    }
+    let mut model = buffer();
+    model.pulldown.as_mut().unwrap()[1].voltage = f64::NAN;
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
+        None
+    );
+}
+
+#[test]
+fn ground_references_are_required_without_a_voltage_range() {
+    let mut model = buffer();
+    model.voltage_range = None;
+    model.pullup_reference = Some(Corners::uniform(3.3));
+    model.power_clamp_reference = Some(Corners::uniform(3.3));
+    model.gnd_clamp_reference = Some(Corners::uniform(0.0));
+    let report = check_model(&model);
+    assert!(!of_kind(&report, FindingKind::MissingReference).is_empty());
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &load(3.3)),
+        None
+    );
+    // A keyword no table uses is still required.
+    model.pulldown_reference = Some(Corners::uniform(0.0));
+    model.gnd_clamp_reference = None;
+    let report = check_model(&model);
+    assert_eq!(report.total_findings, 1, "{report:?}");
+    assert_eq!(report.findings[0].subject, Subject::Model);
+    assert_eq!(report.findings[0].kind, FindingKind::MissingReference);
+}
+
+#[test]
+fn intersection_at_a_table_end_survives_roundoff() {
+    let mut model = buffer();
+    model.voltage_range = Some(Corners::uniform(1.2));
+    model.pulldown = Some(table(&[-1.2, 2.4], |v| if v < 0.0 { 0.030 } else { 0.036 }));
+    let fixture = load(0.3);
+    assert_close(level(&model, Corner::Typ, DrivenState::Low, fixture), -1.2);
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &load(0.3 - 1e-9)),
+        None
     );
 }

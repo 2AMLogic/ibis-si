@@ -1,7 +1,7 @@
 //! Piecewise-linear curves of current into the component against
 //! ground-referenced pad voltage, and their DC load-line solution.
 
-use super::FindingKind;
+use super::{FindingKind, CURRENT_EPS};
 
 /// Pad voltages closer than this are one grid point.
 pub(super) const VOLTAGE_EPS: f64 = 1e-9;
@@ -11,11 +11,20 @@ pub(super) const VOLTAGE_EPS: f64 = 1e-9;
 pub(super) struct Curve(Vec<(f64, f64)>);
 
 impl Curve {
-    /// Sorts by voltage and keeps the first of any coincident points. `None`
-    /// if fewer than two distinct points remain.
+    /// Sorts by voltage and merges coincident points. `None` if coincident
+    /// points disagree on the current, or fewer than two distinct points
+    /// remain.
     pub(super) fn new(mut points: Vec<(f64, f64)>) -> Option<Self> {
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        points.dedup_by(|later, kept| later.0 - kept.0 <= VOLTAGE_EPS);
+        let mut conflict = false;
+        points.dedup_by(|later, kept| {
+            let same = later.0 - kept.0 <= VOLTAGE_EPS;
+            conflict |= same && (later.1 - kept.1).abs() > CURRENT_EPS;
+            same
+        });
+        if conflict {
+            return None;
+        }
         (points.len() >= 2).then_some(Self(points))
     }
 
@@ -93,11 +102,18 @@ impl State {
     pub(super) fn solve(&self, v_source: f64, resistance: f64) -> Result<f64, FindingKind> {
         let grid = self.combined()?;
         let error = |&(v, i): &(f64, f64)| {
-            let value = v + i * resistance - v_source;
-            value
-                .is_finite()
-                .then_some(value)
-                .ok_or(FindingKind::NonFinite)
+            let drop = i * resistance;
+            let value = v + drop - v_source;
+            if !value.is_finite() {
+                return Err(FindingKind::NonFinite);
+            }
+            // A residual within the rounding of its own terms is an
+            // intersection. Scale each term first so the bound cannot overflow.
+            let rounding = [v, drop, v_source]
+                .map(|term| term.abs() * (4.0 * f64::EPSILON))
+                .iter()
+                .sum::<f64>();
+            Ok(if value.abs() <= rounding { 0.0 } else { value })
         };
         let mut roots: Vec<f64> = Vec::new();
         for pair in grid.windows(2) {

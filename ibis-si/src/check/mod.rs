@@ -13,14 +13,19 @@
 //!
 //! | Table           | Pad voltage              | Reference if the keyword is absent |
 //! |-----------------|--------------------------|------------------------------------|
-//! | `[Pulldown]`    | `V_pad = V_ref + V_table`| 0 V                                |
-//! | `[GND Clamp]`   | `V_pad = V_ref + V_table`| 0 V                                |
+//! | `[Pulldown]`    | `V_pad = V_ref + V_table`| 0 V with `[Voltage Range]`         |
+//! | `[GND Clamp]`   | `V_pad = V_ref + V_table`| 0 V with `[Voltage Range]`         |
 //! | `[Pullup]`      | `V_pad = V_ref - V_table`| `[Voltage Range]`                  |
 //! | `[POWER Clamp]` | `V_pad = V_ref - V_table`| `[Voltage Range]`                  |
 //!
 //! `V_ref` is taken from the column of the corner being checked. For ECL,
 //! both output tables use `V_pad = Vcc - V_table` with the same Vcc from
 //! `[Pullup Reference]` or `[Voltage Range]`. The clamps keep their own rails.
+//!
+//! Without `[Voltage Range]`, section 6.1 requires all four reference
+//! keywords. A table whose reference is absent cannot be placed at the pad, so
+//! nothing that depends on it is computed. An absent keyword is also reported
+//! once against [`Subject::Model`].
 //!
 //! # Driven states and monotonicity
 //!
@@ -32,11 +37,14 @@
 //!
 //! The *combined grid* of a state is the ascending union of the pad voltages
 //! of its tables, limited to the output table's range (never extrapolated).
-//! Outside its own table a clamp holds its end current. The first current
-//! change larger than 1 pA sets the direction. Either direction is valid.
+//! Outside its own table a clamp holds its end current. The first departure
+//! of more than 1 pA from the starting current sets the direction. Either
+//! direction is valid. A reversal is a departure of more than 1 pA back from
+//! the furthest current reached so far, however many grid steps it takes, and
+//! is reported once until the current regains that extremum.
 //! [`Finding::index`] of a [`FindingKind::NonMonotonic`] is the zero-based
-//! position **in the combined grid** of a point that steps against that
-//! direction.
+//! position **in the combined grid** of the first point beyond the tolerance,
+//! and `limit` is the extremum.
 //!
 //! All other table findings give the zero-based row **of the source table**.
 //!
@@ -63,7 +71,9 @@
 //! column's curve, so the current is interpolated between its numeric
 //! neighbours. The specification requires numbers in the first and last rows:
 //! an `NA` there is reported as [`FindingKind::MissingEndpoint`], and the
-//! curve covers only the numeric rows. A min or max column that is entirely
+//! curve covers only the numeric rows. A column with a non-finite voltage or
+//! current, or with different currents at one voltage, has no curve. A min or
+//! max column that is entirely
 //! `NA` is recorded in [`Report::skipped`], with everything that depends on
 //! it; typ is not substituted. An `NA` min or max voltage reference likewise
 //! skips what depends on it. `NA` in `V_fixture_min` or `V_fixture_max` means
@@ -97,7 +107,7 @@ pub const MAX_FINDINGS: usize = 100;
 /// or the ECL output table span.
 pub const WAVEFORM_TOLERANCE_FRACTION: f64 = 0.02;
 
-/// Ignore current steps of this magnitude or less when checking direction.
+/// Current differences of this magnitude or less are ignored.
 const CURRENT_EPS: f64 = 1e-12;
 
 /// Required span of ECL output tables below the pullup reference.
@@ -141,8 +151,12 @@ impl TableKind {
     fn keyword(self, model: &Model) -> Option<Corners> {
         match self {
             TableKind::Pulldown if model.ecl => model.pullup_reference.or(model.voltage_range),
-            TableKind::Pulldown => Some(model.pulldown_reference.unwrap_or(ZERO)),
-            TableKind::GndClamp => Some(model.gnd_clamp_reference.unwrap_or(ZERO)),
+            TableKind::Pulldown => model
+                .pulldown_reference
+                .or(model.voltage_range.map(|_| ZERO)),
+            TableKind::GndClamp => model
+                .gnd_clamp_reference
+                .or(model.voltage_range.map(|_| ZERO)),
             TableKind::Pullup => model.pullup_reference.or(model.voltage_range),
             TableKind::PowerClamp => model.power_clamp_reference.or(model.voltage_range),
         }
@@ -215,8 +229,8 @@ pub enum FindingKind {
     CoverageLow,
     /// Table ends at `measured` pad volts, below the required `limit`.
     CoverageHigh,
-    /// Combined current `measured` steps against the established direction
-    /// from the previous point's `limit`.
+    /// Combined current `measured` has turned back against the established
+    /// direction from the extremum `limit`.
     NonMonotonic,
     /// `R_fixture` is not positive, `R_dut` is negative, or a fixture value is
     /// not finite.
@@ -296,11 +310,21 @@ impl Report {
     }
 }
 
-/// Uncapped results while checking.
+/// The reported prefix of the sorted results, and the totals, while checking.
 struct Checker<'a> {
     model: &'a Model,
-    findings: Vec<Finding>,
-    skipped: Vec<Skip>,
+    report: Report,
+}
+
+/// Inserts after all entries of equal or lower key, keeping at most
+/// [`MAX_FINDINGS`].
+fn insert_capped<T, K: Ord>(list: &mut Vec<T>, item: T, key: impl Fn(&T) -> K) {
+    let new = key(&item);
+    let at = list.partition_point(|old| key(old) <= new);
+    if at < MAX_FINDINGS {
+        list.truncate(MAX_FINDINGS - 1);
+        list.insert(at, item);
+    }
 }
 
 impl Checker<'_> {
@@ -312,7 +336,7 @@ impl Checker<'_> {
         index: Option<usize>,
         values: (Option<f64>, Option<f64>),
     ) {
-        self.findings.push(Finding {
+        self.add(Finding {
             model: self.model.name.clone(),
             corner,
             subject,
@@ -324,12 +348,23 @@ impl Checker<'_> {
         });
     }
 
+    fn add(&mut self, finding: Finding) {
+        self.report.total_findings += 1;
+        insert_capped(&mut self.report.findings, finding, |f| {
+            (f.corner, f.subject, f.kind)
+        });
+    }
+
     fn skip(&mut self, corner: Option<Corner>, subject: Subject, reason: SkipReason) {
-        self.skipped.push(Skip {
+        self.report.total_skipped += 1;
+        let skip = Skip {
             model: self.model.name.clone(),
             corner,
             subject,
             reason,
+        };
+        insert_capped(&mut self.report.skipped, skip, |s| {
+            (s.corner, s.subject, s.reason)
         });
     }
 
@@ -420,18 +455,21 @@ impl Checker<'_> {
                 self.finding(at, subject, kind, Some(i), (None, None));
             }
         }
+        // A bad sample is not interpolated across the way an `NA` is.
+        let mut usable = true;
         for (i, point) in table.iter().enumerate() {
             if point.current.get(corner).is_some_and(|c| !c.is_finite()) {
                 self.finding(at, subject, FindingKind::NonFinite, Some(i), (None, None));
+                usable = false;
             }
         }
         let reference = reference?;
+        if !usable || table.iter().any(|p| !p.voltage.is_finite()) {
+            self.skip(at, subject, SkipReason::UnusableTable);
+            return None;
+        }
         let mut points = Vec::new();
-        for (i, point) in table
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.voltage.is_finite())
-        {
+        for (i, point) in table.iter().enumerate() {
             let pad = kind.pad_voltage(model, reference, point.voltage);
             if !pad.is_finite() {
                 self.finding(at, subject, FindingKind::NonFinite, Some(i), (None, None));
@@ -535,17 +573,32 @@ impl Checker<'_> {
                 return;
             }
         };
+        let Some(&(_, first)) = grid.first() else {
+            return;
+        };
+        // `extremum` is the furthest current reached once a direction is set,
+        // and the starting current before that.
+        let mut extremum = first;
         let mut direction = None;
-        for (i, pair) in grid.windows(2).enumerate() {
-            let step = pair[1].1 - pair[0].1;
-            if step.abs() <= CURRENT_EPS {
+        let mut reversed = false;
+        for (i, &(_, current)) in grid.iter().enumerate().skip(1) {
+            let change = current - extremum;
+            let Some(increasing) = direction else {
+                if change.abs() > CURRENT_EPS {
+                    direction = Some(change > 0.0);
+                    extremum = current;
+                }
                 continue;
-            }
-            let increasing = step > 0.0;
-            if *direction.get_or_insert(increasing) != increasing {
-                let values = (Some(pair[1].1), Some(pair[0].1));
+            };
+            let advance = if increasing { change } else { -change };
+            if advance >= 0.0 {
+                extremum = current;
+                reversed = false;
+            } else if advance < -CURRENT_EPS && !reversed {
+                reversed = true;
+                let values = (Some(current), Some(extremum));
                 let kind = FindingKind::NonMonotonic;
-                self.finding(Some(corner), subject, kind, Some(i + 1), values);
+                self.finding(Some(corner), subject, kind, Some(i), values);
             }
         }
     }
@@ -636,11 +689,16 @@ impl Checker<'_> {
             match source.level(state) {
                 Ok(level) => {
                     if (measured - level).abs() > tolerance {
-                        let values = (Some(measured), Some(level));
-                        self.finding(at, subject, mismatch, Some(index), values);
-                        if let Some(finding) = self.findings.last_mut() {
-                            finding.tolerance = Some(tolerance);
-                        }
+                        self.add(Finding {
+                            model: self.model.name.clone(),
+                            corner: at,
+                            subject,
+                            kind: mismatch,
+                            index: Some(index),
+                            measured: Some(measured),
+                            limit: Some(level),
+                            tolerance: Some(tolerance),
+                        });
                     }
                 }
                 Err(kind) => {
@@ -769,8 +827,7 @@ pub fn dc_level(
     }
     let mut checker = Checker {
         model,
-        findings: Vec::new(),
-        skipped: Vec::new(),
+        report: Report::default(),
     };
     let device = match state {
         DrivenState::High => Some(TableKind::Pullup),
@@ -797,8 +854,7 @@ pub fn dc_level(
 pub fn check_model(model: &Model) -> Report {
     let mut checker = Checker {
         model,
-        findings: Vec::new(),
-        skipped: Vec::new(),
+        report: Report::default(),
     };
     for kind in TableKind::ALL {
         if let Some(table) = kind.table(model) {
@@ -815,26 +871,20 @@ pub fn check_model(model: &Model) -> Report {
     }
     if TableKind::ALL.iter().all(|k| k.table(model).is_none()) {
         checker.skip(None, Subject::Model, SkipReason::NoTables);
+    } else if model.voltage_range.is_none()
+        && [
+            model.pullup_reference,
+            model.pulldown_reference,
+            model.power_clamp_reference,
+            model.gnd_clamp_reference,
+        ]
+        .contains(&None)
+    {
+        let kind = FindingKind::MissingReference;
+        checker.finding(None, Subject::Model, kind, None, (None, None));
     }
     for corner in Corner::ALL {
         checker.corner(corner);
     }
-
-    let Checker {
-        mut findings,
-        mut skipped,
-        ..
-    } = checker;
-    findings.sort_by_key(|f| (f.corner, f.subject, f.kind));
-    skipped.sort_by_key(|s| (s.corner, s.subject, s.reason));
-    let total_findings = findings.len();
-    let total_skipped = skipped.len();
-    findings.truncate(MAX_FINDINGS);
-    skipped.truncate(MAX_FINDINGS);
-    Report {
-        findings,
-        total_findings,
-        skipped,
-        total_skipped,
-    }
+    checker.report
 }
