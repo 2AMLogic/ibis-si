@@ -2,9 +2,10 @@
 
 A from-scratch, MIT-licensed Rust library and CLI for IBIS buffer models and high-speed channel signal integrity: parse and check `.ibs` files, simulate a driver and receiver through a channel, and report eye openings as bounded JSON.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary with its CI gate, and the Cargo workspace skeleton. There
-is no engine code yet.
+**Status: early.** The one working part is a library checker for a buffer's I-V
+and V-T tables, built in memory (`ibis_si::check`): voltage coverage, voltage
+ordering, monotonicity of each driven state, and agreement of waveform end
+levels with the I-V tables. There is no `.ibs` parser, simulator or CLI yet.
 
 ## Why build this
 

@@ -1,0 +1,725 @@
+//! Semantic checks of a buffer's I-V and V-T tables.
+//!
+//! Implemented from the IBIS Open Forum's *I/O Buffer Information
+//! Specification*, Version 7.2: section 6.1 (`[Voltage Range]`, the
+//! `[... Reference]` keywords, the four I-V table keywords and their
+//! "Monotonicity Requirements", `[Rising Waveform]`, `[Falling Waveform]`)
+//! and section 9, Table 17 "Voltage Ranges".
+//!
+//! # One voltage convention
+//!
+//! Every table is converted to the ground-referenced pad voltage `V_pad`,
+//! keeping current positive into the component:
+//!
+//! | Table           | Pad voltage              | Reference if the keyword is absent |
+//! |-----------------|--------------------------|------------------------------------|
+//! | `[Pulldown]`    | `V_pad = V_ref + V_table`| 0 V                                |
+//! | `[GND Clamp]`   | `V_pad = V_ref + V_table`| 0 V                                |
+//! | `[Pullup]`      | `V_pad = V_ref - V_table`| `[Voltage Range]`                  |
+//! | `[POWER Clamp]` | `V_pad = V_ref - V_table`| `[Voltage Range]`                  |
+//!
+//! `V_ref` is taken from the column of the corner being checked.
+//!
+//! # Driven states and monotonicity
+//!
+//! The high state is `[Pullup]` plus both clamps and the low state is
+//! `[Pulldown]` plus both clamps. An absent clamp carries no current. A side
+//! with no output table (open drain, open source) is the clamps alone when a
+//! waveform needs its level; a model with neither output table is checked as
+//! the clamps-only [`DrivenState::Off`].
+//!
+//! The *combined grid* of a state is the ascending union of the pad voltages
+//! of its tables, limited to the output table's range (never extrapolated).
+//! Outside its own table a clamp holds its end current. Current into the
+//! component must not fall as `V_pad` rises. The specification also admits
+//! curves that only fall, but a passive buffer's combined curve cannot, so
+//! those are reported. [`Finding::index`] of a
+//! [`FindingKind::NonMonotonic`] is the zero-based position **in the combined
+//! grid** (not in any source table) of the point whose current is below that
+//! of the point before it.
+//!
+//! All other table findings give the zero-based row **of the source table**.
+//!
+//! # Voltage coverage
+//!
+//! Section 9, Table 17 gives the range each table must span, here in pad
+//! volts with `S` the difference of the supply-side and ground-side
+//! references (`G`, `P`):
+//!
+//! | Table           | Lowest     | Highest    | `G`, `P`                |
+//! |-----------------|------------|------------|-------------------------|
+//! | `[Pulldown]`    | `G - S`    | `P + S`    | pulldown, pullup        |
+//! | `[Pullup]`      | `G - S`    | `P + S`    | pulldown, pullup        |
+//! | `[GND Clamp]`   | `G - S`    | `G + S`    | GND clamp, POWER clamp  |
+//! | `[POWER Clamp]` | `P`        | `P + S`    | GND clamp, POWER clamp  |
+//!
+//! For ECL models the two output tables need only span `P - 2.2 V` to `P`.
+//!
+//! # `NA` and missing data
+//!
+//! An `NA` current is never read as zero. The row is left out of that
+//! column's curve, so the current is interpolated between its numeric
+//! neighbours. The specification requires numbers in the first and last rows:
+//! an `NA` there is reported as [`FindingKind::MissingEndpoint`], and the
+//! curve covers only the numeric rows. A min or max column that is entirely
+//! `NA` is recorded in [`Report::skipped`], with everything that depends on
+//! it; typ is not substituted. An `NA` min or max voltage reference likewise
+//! skips what depends on it. `NA` in `V_fixture_min` or `V_fixture_max` means
+//! `V_fixture`, as the specification states.
+//!
+//! # DC levels of waveforms
+//!
+//! At DC capacitances are open and inductances short, so the fixture is
+//! `V_fixture` behind `R_fixture`, and the die sits `R_dut` further in:
+//! `I(V_die) = (V_fixture - V_die) / (R_fixture + R_dut)`. The waveform is
+//! measured between the two resistances, at `V_fixture - I * R_fixture`.
+//! A rising waveform must start at the low level and end at the high level; a
+//! falling one the reverse. The allowed error is
+//! [`WAVEFORM_TOLERANCE_FRACTION`] of the output supply span
+//! (pullup reference minus pulldown reference) of that corner.
+
+mod curve;
+
+use crate::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform};
+use curve::{Curve, Solution, State, VOLTAGE_EPS};
+use serde::Serialize;
+
+/// Most entries kept in [`Report::findings`], and in [`Report::skipped`].
+pub const MAX_FINDINGS: usize = 100;
+
+/// Allowed waveform-to-I-V disagreement, as a fraction of the supply span.
+pub const WAVEFORM_TOLERANCE_FRACTION: f64 = 0.02;
+
+/// A current step downwards smaller than this is rounding, not a finding.
+const CURRENT_EPS: f64 = 1e-12;
+
+/// Required span of ECL output tables below the pullup reference.
+const ECL_SPAN: f64 = 2.2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableKind {
+    Pulldown,
+    Pullup,
+    GndClamp,
+    PowerClamp,
+}
+
+impl TableKind {
+    const ALL: [TableKind; 4] = [
+        TableKind::Pulldown,
+        TableKind::Pullup,
+        TableKind::GndClamp,
+        TableKind::PowerClamp,
+    ];
+
+    fn supply_relative(self) -> bool {
+        matches!(self, TableKind::Pullup | TableKind::PowerClamp)
+    }
+
+    fn table(self, model: &Model) -> Option<&[IvPoint]> {
+        match self {
+            TableKind::Pulldown => model.pulldown.as_deref(),
+            TableKind::Pullup => model.pullup.as_deref(),
+            TableKind::GndClamp => model.gnd_clamp.as_deref(),
+            TableKind::PowerClamp => model.power_clamp.as_deref(),
+        }
+    }
+
+    /// The reference keyword in force, or `None` if there is none.
+    fn keyword(self, model: &Model) -> Option<Corners> {
+        match self {
+            TableKind::Pulldown => Some(model.pulldown_reference.unwrap_or(ZERO)),
+            TableKind::GndClamp => Some(model.gnd_clamp_reference.unwrap_or(ZERO)),
+            TableKind::Pullup => model.pullup_reference.or(model.voltage_range),
+            TableKind::PowerClamp => model.power_clamp_reference.or(model.voltage_range),
+        }
+    }
+
+    fn reference(self, model: &Model, corner: Corner) -> Option<f64> {
+        finite(self.keyword(model)?.get(corner))
+    }
+}
+
+const ZERO: Corners = Corners {
+    typ: Some(0.0),
+    min: Some(0.0),
+    max: Some(0.0),
+};
+
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrivenState {
+    High,
+    Low,
+    /// Clamps only.
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    Rising,
+    Falling,
+}
+
+/// What a finding or skip is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    Model,
+    Table(TableKind),
+    State(DrivenState),
+    /// `number` is the zero-based position among the waveforms of that edge.
+    Waveform {
+        edge: Edge,
+        number: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    /// A table has fewer than two usable rows. `measured` rows, `limit` 2.
+    TooFewPoints,
+    /// A voltage or current is infinite or not a number.
+    NonFinite,
+    /// `measured` voltage repeats an earlier row's.
+    DuplicateVoltage,
+    /// `measured` voltage runs against the table's direction after `limit`.
+    OutOfOrder,
+    /// First or last current of a column is `NA`.
+    MissingEndpoint,
+    /// A required voltage reference is absent.
+    MissingReference,
+    /// Supply-side reference is not above the ground side. `measured` span.
+    BadReference,
+    /// Table starts at `measured` pad volts, above the required `limit`.
+    CoverageLow,
+    /// Table ends at `measured` pad volts, below the required `limit`.
+    CoverageHigh,
+    /// Combined current `measured` is below the previous point's `limit`.
+    NonMonotonic,
+    /// `R_fixture` is not positive, `R_dut` is negative, or a fixture value is
+    /// not finite.
+    BadFixture,
+    /// The fixture's load line does not meet the curve inside the output
+    /// table. `measured` is the source voltage.
+    NoDcSolution,
+    /// The load line meets a non-monotonic curve more than once.
+    AmbiguousDcSolution,
+    /// First or last value of a waveform column is missing.
+    MissingWaveformEndpoint,
+    /// Waveform starts at `measured`; the I-V tables give `limit`.
+    StartMismatch,
+    /// Waveform ends at `measured`; the I-V tables give `limit`.
+    EndMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Finding {
+    pub model: String,
+    /// `None` when the finding concerns all columns, such as a voltage row.
+    pub corner: Option<Corner>,
+    pub subject: Subject,
+    pub kind: FindingKind,
+    /// See the module documentation for what the index counts.
+    pub index: Option<usize>,
+    pub measured: Option<f64>,
+    pub limit: Option<f64>,
+    /// Allowed `|measured - limit|`, for waveform mismatches.
+    pub tolerance: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The model has no I-V table.
+    NoTables,
+    /// No output table drives this state.
+    NotDriven,
+    /// The corner's column is entirely `NA`.
+    ColumnNotAvailable,
+    /// The corner's voltage reference is `NA`.
+    ReferenceNotAvailable,
+    /// A needed table is unusable; see the findings or other skips.
+    UnusableTable,
+    /// The waveform column is entirely `NA`.
+    WaveformNotAvailable,
+}
+
+/// A check that did not run.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Skip {
+    pub model: String,
+    pub corner: Option<Corner>,
+    pub subject: Subject,
+    pub reason: SkipReason,
+}
+
+/// Result of [`check_model`]. Both lists are sorted by corner (all-column
+/// entries first), then subject, then kind or reason, and then keep the order
+/// of discovery; each holds at most [`MAX_FINDINGS`] entries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+    /// Number of findings, including any beyond the cap.
+    pub total_findings: usize,
+    pub skipped: Vec<Skip>,
+    /// Number of skips, including any beyond the cap.
+    pub total_skipped: usize,
+}
+
+impl Report {
+    /// True when every check ran and none found anything.
+    pub fn is_clean(&self) -> bool {
+        self.total_findings == 0 && self.total_skipped == 0
+    }
+}
+
+/// Uncapped results while checking.
+struct Checker<'a> {
+    model: &'a Model,
+    findings: Vec<Finding>,
+    skipped: Vec<Skip>,
+}
+
+impl Checker<'_> {
+    fn finding(
+        &mut self,
+        corner: Option<Corner>,
+        subject: Subject,
+        kind: FindingKind,
+        index: Option<usize>,
+        values: (Option<f64>, Option<f64>),
+    ) {
+        self.findings.push(Finding {
+            model: self.model.name.clone(),
+            corner,
+            subject,
+            kind,
+            index,
+            measured: values.0,
+            limit: values.1,
+            tolerance: None,
+        });
+    }
+
+    fn skip(&mut self, corner: Option<Corner>, subject: Subject, reason: SkipReason) {
+        self.skipped.push(Skip {
+            model: self.model.name.clone(),
+            corner,
+            subject,
+            reason,
+        });
+    }
+
+    /// Checks that do not depend on a corner: row count and the voltage column.
+    fn voltages(&mut self, kind: TableKind, table: &[IvPoint]) {
+        let subject = Subject::Table(kind);
+        let mut rows: Vec<(usize, f64)> = Vec::new();
+        for (i, point) in table.iter().enumerate() {
+            if point.voltage.is_finite() {
+                rows.push((i, point.voltage));
+            } else {
+                self.finding(None, subject, FindingKind::NonFinite, Some(i), (None, None));
+            }
+        }
+        if rows.len() < 2 {
+            let count = Some(rows.len() as f64);
+            self.finding(
+                None,
+                subject,
+                FindingKind::TooFewPoints,
+                None,
+                (count, Some(2.0)),
+            );
+            return;
+        }
+        // A table may be listed in either direction; its ends say which.
+        let descending = rows[rows.len() - 1].1 < rows[0].1;
+        for pair in rows.windows(2) {
+            let ((_, previous), (i, v)) = (pair[0], pair[1]);
+            if v != previous && (v < previous) != descending {
+                let values = (Some(v), Some(previous));
+                self.finding(None, subject, FindingKind::OutOfOrder, Some(i), values);
+            }
+        }
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for pair in rows.windows(2) {
+            if pair[1].1 - pair[0].1 <= VOLTAGE_EPS {
+                let values = (Some(pair[1].1), Some(pair[0].1));
+                let index = Some(pair[1].0);
+                self.finding(None, subject, FindingKind::DuplicateVoltage, index, values);
+            }
+        }
+    }
+
+    /// One column of one table as a pad-voltage curve.
+    fn curve(&mut self, kind: TableKind, corner: Corner) -> Option<Curve> {
+        let model = self.model;
+        let table = kind.table(model)?;
+        let subject = Subject::Table(kind);
+        let at = Some(corner);
+        // Unusable for every corner; already reported by `voltages`.
+        if table.iter().filter(|p| p.voltage.is_finite()).count() < 2 {
+            self.skip(at, subject, SkipReason::UnusableTable);
+            return None;
+        }
+        if corner != Corner::Typ && table.iter().all(|p| p.current.get(corner).is_none()) {
+            self.skip(at, subject, SkipReason::ColumnNotAvailable);
+            return None;
+        }
+        for i in [0, table.len() - 1] {
+            if table[i].current.get(corner).is_none() {
+                let kind = FindingKind::MissingEndpoint;
+                self.finding(at, subject, kind, Some(i), (None, None));
+            }
+        }
+        for (i, point) in table.iter().enumerate() {
+            if point.current.get(corner).is_some_and(|c| !c.is_finite()) {
+                self.finding(at, subject, FindingKind::NonFinite, Some(i), (None, None));
+            }
+        }
+        let Some(reference) = kind.reference(model, corner) else {
+            let na = corner != Corner::Typ && kind.keyword(model).is_some_and(|k| k.typ.is_some());
+            if na {
+                self.skip(at, subject, SkipReason::ReferenceNotAvailable);
+            } else {
+                let kind = FindingKind::MissingReference;
+                self.finding(at, subject, kind, None, (None, None));
+            }
+            return None;
+        };
+        let sign = if kind.supply_relative() { -1.0 } else { 1.0 };
+        let points = table
+            .iter()
+            .filter(|p| p.voltage.is_finite())
+            .filter_map(|p| Some((reference + sign * p.voltage, finite(p.current.get(corner))?)))
+            .collect();
+        let curve = Curve::new(points);
+        if curve.is_none() {
+            self.skip(at, subject, SkipReason::UnusableTable);
+        }
+        curve
+    }
+
+    /// Table 17 of section 9, applied to the voltage column.
+    fn coverage(&mut self, kind: TableKind, corner: Corner) {
+        let model = self.model;
+        let Some(table) = kind.table(model) else {
+            return;
+        };
+        let output = matches!(kind, TableKind::Pulldown | TableKind::Pullup);
+        let (low_side, high_side) = if output {
+            (TableKind::Pulldown, TableKind::Pullup)
+        } else {
+            (TableKind::GndClamp, TableKind::PowerClamp)
+        };
+        // A missing reference is reported or skipped by `curve`.
+        let (Some(own), Some(g), Some(p)) = (
+            kind.reference(model, corner),
+            low_side.reference(model, corner),
+            high_side.reference(model, corner),
+        ) else {
+            return;
+        };
+        let span = p - g;
+        let subject = Subject::Table(kind);
+        if span <= 0.0 {
+            let values = (Some(span), Some(0.0));
+            let kind = FindingKind::BadReference;
+            self.finding(Some(corner), subject, kind, None, values);
+            return;
+        }
+        let (need_low, need_high) = match kind {
+            TableKind::Pulldown | TableKind::Pullup if model.ecl => (p - ECL_SPAN, p),
+            TableKind::Pulldown | TableKind::Pullup => (g - span, p + span),
+            TableKind::GndClamp => (g - span, g + span),
+            TableKind::PowerClamp => (p, p + span),
+        };
+        let sign = if kind.supply_relative() { -1.0 } else { 1.0 };
+        let pads = table
+            .iter()
+            .filter(|row| row.voltage.is_finite())
+            .map(|row| own + sign * row.voltage);
+        let low = pads.clone().fold(f64::INFINITY, f64::min);
+        let high = pads.fold(f64::NEG_INFINITY, f64::max);
+        if !low.is_finite() {
+            return;
+        }
+        if low > need_low + VOLTAGE_EPS {
+            let values = (Some(low), Some(need_low));
+            let kind = FindingKind::CoverageLow;
+            self.finding(Some(corner), subject, kind, None, values);
+        }
+        if high < need_high - VOLTAGE_EPS {
+            let values = (Some(high), Some(need_high));
+            let kind = FindingKind::CoverageHigh;
+            self.finding(Some(corner), subject, kind, None, values);
+        }
+    }
+
+    fn monotonicity(&mut self, corner: Corner, name: DrivenState, state: &State) {
+        let grid = state.combined();
+        for (i, pair) in grid.windows(2).enumerate() {
+            if pair[1].1 < pair[0].1 - CURRENT_EPS {
+                let values = (Some(pair[1].1), Some(pair[0].1));
+                let kind = FindingKind::NonMonotonic;
+                let subject = Subject::State(name);
+                self.finding(Some(corner), subject, kind, Some(i + 1), values);
+            }
+        }
+    }
+
+    fn waveform(
+        &mut self,
+        corner: Corner,
+        edge: Edge,
+        number: usize,
+        waveform: &Waveform,
+        high: Option<&State>,
+        low: Option<&State>,
+    ) {
+        let subject = Subject::Waveform { edge, number };
+        let at = Some(corner);
+        let column: Vec<Option<f64>> = waveform
+            .points
+            .iter()
+            .map(|p| p.voltage.get(corner))
+            .collect();
+        if column.len() >= 2 && corner != Corner::Typ && column.iter().all(Option::is_none) {
+            self.skip(at, subject, SkipReason::WaveformNotAvailable);
+            return;
+        }
+        if column.len() < 2 {
+            let values = (Some(column.len() as f64), Some(2.0));
+            self.finding(at, subject, FindingKind::TooFewPoints, None, values);
+            return;
+        }
+        let Some(source) = Source::new(&waveform.fixture, corner) else {
+            self.finding(at, subject, FindingKind::BadFixture, None, (None, None));
+            return;
+        };
+        if self.model.pulldown.is_none() && self.model.pullup.is_none() {
+            self.skip(at, subject, SkipReason::NotDriven);
+            return;
+        }
+        let span = TableKind::Pullup
+            .reference(self.model, corner)
+            .zip(TableKind::Pulldown.reference(self.model, corner))
+            .map(|(p, g)| (p - g).abs());
+        let (Some(span), Some(high), Some(low)) = (span, high, low) else {
+            self.skip(at, subject, SkipReason::UnusableTable);
+            return;
+        };
+        let tolerance = WAVEFORM_TOLERANCE_FRACTION * span;
+        let (start, end) = match edge {
+            Edge::Rising => (low, high),
+            Edge::Falling => (high, low),
+        };
+        let last = column.len() - 1;
+        for (index, state, mismatch) in [
+            (0, start, FindingKind::StartMismatch),
+            (last, end, FindingKind::EndMismatch),
+        ] {
+            let Some(measured) = finite(column[index]) else {
+                let kind = FindingKind::MissingWaveformEndpoint;
+                self.finding(at, subject, kind, Some(index), (None, None));
+                continue;
+            };
+            match source.level(state) {
+                Ok(level) => {
+                    if (measured - level).abs() > tolerance {
+                        let values = (Some(measured), Some(level));
+                        self.finding(at, subject, mismatch, Some(index), values);
+                        if let Some(finding) = self.findings.last_mut() {
+                            finding.tolerance = Some(tolerance);
+                        }
+                    }
+                }
+                Err(kind) => {
+                    let values = (Some(source.voltage), None);
+                    self.finding(at, subject, kind, Some(index), values);
+                }
+            }
+        }
+    }
+
+    fn corner(&mut self, corner: Corner) {
+        let [pulldown, pullup, gnd, power] = TableKind::ALL.map(|kind| {
+            self.coverage(kind, corner);
+            self.curve(kind, corner)
+        });
+        let model = self.model;
+        // A clamp that exists but cannot be used makes every level unknown.
+        let clamps_usable = (model.gnd_clamp.is_none() || gnd.is_some())
+            && (model.power_clamp.is_none() || power.is_some());
+        let clamps: Vec<Curve> = [gnd, power].into_iter().flatten().collect();
+        let has_output = model.pulldown.is_some() || model.pullup.is_some();
+        let has_tables = TableKind::ALL.iter().any(|k| k.table(model).is_some());
+
+        let state = |present: bool, device: Option<Curve>| {
+            let usable = clamps_usable && has_output && (!present || device.is_some());
+            usable.then(|| State {
+                device,
+                clamps: clamps.clone(),
+            })
+        };
+        let high = state(model.pullup.is_some(), pullup);
+        let low = state(model.pulldown.is_some(), pulldown);
+
+        for (name, present, state) in [
+            (DrivenState::High, model.pullup.is_some(), &high),
+            (DrivenState::Low, model.pulldown.is_some(), &low),
+        ] {
+            let subject = Subject::State(name);
+            match state {
+                _ if !present => {
+                    if has_tables {
+                        self.skip(Some(corner), subject, SkipReason::NotDriven);
+                    }
+                }
+                Some(state) => self.monotonicity(corner, name, state),
+                None => self.skip(Some(corner), subject, SkipReason::UnusableTable),
+            }
+        }
+        if !has_output && has_tables {
+            if clamps_usable {
+                let off = State {
+                    device: None,
+                    clamps: clamps.clone(),
+                };
+                self.monotonicity(corner, DrivenState::Off, &off);
+            } else {
+                let subject = Subject::State(DrivenState::Off);
+                self.skip(Some(corner), subject, SkipReason::UnusableTable);
+            }
+        }
+
+        for (edge, waveforms) in [
+            (Edge::Rising, &model.rising),
+            (Edge::Falling, &model.falling),
+        ] {
+            for (number, waveform) in waveforms.iter().enumerate() {
+                self.waveform(corner, edge, number, waveform, high.as_ref(), low.as_ref());
+            }
+        }
+    }
+}
+
+/// The Thevenin equivalent of a fixture at DC.
+struct Source {
+    voltage: f64,
+    r_fixture: f64,
+    r_total: f64,
+}
+
+impl Source {
+    fn new(fixture: &Fixture, corner: Corner) -> Option<Self> {
+        let voltage = match corner {
+            Corner::Typ => None,
+            Corner::Min => fixture.v_fixture_min,
+            Corner::Max => fixture.v_fixture_max,
+        }
+        .unwrap_or(fixture.v_fixture);
+        let r_dut = fixture.r_dut.unwrap_or(0.0);
+        let r_total = fixture.r_fixture + r_dut;
+        let valid =
+            voltage.is_finite() && fixture.r_fixture > 0.0 && r_dut >= 0.0 && r_total.is_finite();
+        valid.then_some(Self {
+            voltage,
+            r_fixture: fixture.r_fixture,
+            r_total,
+        })
+    }
+
+    /// Voltage at the measurement node with the buffer in `state`.
+    fn level(&self, state: &State) -> Result<f64, FindingKind> {
+        match state.solve(self.voltage, self.r_total) {
+            Solution::One(die) => {
+                let current = (self.voltage - die) / self.r_total;
+                Ok(self.voltage - current * self.r_fixture)
+            }
+            Solution::None => Err(FindingKind::NoDcSolution),
+            Solution::Several => Err(FindingKind::AmbiguousDcSolution),
+        }
+    }
+}
+
+/// The DC level at the measurement node of `fixture` with the buffer in
+/// `state`, from the I-V tables. `None` if a needed table or reference is
+/// unusable or the load line has no single solution; [`check_model`] says why.
+pub fn dc_level(
+    model: &Model,
+    corner: Corner,
+    state: DrivenState,
+    fixture: &Fixture,
+) -> Option<f64> {
+    let mut checker = Checker {
+        model,
+        findings: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let device = match state {
+        DrivenState::High => Some(TableKind::Pullup),
+        DrivenState::Low => Some(TableKind::Pulldown),
+        DrivenState::Off => None,
+    }
+    .filter(|kind| kind.table(model).is_some());
+    let mut clamps = Vec::new();
+    for kind in [TableKind::GndClamp, TableKind::PowerClamp] {
+        if kind.table(model).is_some() {
+            clamps.push(checker.curve(kind, corner)?);
+        }
+    }
+    let device = match device {
+        Some(kind) => Some(checker.curve(kind, corner)?),
+        None => None,
+    };
+    Source::new(fixture, corner)?
+        .level(&State { device, clamps })
+        .ok()
+}
+
+/// Checks one model in all three corners.
+pub fn check_model(model: &Model) -> Report {
+    let mut checker = Checker {
+        model,
+        findings: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for kind in TableKind::ALL {
+        if let Some(table) = kind.table(model) {
+            checker.voltages(kind, table);
+        }
+    }
+    if TableKind::ALL.iter().all(|k| k.table(model).is_none()) {
+        checker.skip(None, Subject::Model, SkipReason::NoTables);
+    }
+    for corner in Corner::ALL {
+        checker.corner(corner);
+    }
+
+    let Checker {
+        mut findings,
+        mut skipped,
+        ..
+    } = checker;
+    findings.sort_by_key(|f| (f.corner, f.subject, f.kind));
+    skipped.sort_by_key(|s| (s.corner, s.subject, s.reason));
+    let total_findings = findings.len();
+    let total_skipped = skipped.len();
+    findings.truncate(MAX_FINDINGS);
+    skipped.truncate(MAX_FINDINGS);
+    Report {
+        findings,
+        total_findings,
+        skipped,
+        total_skipped,
+    }
+}

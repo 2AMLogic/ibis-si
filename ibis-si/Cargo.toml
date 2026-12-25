@@ -1,6 +1,6 @@
 [package]
 name = "ibis-si"
-description = "Clean-room MIT Rust IBIS buffer-model reader and channel signal-integrity toolkit with eye and BER reports. Placeholder release: no functionality yet."
+description = "Clean-room MIT Rust IBIS buffer-model reader and channel signal-integrity toolkit with eye and BER reports. Early development: I-V and V-T table checks only."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,9 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["ibis", "signal-integrity", "channel", "eye-diagram", "eda"]
 categories = ["science", "command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
