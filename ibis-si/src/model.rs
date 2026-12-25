@@ -99,8 +99,8 @@ pub struct Waveform {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub name: String,
-    /// True for the `*_ECL` model types, which have a narrower required I-V
-    /// range.
+    /// True for the `*_ECL` model types. Both output tables then use the
+    /// pullup supply as their reference and span 2.2 V below it.
     pub ecl: bool,
     pub voltage_range: Option<Corners>,
     pub pullup_reference: Option<Corners>,

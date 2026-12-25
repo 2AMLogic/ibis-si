@@ -208,6 +208,95 @@ fn absent_reference_is_reported() {
 }
 
 #[test]
+fn ecl_outputs_share_the_supply_at_zero_and_positive_vcc() {
+    for vcc in [0.0, 3.3] {
+        let mut model = Model {
+            ecl: true,
+            voltage_range: Some(Corners::uniform(vcc)),
+            pullup: Some(table(&[0.0, 2.2], |v| (0.8 - v) / R_UP)),
+            pulldown: Some(table(&[0.0, 2.2], |v| (1.5 - v) / R_UP)),
+            ..Model::default()
+        };
+        let fixture = load(vcc - 2.0);
+        let low = divider(vcc - 1.5, R_UP, fixture.v_fixture, 50.0);
+        let high = divider(vcc - 0.8, R_UP, fixture.v_fixture, 50.0);
+        assert_close(level(&model, Corner::Typ, DrivenState::Low, fixture), low);
+        assert_close(level(&model, Corner::Typ, DrivenState::High, fixture), high);
+        model.rising = vec![waveform(fixture, low + 0.04, high)];
+        assert!(check_model(&model).is_clean());
+
+        model.pullup_reference = Some(Corners::uniform(vcc));
+        model.voltage_range = Some(Corners::uniform(5.0));
+        model.rising[0].points[0].voltage = Corners::uniform(low + 0.05);
+        let report = check_model(&model);
+        let mismatch = of_kind(&report, FindingKind::StartMismatch);
+        assert_eq!(mismatch.len(), 3);
+        assert_close(mismatch[0].tolerance.unwrap(), 0.044);
+        assert_close(mismatch[0].limit.unwrap(), low);
+
+        model.pulldown.as_mut().unwrap()[1].voltage = 2.1;
+        let report = check_model(&model);
+        let short = of_kind(&report, FindingKind::CoverageLow);
+        assert_eq!(short.len(), 3);
+        assert_close(short[0].limit.unwrap(), vcc - 2.2);
+        assert_close(short[0].measured.unwrap(), vcc - 2.1);
+    }
+}
+
+#[test]
+fn coverage_requires_the_opposite_rail_even_without_its_table() {
+    let mut model = buffer();
+    model.voltage_range = None;
+    model.pullup_reference = Some(Corners::uniform(3.3));
+    model.pulldown_reference = Some(Corners::uniform(0.0));
+    model.gnd_clamp_reference = Some(Corners::uniform(0.0));
+    model.gnd_clamp = Some(table(&[-0.1, 0.1], |_| 0.0));
+    let report = check_model(&model);
+    let missing = of_kind(&report, FindingKind::MissingReference);
+    assert_eq!(missing.len(), 3);
+    assert!(missing
+        .iter()
+        .all(|f| f.subject == Subject::Table(TableKind::GndClamp)));
+
+    model.power_clamp_reference = Some(Corners {
+        min: None,
+        ..Corners::uniform(3.3)
+    });
+    let report = check_model(&model);
+    assert_eq!(of_kind(&report, FindingKind::CoverageLow).len(), 2);
+    assert_eq!(of_kind(&report, FindingKind::CoverageHigh).len(), 2);
+    assert!(report.skipped.iter().any(|s| {
+        s.subject == Subject::Table(TableKind::GndClamp)
+            && s.corner == Some(Corner::Min)
+            && s.reason == SkipReason::ReferenceNotAvailable
+    }));
+}
+
+#[test]
+fn decreasing_current_is_monotonic_until_it_reverses() {
+    let mut model = buffer();
+    model.pulldown = Some(table(&[-3.3, 0.0, 6.6], |v| -v / 200.0));
+    assert!(check_model(&model).is_clean());
+    // An initial sub-picoamp step leaves the direction unset.
+    model.pulldown = Some(table(&[-3.3, -1.0, 0.0, 1.0, 6.6], |v| {
+        if v < 0.0 {
+            0.01
+        } else {
+            v.min(1.0) / 200.0
+        }
+    }));
+    model.pulldown.as_mut().unwrap()[1].current = Corners::uniform(0.01 + 5e-13);
+    let report = check_model(&model);
+    let reversals = of_kind(&report, FindingKind::NonMonotonic);
+    assert_eq!(reversals.len(), 3);
+    assert_eq!(reversals[0].index, Some(3));
+    assert_eq!(
+        (reversals[0].measured, reversals[0].limit),
+        (Some(0.005), Some(0.0))
+    );
+}
+
+#[test]
 fn injected_non_monotonic_point_is_reported_with_its_grid_index() {
     let mut model = buffer();
     // Table row 3 (1.0 V) drops below row 2.
@@ -293,6 +382,141 @@ fn waveform_disagreement_is_reported_with_both_values() {
         assert_close(found[0].limit.unwrap(), 0.0);
     }
     assert_eq!(report.total_findings, 6);
+}
+
+#[test]
+fn unavailable_state_does_not_hide_the_other_endpoint() {
+    let mut model = buffer();
+    for row in model.pullup.as_mut().unwrap() {
+        row.current.min = None;
+    }
+    let high = 3.3 * 50.0 / 90.0;
+    let mut rising = waveform(load(0.0), 0.0, high);
+    let mut falling = waveform(load(0.0), high, 0.0);
+    rising.points[0].voltage.min = Some(0.75);
+    falling.points[1].voltage.min = Some(0.75);
+    model.rising = vec![rising];
+    model.falling = vec![falling];
+    let report = check_model(&model);
+    assert_eq!(report.total_findings, 2);
+    for (edge, kind) in [
+        (Edge::Rising, FindingKind::StartMismatch),
+        (Edge::Falling, FindingKind::EndMismatch),
+    ] {
+        let finding = of_kind(&report, kind)[0];
+        assert_eq!(finding.corner, Some(Corner::Min));
+        assert_eq!(finding.measured, Some(0.75));
+        assert_close(finding.limit.unwrap(), 0.0);
+        assert!(report.skipped.iter().any(|s| {
+            s.corner == Some(Corner::Min)
+                && s.subject == Subject::Waveform { edge, number: 0 }
+                && s.reason == SkipReason::UnusableTable
+        }));
+    }
+}
+
+#[test]
+fn overflow_cannot_pass_a_waveform_or_return_a_nonfinite_level() {
+    let mut model = buffer();
+    model.pulldown = Some(table(
+        &[-3.3, 6.6],
+        |v| if v < 0.0 { -1e308 } else { 1e308 },
+    ));
+    let fixture = load(0.0);
+    model.rising = vec![waveform(fixture, -1234.0, 3.3 * 50.0 / 90.0)];
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
+        None
+    );
+    let report = check_model(&model);
+    let errors = of_kind(&report, FindingKind::NonFinite);
+    assert_eq!(errors.len(), 3);
+    assert_eq!(errors[0].index, Some(0));
+    assert!(errors
+        .iter()
+        .all(|f| matches!(f.subject, Subject::Waveform { .. })));
+    // With a 1 ohm fixture the residuals are finite, but their difference
+    // overflows. The crossing is halfway between the two voltages.
+    let small_load = Fixture {
+        r_fixture: 1.0,
+        ..fixture
+    };
+    assert_close(
+        level(&model, Corner::Typ, DrivenState::Low, small_load),
+        1.65,
+    );
+    // The clamp adds a breakpoint where the device current must be interpolated.
+    model.gnd_clamp = Some(table(&[-3.3, 0.0, 3.3], |_| 0.0));
+    assert_close(
+        level(&model, Corner::Typ, DrivenState::Low, small_load),
+        1.65,
+    );
+    // Adding a second large current at the last point overflows the sum.
+    model.gnd_clamp = Some(table(&[-3.3, 3.3], |v| if v < 0.0 { 0.0 } else { 1e308 }));
+    let report = check_model(&model);
+    assert!(of_kind(&report, FindingKind::NonFinite)
+        .iter()
+        .any(|f| { f.subject == Subject::State(DrivenState::Low) }));
+    assert!(report.findings.iter().all(|f| {
+        [f.measured, f.limit, f.tolerance]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite)
+    }));
+}
+
+#[test]
+fn waveform_time_is_checked_once_for_all_corners() {
+    let mut model = buffer();
+    let mut rising = waveform(load(0.0), 0.0, 3.3 * 50.0 / 90.0);
+    rising.points[1].time = 0.0;
+    let mut falling = waveform(load(0.0), 3.3 * 50.0 / 90.0, 0.0);
+    falling.points[1].time = -1e-9;
+    model.rising = vec![rising];
+    model.falling = vec![falling];
+    let report = check_model(&model);
+    let errors = of_kind(&report, FindingKind::OutOfOrder);
+    assert_eq!(errors.len(), 2);
+    assert!(errors
+        .iter()
+        .all(|f| f.corner.is_none() && f.index == Some(1)));
+    assert_eq!(
+        (errors[0].measured, errors[0].limit),
+        (Some(0.0), Some(0.0))
+    );
+
+    model.rising[0].points[1].time = f64::NAN;
+    model.falling[0].points[1].time = 1e-9;
+    model.falling[0].points[0].voltage.typ = Some(f64::INFINITY);
+    let report = check_model(&model);
+    let errors = of_kind(&report, FindingKind::NonFinite);
+    assert_eq!(errors.len(), 2);
+    assert_eq!((errors[0].corner, errors[0].index), (None, Some(1)));
+    assert_eq!(
+        (errors[1].corner, errors[1].index),
+        (Some(Corner::Typ), Some(0))
+    );
+}
+
+#[test]
+fn missing_model_data_is_distinct_from_a_released_output() {
+    let fixture = load(3.3);
+    for state in [DrivenState::Low, DrivenState::High, DrivenState::Off] {
+        assert_eq!(
+            dc_level(&Model::default(), Corner::Typ, state, &fixture),
+            None
+        );
+    }
+    let mut model = buffer();
+    model.pullup = None;
+    assert_close(level(&model, Corner::Typ, DrivenState::High, fixture), 3.3);
+    model.pulldown = None;
+    model.gnd_clamp = Some(table(&[-3.3, 3.3], |v| v / R_DOWN));
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
+        None
+    );
+    assert_close(level(&model, Corner::Typ, DrivenState::Off, fixture), 1.1);
 }
 
 #[test]
