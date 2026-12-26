@@ -61,29 +61,34 @@ impl Curve {
     }
 }
 
-/// An output table (or none) in parallel with the clamp tables that exist.
-pub(super) struct State<'a> {
-    pub(super) device: Option<Curve>,
-    pub(super) clamps: &'a [Curve],
+/// A driven state: an output table (or none) in parallel with the clamp
+/// tables that exist, summed once on the union of their breakpoints.
+#[derive(Debug)]
+pub(super) struct Combined {
+    points: Vec<(f64, f64)>,
+    /// No output table, so the clamps continue flat on both sides.
+    released: bool,
 }
 
-impl State<'_> {
+impl Combined {
     /// The combined curve on the union of the breakpoints of all tables,
     /// limited to the output table's range when there is one. An output table
     /// is never extrapolated; a clamp holds its end current outside its table.
-    pub(super) fn combined(&self) -> Result<Vec<(f64, f64)>, FindingKind> {
-        let (low, high) = match &self.device {
+    /// `Err` if the currents at a breakpoint do not sum to a finite value.
+    pub(super) fn new(device: Option<Curve>, clamps: &[Curve]) -> Result<Self, FindingKind> {
+        let (low, high) = match &device {
             Some(d) => (d.first().0, d.last().0),
             None => (f64::NEG_INFINITY, f64::INFINITY),
         };
-        let tables = || self.device.iter().chain(self.clamps);
+        let tables = || device.iter().chain(clamps);
         let mut grid: Vec<f64> = tables()
             .flat_map(|c| c.0.iter().map(|p| p.0))
             .filter(|v| *v >= low - VOLTAGE_EPS && *v <= high + VOLTAGE_EPS)
             .collect();
         grid.sort_by(f64::total_cmp);
         grid.dedup_by(|later, kept| *later - *kept <= VOLTAGE_EPS);
-        grid.into_iter()
+        let points = grid
+            .into_iter()
             .map(|v| {
                 let mut current = 0.0;
                 for curve in tables() {
@@ -94,13 +99,22 @@ impl State<'_> {
                 }
                 Ok((v, current))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            points,
+            released: device.is_none(),
+        })
+    }
+
+    /// The combined grid, in ascending voltage.
+    pub(super) fn points(&self) -> &[(f64, f64)] {
+        &self.points
     }
 
     /// Die voltage where `I(v) = (v_source - v) / resistance`, for
     /// `resistance > 0`.
     pub(super) fn solve(&self, v_source: f64, resistance: f64) -> Result<f64, FindingKind> {
-        let grid = self.combined()?;
+        let grid = self.points();
         let error = |&(v, i): &(f64, f64)| {
             let drop = i * resistance;
             let value = v + drop - v_source;
@@ -124,7 +138,7 @@ impl State<'_> {
                 .ok_or(FindingKind::NonFinite);
         };
         // With no output table the curve continues flat on both sides.
-        let released = self.device.is_none();
+        let released = self.released;
         // Each residual is evaluated once: a segment's left end reuses the
         // residual of the segment before it, and a zero grid point is
         // recorded where it is first evaluated.

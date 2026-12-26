@@ -97,7 +97,7 @@
 mod curve;
 
 use crate::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform};
-use curve::{Curve, State, VOLTAGE_EPS};
+use curve::{Combined, Curve, VOLTAGE_EPS};
 use serde::Serialize;
 
 /// Most entries kept in [`Report::findings`], and in [`Report::skipped`].
@@ -565,15 +565,21 @@ impl Checker<'_> {
         }
     }
 
-    fn monotonicity(&mut self, corner: Corner, name: DrivenState, state: &State<'_>) {
+    fn monotonicity(
+        &mut self,
+        corner: Corner,
+        name: DrivenState,
+        state: &Result<Combined, FindingKind>,
+    ) {
         let subject = Subject::State(name);
-        let grid = match state.combined() {
-            Ok(grid) => grid,
+        let curve = match state {
+            Ok(curve) => curve,
             Err(kind) => {
-                self.finding(Some(corner), subject, kind, None, (None, None));
+                self.finding(Some(corner), subject, *kind, None, (None, None));
                 return;
             }
         };
+        let grid = curve.points();
         let Some(&(_, first)) = grid.first() else {
             return;
         };
@@ -626,8 +632,8 @@ impl Checker<'_> {
         edge: Edge,
         number: usize,
         waveform: &Waveform,
-        high: Option<&State<'_>>,
-        low: Option<&State<'_>>,
+        high: Option<&Result<Combined, FindingKind>>,
+        low: Option<&Result<Combined, FindingKind>>,
     ) {
         let subject = Subject::Waveform { edge, number };
         let at = Some(corner);
@@ -684,10 +690,12 @@ impl Checker<'_> {
                 self.finding(at, subject, kind, Some(index), (None, None));
                 continue;
             };
-            let Some(state) = state else {
-                continue;
+            let level = match state {
+                Some(Ok(curve)) => source.level(curve),
+                Some(Err(kind)) => Err(*kind),
+                None => continue,
             };
-            match source.level(state) {
+            match level {
                 Ok(level) => {
                     if (measured - level).abs() > tolerance {
                         self.add(Finding {
@@ -725,10 +733,7 @@ impl Checker<'_> {
 
         let state = |present: bool, device: Option<Curve>| {
             let usable = clamps_usable && has_output && (!present || device.is_some());
-            usable.then(|| State {
-                device,
-                clamps: &clamps,
-            })
+            usable.then(|| Combined::new(device, &clamps))
         };
         let high = state(model.pullup.is_some(), pullup);
         let low = state(model.pulldown.is_some(), pulldown);
@@ -750,10 +755,7 @@ impl Checker<'_> {
         }
         if !has_output && has_tables {
             if clamps_usable {
-                let off = State {
-                    device: None,
-                    clamps: &clamps,
-                };
+                let off = Combined::new(None, &clamps);
                 self.monotonicity(corner, DrivenState::Off, &off);
             } else {
                 let subject = Subject::State(DrivenState::Off);
@@ -798,9 +800,9 @@ impl Source {
         })
     }
 
-    /// Voltage at the measurement node with the buffer in `state`.
-    fn level(&self, state: &State<'_>) -> Result<f64, FindingKind> {
-        let die = state.solve(self.voltage, self.r_total)?;
+    /// Voltage at the measurement node with the buffer on `curve`.
+    fn level(&self, curve: &Combined) -> Result<f64, FindingKind> {
+        let die = curve.solve(self.voltage, self.r_total)?;
         let fraction = self.r_fixture / self.r_total;
         let level = self.voltage * (1.0 - fraction) + die * fraction;
         level
@@ -846,12 +848,8 @@ pub fn dc_level(
         Some(kind) => Some(checker.curve(kind, corner)?),
         None => None,
     };
-    Source::new(fixture, corner)?
-        .level(&State {
-            device,
-            clamps: &clamps,
-        })
-        .ok()
+    let curve = Combined::new(device, &clamps).ok()?;
+    Source::new(fixture, corner)?.level(&curve).ok()
 }
 
 /// Checks one model in all three corners.

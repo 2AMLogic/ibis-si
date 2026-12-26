@@ -485,24 +485,36 @@ fn overflow_cannot_pass_a_waveform_or_return_a_nonfinite_level() {
         |v| if v < 0.0 { -1e308 } else { 1e308 },
     ));
     let fixture = load(0.0);
-    model.rising = vec![waveform(fixture, -1234.0, 3.3 * 50.0 / 90.0)];
-    assert_eq!(
-        dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
-        None
-    );
-    let report = check_model(&model);
-    let errors = of_kind(&report, FindingKind::NonFinite);
-    assert_eq!(errors.len(), 3);
-    assert_eq!(errors[0].index, Some(0));
-    assert!(errors
-        .iter()
-        .all(|f| matches!(f.subject, Subject::Waveform { .. })));
     // With a 1 ohm fixture the residuals are finite, but their difference
     // overflows. The crossing is halfway between the two voltages.
     let small_load = Fixture {
         r_fixture: 1.0,
         ..fixture
     };
+    model.rising = vec![
+        waveform(fixture, -1234.0, 3.3 * 50.0 / 90.0),
+        waveform(small_load, 0.0, 3.3 / 41.0),
+    ];
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
+        None
+    );
+    // Both waveforms read the same low curve, each through its own fixture.
+    let report = check_model(&model);
+    let errors = of_kind(&report, FindingKind::NonFinite);
+    assert_eq!(errors.len(), 3);
+    assert_eq!(errors[0].index, Some(0));
+    let rising = |number| Subject::Waveform {
+        edge: Edge::Rising,
+        number,
+    };
+    assert!(errors.iter().all(|f| f.subject == rising(0)));
+    let mismatches = of_kind(&report, FindingKind::StartMismatch);
+    assert_eq!(mismatches.len(), 3);
+    assert_eq!(mismatches[0].subject, rising(1));
+    assert_eq!(mismatches[0].measured, Some(0.0));
+    assert_close(mismatches[0].limit.unwrap(), 1.65);
+    assert_eq!(report.total_findings, 6);
     assert_close(
         level(&model, Corner::Typ, DrivenState::Low, small_load),
         1.65,
@@ -513,12 +525,42 @@ fn overflow_cannot_pass_a_waveform_or_return_a_nonfinite_level() {
         level(&model, Corner::Typ, DrivenState::Low, small_load),
         1.65,
     );
-    // Adding a second large current at the last point overflows the sum.
-    model.gnd_clamp = Some(table(&[-3.3, 3.3], |v| if v < 0.0 { 0.0 } else { 1e308 }));
+    // A second large current at the last point overflows the sum, so the low
+    // state has no curve at all. The state is reported once per corner, and
+    // so is each endpoint that needs it, with its own fixture's voltage.
+    model.gnd_clamp = Some(table(
+        &[-3.3, 6.5, 6.6],
+        |v| if v < 6.6 { 0.0 } else { 1e308 },
+    ));
+    model.rising = vec![
+        waveform(small_load, 0.0, 3.3 / 41.0),
+        waveform(
+            Fixture {
+                v_fixture: 1.0,
+                ..small_load
+            },
+            0.0,
+            43.3 / 41.0,
+        ),
+    ];
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &small_load),
+        None
+    );
     let report = check_model(&model);
-    assert!(of_kind(&report, FindingKind::NonFinite)
-        .iter()
-        .any(|f| { f.subject == Subject::State(DrivenState::Low) }));
+    let errors = of_kind(&report, FindingKind::NonFinite);
+    assert_eq!(report.total_findings, 9);
+    for (corner, errors) in Corner::ALL.into_iter().zip(errors.chunks(3)) {
+        assert_eq!(errors[0].corner, Some(corner));
+        assert_eq!(errors[0].subject, Subject::State(DrivenState::Low));
+        for (i, number, voltage) in [(1, 0, 0.0), (2, 1, 1.0)] {
+            let f = &errors[i];
+            assert_eq!(
+                (f.subject, f.index, f.measured),
+                (rising(number), Some(0), Some(voltage))
+            );
+        }
+    }
     assert!(report.findings.iter().all(|f| {
         [f.measured, f.limit, f.tolerance]
             .into_iter()
