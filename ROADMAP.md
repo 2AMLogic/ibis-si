@@ -8,7 +8,9 @@ the live queue is the issue tracker.
 
 ## Where it stands
 
-The library simulates lossless links with linear sources and loads. CI runs
+The CLI inspects IBIS file structure and reports line-numbered diagnostics.
+The library checks in-memory buffer tables and simulates lossless links
+with linear sources and loads. CI runs
 the licence gate, formatting, Clippy and tests including an ngspice comparison.
 
 ## Now

@@ -22,7 +22,7 @@ impl Corner {
 }
 
 /// A typ/min/max triple; `None` is `NA`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Corners {
     pub typ: Option<f64>,
     pub min: Option<f64>,
