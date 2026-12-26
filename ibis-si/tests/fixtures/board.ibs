@@ -1,0 +1,53 @@
+| Synthetic two-part device
+[IBIS Ver] 7.2
+[File Name] board.ibs
+[File Rev] 0.1
+[Notes] The two lines below belong to this note.
+A literal backslash \
++ another line
+[Component] Port A
+Si_location Die
+Timing_location Pin
+[Manufacturer] Example Lab
+[Package]
+R_pkg 2mOhm 1m 3m
+L_pkg 1.25nH NA NA
+C_pkg 4E-12 3pF na
+[Pin] signal_name model_name C_pin R_pin L_pin
+A1 OUT SetA 5pF NA 2nH
+A2 RETURN GND
+[Component] Supply
+[Manufacturer] Example Lab
+[Package]
+R_pkg 1m NA NA
+L_pkg 3n NA NA
+C_pkg 2p NA NA
+[Pin] signal_name model_name
+1 VDD POWER
+[Model Selector] SetA
+TxFast Full drive option
+TxSlow Low drive option
+[Model] TxFast
+Model_type I/O
+Polarity Non-Inverting
+Enable Active-High
+Vinl = 800mV
+Vinh=2.0V
+Vmeas = 1.5
+Cref = 1pF
+Rref = 1MOhm
+Vref = 0
+C_comp 1.5pF NA 1.7pF
+[Voltage Range] 3.3V 3.0 3.6
+[Temperature Range] 45 95 -20
+[Model] TxSlow
+Model_type Output
+C_comp_pullup 2p NA NA
+C_comp_pulldown 1p NA NA
+C_comp_power_clamp 120f NA NA
+C_comp_gnd_clamp 80f NA NA
+[Pullup Reference] 3.3 NA NA
+[Pulldown Reference] 0 NA NA
+[POWER Clamp Reference] 3.3 NA NA
+[GND Clamp Reference] 0 NA NA
+[End]
