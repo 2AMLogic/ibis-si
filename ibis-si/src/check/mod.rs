@@ -543,12 +543,13 @@ impl Checker<'_> {
             self.finding(Some(corner), subject, error, None, (None, None));
             return;
         }
-        let pads = table
+        let (low, high) = table
             .iter()
             .filter(|row| row.voltage.is_finite())
-            .map(|row| kind.pad_voltage(model, own, row.voltage));
-        let low = pads.clone().fold(f64::INFINITY, f64::min);
-        let high = pads.fold(f64::NEG_INFINITY, f64::max);
+            .map(|row| kind.pad_voltage(model, own, row.voltage))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), pad| {
+                (f64::min(low, pad), f64::max(high, pad))
+            });
         if !low.is_finite() || !high.is_finite() {
             return;
         }

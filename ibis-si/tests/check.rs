@@ -342,6 +342,66 @@ fn coverage_of_supply_relative_tables_is_judged_at_the_pad() {
 }
 
 #[test]
+fn coverage_spans_rows_whose_current_is_na() {
+    // Only the middle row has a current; the `NA` ends still set the bounds.
+    let mut model = buffer();
+    model.pulldown = Some(table(&[-3.6, 0.0, 7.2], |v| v / R_DOWN));
+    let rows = model.pulldown.as_mut().unwrap();
+    rows[0].current = Corners::default();
+    rows[2].current = Corners::default();
+    let report = check_model(&model);
+    assert_eq!(of_kind(&report, FindingKind::MissingEndpoint).len(), 6);
+    assert!(report
+        .findings
+        .iter()
+        .all(|f| f.kind == FindingKind::MissingEndpoint));
+
+    // Pad -3.1 V to 6.3 V, read from the `NA` ends of the min column too.
+    let mut model = buffer();
+    model.pullup = Some(table(&[-3.0, 0.0, 6.4], |v| -v / R_UP));
+    let rows = model.pullup.as_mut().unwrap();
+    rows[0].current.min = None;
+    rows[2].current.min = None;
+    let report = check_model(&model);
+    for (kind, measured, limit) in [
+        (FindingKind::CoverageLow, -3.1, -3.3),
+        (FindingKind::CoverageHigh, 6.3, 6.6),
+    ] {
+        let found = of_kind(&report, kind);
+        assert_eq!(found.len(), 3, "{kind:?}");
+        assert_eq!(found[1].corner, Some(Corner::Min));
+        assert_close(found[1].measured.unwrap(), measured);
+        assert_close(found[1].limit.unwrap(), limit);
+    }
+}
+
+#[test]
+fn nonfinite_pads_leave_coverage_unreported() {
+    let mut model = buffer();
+    for row in model.pulldown.as_mut().unwrap().iter_mut() {
+        row.voltage = f64::NAN;
+    }
+    let report = check_model(&model);
+    assert_eq!(of_kind(&report, FindingKind::NonFinite).len(), 7);
+    assert!(of_kind(&report, FindingKind::CoverageLow).is_empty());
+    assert!(of_kind(&report, FindingKind::CoverageHigh).is_empty());
+
+    // The bottom pad overflows, so the finite top is not reported either.
+    let mut model = buffer();
+    model.pullup_reference = Some(Corners::uniform(0.5e308));
+    model.pulldown_reference = Some(Corners::uniform(-0.3e308));
+    model.pullup = Some(table(&[-1.4e308, 6.5], |v| -v / R_UP));
+    let report = check_model(&model);
+    for kind in [FindingKind::CoverageLow, FindingKind::CoverageHigh] {
+        let found = of_kind(&report, kind);
+        assert_eq!(found.len(), 3, "{kind:?}");
+        assert!(found
+            .iter()
+            .all(|f| f.subject == Subject::Table(TableKind::Pulldown)));
+    }
+}
+
+#[test]
 fn duplicate_and_out_of_order_voltages_are_reported() {
     let mut model = buffer();
     let rows = model.pulldown.as_mut().unwrap();
