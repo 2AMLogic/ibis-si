@@ -11,6 +11,12 @@ drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
 values across all nodes. Larger requests return an error.
 
+The [eye module](ibis-si/src/eye/mod.rs) computes the worst-case eye of a
+two-level link from one pulse response by peak-distortion analysis: height
+and main cursor at every sampling phase, width at a threshold, and the two
+bit patterns behind the worst case. A report holds at most 4,096 phases and
+10,000 cursors per phase. Larger requests return an error.
+
 ## Why build this
 
 Board and package designers need to know whether a link will work before the board exists. IBIS files describe a chip's buffers without its transistors, and Touchstone files describe the channel. `ibis-si` joins the two in one MIT Rust engine: it reads the buffer model, takes the channel from [sparam](https://github.com/2AMLogic/sparam), and answers with waveforms, eye height, eye width and bit-error-rate contours an agent can read.
@@ -31,7 +37,9 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
-external `ngspice` run. The planned IBIS reader will use the IBIS Open Forum's
+external `ngspice` run. Eye tests compare every sampling phase with
+exhaustive superposition over all bit patterns and with hand-computed
+values. The planned IBIS reader will use the IBIS Open Forum's
 `ibischk` parser as its external reference. No oracle source code is shared.
 
 Run `cargo test --workspace` with `ngspice` on your path to include the
