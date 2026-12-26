@@ -443,6 +443,25 @@ run_cases() {
     expect_output 'notices: FAIL licence-field: docs/specs-notes.md:1:'
     end_case
 
+    dir="$(new_case compound-field)"
+    printf '// %s: %s AND %s\n' License MIT GPL-3.0-only > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft licence after a permissive term in a non-spec licence field is rejected' \
+        'licence-field: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case parenthesised-field)"
+    printf '// %s: (%s)\n' License GPL-3.0-only > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a parenthesised copyleft licence in a non-spec licence field is rejected' \
+        'licence-field: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case compound-field-in-spec)"
+    write_spec "${dir}/docs/specs/measurement.md" 'MIT AND GPL-2.0-or-later'
+    sgit "$dir" add -- docs/specs/measurement.md
+    check_notice_case "$dir" 'a compound copyleft licence in spec-route source metadata is accepted'
+
+    dir="$(new_case field-then-prose)"
+    printf '// %s: MIT. %s tools may be run externally.\n' License GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a permissive licence field followed by a sentence about copyleft tools is accepted'
+
     dir="$(new_case notice-in-spec)"
     notice_fsf "${dir}/docs/specs/pasted.md"
     commit_all "$dir" 'paste a licence notice into a specification'
@@ -534,6 +553,10 @@ run_cases() {
 
     printf '// This file is licensed under the %s license.\n' MIT > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a declaration naming a permissive licence only is accepted'
+
+    printf '// Licensed under the %s MIT license.\n' GPL-compatible > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a GPL-compatible qualifier on the MIT licence triggers a known false positive' \
+        'prose-declaration: crate-a/src/lib.rs:1:'
 
     printf '// Copyright (C) 2020 Example Corp. %s under the %s.\n' Licensed AGPL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a licence declaration after a copyright notice on the same line is rejected' \
