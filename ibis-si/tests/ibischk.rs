@@ -1,0 +1,734 @@
+//! Differential comparison of the structural reader with the IBIS Open Forum's
+//! ibischk, run as an external black-box program. `IBISCHK` names the program;
+//! `docs/ibischk.md` lists the intended disagreements.
+
+use ibis_si::parse::{parse, Severity};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const LINEAR: &str = include_str!("fixtures/linear.ibs");
+const DISAGREEMENTS: &str = include_str!("../../docs/ibischk.md");
+
+/// Single edits of `linear.ibs`, which ibischk passes unedited.
+const VARIANTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "crlf",
+        &[("\n", "\r\n")],
+    ),
+    (
+        "tabs",
+        &[("R_pkg 1m NA NA", "R_pkg\t1m\tNA\tNA")],
+    ),
+    (
+        "keyword-case",
+        &[
+            ("[Model] Linear", "[MODEL] Linear"),
+            ("[Voltage Range]", "[voltage range]"),
+        ],
+    ),
+    (
+        "keyword-underscore",
+        &[("[Voltage Range]", "[Voltage_Range]")],
+    ),
+    (
+        "leading-comment",
+        &[("[IBIS Ver] 7.2\n", "| leading comment\n[IBIS Ver] 7.2\n")],
+    ),
+    (
+        "text-before-version",
+        &[("[IBIS Ver] 7.2\n", "text\n[IBIS Ver] 7.2\n")],
+    ),
+    (
+        "version-duplicate",
+        &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 7.2\n[IBIS Ver] 7.2\n")],
+    ),
+    (
+        "version-rows",
+        &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 7.2\nextra\n")],
+    ),
+    (
+        "file-name-empty",
+        &[("[File Name] linear.ibs", "[File Name]")],
+    ),
+    (
+        "file-name-rows",
+        &[("[File Name] linear.ibs\n", "[File Name] linear.ibs\nextra\n")],
+    ),
+    (
+        "file-name-missing",
+        &[("[File Name] linear.ibs\n", "")],
+    ),
+    (
+        "end-argument",
+        &[("[End]", "[End] data")],
+    ),
+    (
+        "end-rows",
+        &[("[End]\n", "[End]\nextra\n")],
+    ),
+    (
+        "end-missing",
+        &[("[End]\n", "")],
+    ),
+    (
+        "final-newline-missing",
+        &[("[End]\n", "[End]")],
+    ),
+    (
+        "keyword-indented",
+        &[("\n[Model] Linear", "\n  [Model] Linear")],
+    ),
+    (
+        "keyword-space-after-bracket",
+        &[("\n[Model] Linear", "\n[ Model] Linear")],
+    ),
+    (
+        "keyword-double-underscore",
+        &[("[Voltage Range]", "[Voltage__Range]")],
+    ),
+    (
+        "keyword-bracket-missing",
+        &[("\n[Model] Linear", "\n[Model Linear")],
+    ),
+    (
+        "non-ascii",
+        &[("Example Lab", "Example L\u{e9}b")],
+    ),
+    (
+        "control-character",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\u{1}\n")],
+    ),
+    (
+        "comment-line-over-1024",
+        &[(
+            "[File Rev] 1.0\n",
+            "[File Rev] 1.0\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+             xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+        )],
+    ),
+    (
+        "comment-char-redeclared",
+        &[
+            ("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] |_char | no change\n"),
+        ],
+    ),
+    (
+        "comment-char-new",
+        &[
+            ("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] !_char\n"),
+            ("| V    typ   min  max", "! V    typ   min  max"),
+            ("| V    typ    min  max", "! V    typ    min  max"),
+            ("| variable  typ    min  max", "! variable  typ    min  max"),
+        ],
+    ),
+    (
+        "comment-char-invalid",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] -_char\n")],
+    ),
+    (
+        "comment-char-malformed",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] !_xhar\n")],
+    ),
+    (
+        "comment-char-rows",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] !_char\nmore\n")],
+    ),
+    (
+        "comment-char-then-old-comment",
+        &[
+            ("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] !_char | comment\n"),
+        ],
+    ),
+    (
+        "comment-char-then-new-comment",
+        &[
+            ("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] !_char ! comment\n"),
+            ("| V    typ   min  max", "! V    typ   min  max"),
+            ("| V    typ    min  max", "! V    typ    min  max"),
+            ("| variable  typ    min  max", "! variable  typ    min  max"),
+        ],
+    ),
+    (
+        "component-name-missing",
+        &[("[Component] Driver", "[Component]")],
+    ),
+    (
+        "component-rows",
+        &[("[Component] Driver\n", "[Component] Driver\nextra\n")],
+    ),
+    (
+        "si-location-duplicate",
+        &[
+            ("[Component] Driver\n", "[Component] Driver\nSi_location Die\nSi_location Pin\n"),
+        ],
+    ),
+    (
+        "si-location-two-words",
+        &[("[Component] Driver\n", "[Component] Driver\nSi_location Die Pin\n")],
+    ),
+    (
+        "component-parameter-unknown",
+        &[("[Component] Driver\n", "[Component] Driver\nMode on\n")],
+    ),
+    (
+        "manufacturer-name-missing",
+        &[("[Manufacturer] Example Lab", "[Manufacturer]")],
+    ),
+    (
+        "manufacturer-rows",
+        &[("[Manufacturer] Example Lab\n", "[Manufacturer] Example Lab\nextra\n")],
+    ),
+    (
+        "manufacturer-missing",
+        &[("[Manufacturer] Example Lab\n", "")],
+    ),
+    (
+        "package-typ-na",
+        &[("R_pkg 1m NA NA", "R_pkg NA 1m 2m")],
+    ),
+    (
+        "package-two-columns",
+        &[("R_pkg 1m NA NA", "R_pkg 1m 2m")],
+    ),
+    (
+        "package-four-columns",
+        &[("R_pkg 1m NA NA", "R_pkg 1m 2m 3m 4m")],
+    ),
+    (
+        "package-number-bad",
+        &[("C_pkg 1p NA NA", "C_pkg 1p NA bogus")],
+    ),
+    (
+        "package-duplicate",
+        &[
+            ("C_pkg 1p NA NA\n", "C_pkg 1p NA NA\n[Package]\nR_pkg 2m NA NA\n"),
+        ],
+    ),
+    (
+        "package-parameter-duplicate",
+        &[("C_pkg 1p NA NA\n", "C_pkg 1p NA NA\nC_pkg 2p NA NA\n")],
+    ),
+    (
+        "package-parameter-unknown",
+        &[("C_pkg 1p NA NA\n", "C_pkg 1p NA NA\nT_pkg 1n NA NA\n")],
+    ),
+    (
+        "package-argument",
+        &[("[Package]\n", "[Package] stuff\n")],
+    ),
+    (
+        "package-empty",
+        &[("R_pkg 1m NA NA\nL_pkg 1n NA NA\nC_pkg 1p NA NA\n", "")],
+    ),
+    (
+        "package-parameter-missing",
+        &[("R_pkg 1m NA NA\n", "")],
+    ),
+    (
+        "package-case-and-units",
+        &[
+            ("R_pkg 1m NA NA", "r_PKG 1mOhm NA NA"),
+            ("C_pkg 1p NA NA", "C_pkg 1E-12 NA NA"),
+        ],
+    ),
+    (
+        "pin-four-columns",
+        &[("A OUT Linear", "A OUT Linear X")],
+    ),
+    (
+        "pin-two-columns",
+        &[("A OUT Linear", "A OUT")],
+    ),
+    (
+        "pin-header-four-columns",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] signal_name model_name R_pin"),
+        ],
+    ),
+    (
+        "pin-header-duplicate",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] signal_name model_name R_pin R_pin L_pin"),
+        ],
+    ),
+    (
+        "pin-header-unknown",
+        &[("[Pin] signal_name model_name", "[Pin] signal_name model_name X_pin")],
+    ),
+    (
+        "pin-overrides",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] signal_name model_name R_pin L_pin C_pin"),
+            ("A OUT Linear", "A OUT Linear 2m 2n 2p"),
+        ],
+    ),
+    (
+        "pin-overrides-reordered",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] signal_name model_name C_pin L_pin R_pin"),
+            ("A OUT Linear", "A OUT Linear 2p 2n 2m"),
+        ],
+    ),
+    (
+        "pin-overrides-na",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] signal_name model_name R_pin L_pin C_pin"),
+            ("A OUT Linear", "A OUT Linear NA NA NA"),
+        ],
+    ),
+    (
+        "pin-number-bad",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] signal_name model_name R_pin L_pin C_pin"),
+            ("A OUT Linear", "A OUT Linear 1e- 2n 2p"),
+        ],
+    ),
+    (
+        "pin-model-unknown",
+        &[("A OUT Linear", "A OUT Nope")],
+    ),
+    (
+        "pin-table-missing",
+        &[("[Pin] signal_name model_name\nA OUT Linear\n", "")],
+    ),
+    (
+        "pin-table-empty",
+        &[("A OUT Linear\n", "")],
+    ),
+    (
+        "selector",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            (
+                "[Model] Linear",
+                "[Model Selector] Pick\nLinear Fast buffer\n[Model] Linear",
+            ),
+        ],
+    ),
+    (
+        "selector-one-field",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            ("[Model] Linear", "[Model Selector] Pick\nLinear\n[Model] Linear"),
+        ],
+    ),
+    (
+        "selector-description-spaces",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            (
+                "[Model] Linear",
+                "[Model Selector] Pick\nLinear Fast buffer with slew control\n[Model] Linear",
+            ),
+        ],
+    ),
+    (
+        "selector-name-missing",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            ("[Model] Linear", "[Model Selector]\nLinear Fast buffer\n[Model] Linear"),
+        ],
+    ),
+    (
+        "selector-empty",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            ("[Model] Linear", "[Model Selector] Pick\n[Model] Linear"),
+        ],
+    ),
+    (
+        "selector-model-unknown",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            ("[Model] Linear", "[Model Selector] Pick\nNope Fast buffer\n[Model] Linear"),
+        ],
+    ),
+    (
+        "model-name-missing",
+        &[("[Model] Linear", "[Model]")],
+    ),
+    (
+        "model-type-duplicate",
+        &[("Model_type I/O\n", "Model_type I/O\nModel_type Output\n")],
+    ),
+    (
+        "model-type-two-words",
+        &[("Model_type I/O", "Model_type 3 state")],
+    ),
+    (
+        "model-type-missing",
+        &[("Model_type I/O\n", "")],
+    ),
+    (
+        "model-type-rows",
+        &[("Model_type I/O\n", "Model_type I/O\nextra\n")],
+    ),
+    (
+        "model-parameter-unknown",
+        &[("C_comp 1p NA NA\n", "C_comp 1p NA NA\nFoo = 1\n")],
+    ),
+    (
+        "c-comp-typ-na",
+        &[("C_comp 1p NA NA", "C_comp NA NA NA")],
+    ),
+    (
+        "c-comp-value-missing",
+        &[("C_comp 1p NA NA", "C_comp")],
+    ),
+    (
+        "c-comp-four-columns",
+        &[("C_comp 1p NA NA", "C_comp 1p 2p 3p 4p")],
+    ),
+    (
+        "c-comp-duplicate",
+        &[("C_comp 1p NA NA\n", "C_comp 1p NA NA\nC_comp 2p NA NA\n")],
+    ),
+    (
+        "c-comp-missing",
+        &[("C_comp 1p NA NA\n", "")],
+    ),
+    (
+        "vinl-text",
+        &[("Vinl = 0.8", "Vinl = abc")],
+    ),
+    (
+        "vinl-two-values",
+        &[("Vinl = 0.8", "Vinl 0.8 1.0")],
+    ),
+    (
+        "vinl-value-missing",
+        &[("Vinl = 0.8", "Vinl =")],
+    ),
+    (
+        "vinl-overflow",
+        &[("Vinl = 0.8", "Vinl = 1e309")],
+    ),
+    (
+        "voltage-range-typ-na",
+        &[("[Voltage Range] 3.3 NA NA", "[Voltage Range] NA 3.0 3.6")],
+    ),
+    (
+        "voltage-range-two-columns",
+        &[("[Voltage Range] 3.3 NA NA", "[Voltage Range] 3.3 NA")],
+    ),
+    (
+        "voltage-range-number-bad",
+        &[("[Voltage Range] 3.3 NA NA", "[Voltage Range] 3.3 3.0 x")],
+    ),
+    (
+        "voltage-range-duplicate",
+        &[
+            ("[Voltage Range] 3.3 NA NA\n", "[Voltage Range] 3.3 NA NA\n[Voltage Range] 3.3 NA NA\n"),
+        ],
+    ),
+    (
+        "voltage-range-rows",
+        &[("[Voltage Range] 3.3 NA NA\n", "[Voltage Range] 3.3 NA NA\nextra\n")],
+    ),
+    (
+        "voltage-range-missing",
+        &[("[Voltage Range] 3.3 NA NA\n", "")],
+    ),
+    (
+        "voltage-range-outside-model",
+        &[
+            ("[Voltage Range] 3.3 NA NA\n", ""),
+            ("[Component] Driver", "[Voltage Range] 3.3 NA NA\n[Component] Driver"),
+        ],
+    ),
+    (
+        "temperature-and-references",
+        &[(
+            "[Voltage Range] 3.3 NA NA\n",
+            "[Voltage Range] 3.3 NA NA\n[Temperature Range] 0 40 85\n[Pullup Reference] 3.3 NA NA\n\
+             [Pulldown Reference] 0 NA NA\n[POWER Clamp Reference] 3.3 NA NA\n[GND Clamp Reference] 0 NA NA\n",
+        )],
+    ),
+    (
+        "ramp-missing",
+        &[
+            ("[Ramp]\n| variable  typ    min  max\ndV/dt_r     2.0/1n  NA   NA\ndV/dt_f     2.0/1n  NA   NA\nR_load = 50\n", ""),
+        ],
+    ),
+    (
+        "ramp-empty",
+        &[(
+            "dV/dt_r     2.0/1n  NA   NA\ndV/dt_f     2.0/1n  NA   NA\nR_load = 50\n",
+            "",
+        )],
+    ),
+    (
+        "pullup-one-row",
+        &[
+            ("-3.6  90m   NA   NA\n-1.8  45m   NA   NA\n0     0     NA   NA\n1     -25m  NA   NA\n2     -50m  NA   NA\n3.6   -90m  NA   NA\n7.2   -180m NA   NA\n", "0     0     NA   NA\n"),
+        ],
+    ),
+    (
+        "keyword-unknown",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Vendor_Info] stuff\nmore stuff\n")],
+    ),
+];
+
+/// What a tool says about one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Outcome {
+    accepted: bool,
+    /// The line of the first error, when the tool reports one.
+    line: Option<usize>,
+}
+
+impl Outcome {
+    /// The wording of the disagreement table. `reference` selects ibischk's verbs.
+    fn describe(self, reference: bool) -> String {
+        let verb = match (reference, self.accepted) {
+            (true, true) => "passes",
+            (true, false) => "fails",
+            (false, true) => "accepts",
+            (false, false) => "rejects",
+        };
+        match self.line {
+            Some(line) if !self.accepted => format!("{verb} at line {line}"),
+            _ => verb.to_owned(),
+        }
+    }
+
+    fn agrees_with(self, reference: Outcome) -> bool {
+        self.accepted == reference.accepted
+            && (self.accepted || reference.line.is_none() || reference.line == self.line)
+    }
+}
+
+struct Case {
+    name: String,
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// The fixtures, then one file per variant under the name `linear.ibs`, so
+/// that `[File Name]` stays true.
+fn cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    let mut paths: Vec<_> =
+        fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension() == Some(OsStr::new("ibs")))
+            .collect();
+    paths.sort();
+    for path in paths {
+        cases.push(Case {
+            name: path.file_name().unwrap().to_str().unwrap().to_owned(),
+            bytes: fs::read(&path).unwrap(),
+            path,
+        });
+    }
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ibischk");
+    for (name, edits) in VARIANTS {
+        let mut text = LINEAR.to_owned();
+        for (from, to) in *edits {
+            assert!(text.contains(from), "{name}: {from:?} is not in linear.ibs");
+            text = text.replace(from, to);
+        }
+        assert_ne!(text, LINEAR, "{name}: no edit applied");
+        fs::create_dir_all(root.join(name)).unwrap();
+        let path = root.join(name).join("linear.ibs");
+        fs::write(&path, &text).unwrap();
+        cases.push(Case {
+            name: format!("linear:{name}"),
+            path,
+            bytes: text.into_bytes(),
+        });
+    }
+    let names: BTreeSet<_> = cases.iter().map(|case| &case.name).collect();
+    assert_eq!(names.len(), cases.len(), "two cases share a name");
+    cases
+}
+
+fn reader(bytes: &[u8]) -> Outcome {
+    match parse(bytes) {
+        Ok(_) => Outcome {
+            accepted: true,
+            line: None,
+        },
+        Err(error) => Outcome {
+            accepted: false,
+            line: error
+                .partial
+                .diagnostics
+                .iter()
+                .find(|d| d.severity == Severity::Error)
+                .map(|d| d.line),
+        },
+    }
+}
+
+/// Runs ibischk on one file and returns its banner and verdict.
+fn ibischk(program: &OsStr, path: &Path) -> (String, Outcome) {
+    let output = Command::new(program)
+        .arg(path)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|err| panic!("could not run {program:?}: {err}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut verdict = None;
+    let mut line = None;
+    for text in stdout.lines() {
+        match text {
+            "File Passed" => verdict = Some(true),
+            "File Failed" => verdict = Some(false),
+            _ if line.is_none() && text.starts_with("ERROR") => {
+                line = Some(
+                    text.strip_prefix("ERROR (line")
+                        .and_then(|rest| rest.split_once(')'))
+                        .and_then(|(digits, _)| digits.trim().parse().ok()),
+                );
+            }
+            _ => {}
+        }
+    }
+    let accepted = verdict.unwrap_or_else(|| {
+        panic!(
+            "ibischk gave no verdict on {} (status {}):\n{stdout}\n{stderr}",
+            path.display(),
+            output.status
+        )
+    });
+    assert!(
+        output.status.success(),
+        "ibischk {} on {}:\n{stdout}\n{stderr}",
+        output.status,
+        path.display()
+    );
+    let banner = stdout.lines().next().unwrap_or_default().to_owned();
+    (
+        banner,
+        Outcome {
+            accepted,
+            line: line.flatten(),
+        },
+    )
+}
+
+/// The rows of the disagreement table, in file order.
+fn listed() -> Vec<(String, String, String, String)> {
+    let mut rows = Vec::new();
+    for line in DISAGREEMENTS.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<_> = line[2..].splitn(4, '|').map(str::trim).collect();
+        let [case, reference, ours, basis] = cells[..] else {
+            panic!("malformed disagreement row: {line}");
+        };
+        rows.push((
+            case.trim_matches('`').to_owned(),
+            reference.to_owned(),
+            ours.to_owned(),
+            basis.trim_end_matches('|').trim().to_owned(),
+        ));
+    }
+    rows
+}
+
+#[test]
+fn reader_agrees_with_ibischk_except_as_listed() {
+    let Some(program) = std::env::var_os("IBISCHK") else {
+        writeln!(
+            io::stderr().lock(),
+            "SKIP reader_agrees_with_ibischk_except_as_listed (IBISCHK unset; set it to the ibischk program, see docs/ibischk.md)"
+        )
+        .unwrap();
+        return;
+    };
+
+    let cases = cases();
+    let rows = listed();
+    let mut disagreements = BTreeMap::new();
+    let mut both_accept = 0;
+    let mut both_reject = 0;
+    let mut banner = String::new();
+    for case in &cases {
+        let (version, reference) = ibischk(&program, &case.path);
+        banner = version;
+        let ours = reader(&case.bytes);
+        if ours.agrees_with(reference) {
+            if ours.accepted {
+                both_accept += 1;
+            } else {
+                both_reject += 1;
+            }
+        } else {
+            disagreements.insert(
+                case.name.clone(),
+                (reference.describe(true), ours.describe(false)),
+            );
+        }
+    }
+
+    let mut problems = Vec::new();
+    let mut listed_cases = BTreeSet::new();
+    for (case, reference, ours, basis) in &rows {
+        if !listed_cases.insert(case) {
+            problems.push(format!("{case}: listed more than once"));
+        }
+        if !basis.contains('\u{a7}') {
+            problems.push(format!("{case}: the basis cites no specification section"));
+        }
+        match disagreements.get(case) {
+            Some((expected_reference, expected_ours)) => {
+                if reference != expected_reference || ours != expected_ours {
+                    problems.push(format!(
+                        "{case}: listed as ibischk {reference}, ibis-si {ours}, \
+                         but ibischk {expected_reference}, ibis-si {expected_ours}"
+                    ));
+                }
+            }
+            None => problems.push(format!(
+                "{case}: listed as a disagreement, but the tools now agree; remove the row"
+            )),
+        }
+    }
+    for (case, (reference, ours)) in &disagreements {
+        if !listed_cases.contains(case) {
+            problems.push(format!(
+                "{case}: ibischk {reference}, ibis-si {ours}: not listed in docs/ibischk.md"
+            ));
+        }
+    }
+    if both_accept == 0 || both_reject == 0 {
+        problems.push(format!(
+            "the comparison is empty: {both_accept} files accepted by both, \
+             {both_reject} rejected by both"
+        ));
+    }
+
+    writeln!(
+        io::stderr().lock(),
+        "ibischk {banner}: {} files compared, {} agree ({} accepted and {} rejected by both), {} disagree",
+        cases.len(),
+        cases.len() - disagreements.len(),
+        both_accept,
+        both_reject,
+        disagreements.len()
+    )
+    .unwrap();
+    assert!(
+        problems.is_empty(),
+        "{} problem(s) with the disagreement table in docs/ibischk.md:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}

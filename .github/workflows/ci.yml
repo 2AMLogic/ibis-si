@@ -55,6 +55,42 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ngspice
       - run: cargo test --workspace
 
+  oracles:
+    name: external oracles (ibischk, ngspice)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IBISCHK_URL: https://ibis.org/ibischk8/ibischk800_linux_ubuntu_64.zip
+      IBISCHK_SHA256: 565842c6f1713fc7e2da83ca51a12f91672d75cb5ac47ec52d24d355662afa15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: Install ngspice from the distribution
+        run: sudo apt-get update && sudo apt-get install -y ngspice
+      - name: Install ibischk 8.0.0 from the IBIS Open Forum
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/${IBISCHK_URL##*/}"
+          curl -fsSL --retry 3 -o "${archive}" "${IBISCHK_URL}"
+          echo "${IBISCHK_SHA256}  ${archive}" | sha256sum --check --
+          unzip -q "${archive}" -d "${RUNNER_TEMP}"
+          mkdir -p "${RUNNER_TEMP}/ibischk"
+          chmod +x "${RUNNER_TEMP}/ibischk800_linux_ubuntu_64/ibischk8_64"
+          ln -s "${RUNNER_TEMP}/ibischk800_linux_ubuntu_64/ibischk8_64" "${RUNNER_TEMP}/ibischk/ibischk"
+          echo "${RUNNER_TEMP}/ibischk" >> "${GITHUB_PATH}"
+      - name: Print tool versions
+        run: |
+          set -eu
+          for tool in ngspice ibischk; do
+            command -v "${tool}" >/dev/null || { echo "${tool} is not on the path"; exit 1; }
+          done
+          ngspice -v
+          ibischk | sed -n '1p'
+      - name: Test against the oracles
+        run: cargo test --workspace
+        env:
+          IBISCHK: ibischk
+
   licence:
     name: licence gate
     runs-on: ubuntu-24.04

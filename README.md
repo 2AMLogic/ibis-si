@@ -68,13 +68,19 @@ Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
 external `ngspice` run. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
-values. Reader tests use synthetic files. A comparison
-with the IBIS Open Forum's `ibischk` parser is planned. No oracle source
-code is shared.
+values. Reader tests use synthetic files, and a differential test runs the
+IBIS Open Forum's `ibischk` on all of them and on small edits of
+`linear.ibs`. It compares the verdict and the line of the first error. Every
+disagreement is listed with its specification basis in
+[`docs/ibischk.md`](docs/ibischk.md), and an unlisted one fails the test. No
+oracle source code is shared.
 
 Run `cargo test --workspace` with `ngspice` on your path to include the
 external link comparison. A missing executable produces a named skip
-locally and a failure in CI.
+locally and a failure in CI. The `ibischk` comparison runs when `IBISCHK`
+names the program, as in `IBISCHK=ibischk cargo test --workspace`, and fails
+when the program cannot run. [`docs/ibischk.md`](docs/ibischk.md) records the
+download CI pins and its terms.
 
 ## Licence
 
