@@ -768,3 +768,68 @@ fn intersection_at_a_table_end_survives_roundoff() {
         None
     );
 }
+
+#[test]
+fn exact_intersection_at_a_grid_point_is_one_solution() {
+    // The 50 ohm fixture across the 25 ohm output meets it where 3v = v_fixture.
+    let model = buffer();
+    for v in [-3.6, 1.0, 7.2] {
+        assert_eq!(
+            dc_level(&model, Corner::Typ, DrivenState::Low, &load(3.0 * v)),
+            Some(v)
+        );
+    }
+}
+
+#[test]
+fn coincident_load_line_is_ambiguous_unless_a_residual_overflows() {
+    // From 0 V to 1 V the pulldown follows the 50 ohm load line of a 3.3 V
+    // source, so both ends of that segment are intersections.
+    let mut model = buffer();
+    model.pulldown = Some(table(&[-3.3, 0.0, 1.0, 3.3], |v| {
+        if (0.0..=1.0).contains(&v) {
+            (3.3 - v) / 50.0
+        } else {
+            v / R_DOWN
+        }
+    }));
+    let fixture = load(3.3);
+    assert_eq!(
+        dc_level(&model, Corner::Typ, DrivenState::Low, &fixture),
+        None
+    );
+    model.rising = vec![waveform(fixture, 0.0, 3.3 * 50.0 / 90.0)];
+    let report = check_model(&model);
+    let start = Subject::Waveform {
+        edge: Edge::Rising,
+        number: 0,
+    };
+    let ambiguous = of_kind(&report, FindingKind::AmbiguousDcSolution);
+    assert_eq!(ambiguous.len(), 3);
+    assert!(ambiguous
+        .iter()
+        .all(|f| f.subject == start && f.index == Some(0)));
+    // The last point's residual overflows, which takes precedence.
+    model.pulldown.as_mut().unwrap()[3].current = Corners::uniform(1e308);
+    let report = check_model(&model);
+    assert!(of_kind(&report, FindingKind::AmbiguousDcSolution).is_empty());
+    let errors = of_kind(&report, FindingKind::NonFinite);
+    assert_eq!(errors.len(), 3);
+    assert!(errors.iter().all(|f| f.subject == start));
+}
+
+#[test]
+fn released_output_meets_the_load_line_beyond_its_clamp_table() {
+    // Past the table the clamp holds its end current of ±1 V / 25 ohm, so
+    // the 50 ohm load line meets it 2 V short of v_fixture.
+    let mut model = buffer();
+    model.pullup = None;
+    model.pulldown = None;
+    model.gnd_clamp = Some(table(&[-1.0, 1.0], |v| v / R_DOWN));
+    for (v_fixture, expected) in [(-4.0, -2.0), (4.0, 2.0)] {
+        assert_eq!(
+            dc_level(&model, Corner::Typ, DrivenState::Off, &load(v_fixture)),
+            Some(expected)
+        );
+    }
+}

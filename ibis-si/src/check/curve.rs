@@ -116,11 +116,26 @@ impl State<'_> {
             Ok(if value.abs() <= rounding { 0.0 } else { value })
         };
         let mut roots: Vec<f64> = Vec::new();
+        // With no table at all the curve is zero everywhere.
+        let [first, .., last] = grid[..] else {
+            return v_source
+                .is_finite()
+                .then_some(v_source)
+                .ok_or(FindingKind::NonFinite);
+        };
+        // With no output table the curve continues flat on both sides.
+        let released = self.device.is_none();
+        // Each residual is evaluated once: a segment's left end reuses the
+        // residual of the segment before it, and a zero grid point is
+        // recorded where it is first evaluated.
+        let mut a = error(&first)?;
+        if a == 0.0 {
+            roots.push(first.0);
+        } else if released && a > 0.0 {
+            roots.push(v_source - first.1 * resistance);
+        }
         for pair in grid.windows(2) {
-            let (a, b) = (error(&pair[0])?, error(&pair[1])?);
-            if a == 0.0 {
-                roots.push(pair[0].0);
-            }
+            let b = error(&pair[1])?;
             if b == 0.0 {
                 roots.push(pair[1].0);
             } else if a != 0.0 && (a < 0.0) != (b < 0.0) {
@@ -130,21 +145,10 @@ impl State<'_> {
                 let fraction = (a / scale) / (a / scale - b / scale);
                 roots.push(pair[0].0 + (pair[1].0 - pair[0].0) * fraction);
             }
+            a = b;
         }
-        // With no output table the curve continues flat on both sides, and
-        // with no table at all it is zero everywhere.
-        if self.device.is_none() {
-            match (grid.first(), grid.last()) {
-                (Some(first), Some(last)) => {
-                    if error(first)? > 0.0 {
-                        roots.push(v_source - first.1 * resistance);
-                    }
-                    if error(last)? < 0.0 {
-                        roots.push(v_source - last.1 * resistance);
-                    }
-                }
-                _ => roots.push(v_source),
-            }
+        if released && a < 0.0 {
+            roots.push(v_source - last.1 * resistance);
         }
         if roots.iter().any(|v| !v.is_finite()) {
             return Err(FindingKind::NonFinite);
