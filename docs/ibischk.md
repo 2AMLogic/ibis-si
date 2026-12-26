@@ -58,7 +58,10 @@ of its first error.
 
 - ibischk: `File Passed` or `File Failed`, and the line of the first `ERROR`
   message when it carries one. ibischk exits 0 whether or not the file
-  passes; a run that exits otherwise or prints no verdict fails the test.
+  passes. A `[IBIS Ver]` it cannot read stops it before the verdict, with
+  one `ERROR` line and a non-zero exit; the test counts that as a rejection
+  on that line. Any other run without a verdict, or a verdict with a
+  non-zero exit, fails the test.
 - ibis-si: whether `parse` returns a file, and the line of its first error
   diagnostic.
 
@@ -71,9 +74,7 @@ so that the table stays exact. The test also fails unless at least one case is
 accepted by both tools and one is rejected by both.
 
 Agreement on these cases is not a claim that the reader enforces every rule
-ibischk does. It covers what the fixtures and the variants exercise. Issue
-#21 lists input that ibischk rejects, the reader accepts and no case covers
-yet.
+ibischk does. It covers what the fixtures and the variants exercise.
 
 ## Intended disagreements
 
@@ -86,9 +87,12 @@ Section numbers refer to [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf).
 | `board.ibs` | fails | accepts | Neither `[Model]` has a `[Ramp]`, which §6.1 requires for an `I/O` or `Output` model. Required coverage is left to later stages. |
 | `vendor-extension.ibs` | fails at line 9 | accepts | Lines 9 and 16 are `[Comment Char]` lines whose trailing comments use the previous comment character (§3.2 rule 5); see `linear:comment-char-then-old-comment`. Line 14 is the unknown keyword `[Vendor_Field]`, which the reader keeps with a warning (§3.3); see `linear:keyword-unknown`. Lines 22 to 26 hold a one-row `[Pullup]`, a `[Ramp]` without `dV/dt_f` and a `[Rising Waveform]` without its fixture, which the reader keeps as text (§6.1); see `linear:pullup-one-row`. |
 | `linear:file-name-missing` | fails | accepts | `[File Name]` is required (§4). Required coverage is left to later stages. |
+| `linear:version-1-1` | fails at line 17 | accepts | The file declares version 1.1, and ibischk reads it with the rules of that version: it reports `Vmeas`, `Rref` and `Vref` on lines 17 to 19, `[POWER Clamp]`, `[GND Clamp]` and `R_load` as unknown. The reader accepts 1.1, which §4 lists, but reads every version with the same keywords. `[IBIS Ver]` tells a parser "the kinds of data types that are present in the file" (§4); version-specific keyword sets are left to later stages. |
 | `linear:manufacturer-missing` | fails | accepts | `[Manufacturer]` is required (§5). Required coverage is left to later stages. |
 | `linear:package-parameter-missing` | fails | accepts | `R_pkg` is a sub-parameter of `[Package]` (§5). Required coverage is left to later stages. |
+| `linear:package-case-and-units` | passes | rejects at line 8 | `R_pkg` is spelled `r_PKG`. Content is case-sensitive except for reserved words and keywords (§3.2 rule 1), and a sub-parameter name is neither (§3.2 rules 2, 6 and 7). ibischk folds the case of `[Package]` and `[Pin]` header names but not of `[Model]` and `[Component]` sub-parameters; see `linear:vinh-name-case`. |
 | `linear:pin-table-missing` | fails | accepts | `[Pin]` is required (§5). Required coverage is left to later stages. |
+| `linear:pin-header-case` | passes | rejects at line 11 | The `[Pin]` column headers are spelled `Signal_Name Model_Name`. Content is case-sensitive except for reserved words and keywords (§3.2 rule 1), and a column-header name is neither (§3.2 rules 2, 6 and 7). ibischk accepts the folded spelling; see `linear:package-case-and-units`. |
 | `linear:model-type-missing` | fails | accepts | `Model_type` is required (§6.1). Required coverage is left to later stages. |
 | `linear:c-comp-missing` | fails | accepts | `C_comp` is required unless the four `C_comp_*` values are given (§6.1). Required coverage is left to later stages. |
 | `linear:voltage-range-missing` | fails | accepts | `[Voltage Range]` is required unless the four reference keywords are given (§6.1). Required coverage is left to later stages. |

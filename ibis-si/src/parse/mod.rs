@@ -3,8 +3,22 @@
 //! and 6.1 (model attributes and voltage references).
 //!
 //! [`parse`] borrows names and text from the input. It checks the file
-//! envelope and the syntax of supported sections. It leaves cross-references,
-//! required section coverage and electrical checks to later stages.
+//! envelope and the syntax of supported sections:
+//!
+//! - `[IBIS Ver]` names a version the specification lists, 1.0 to 8.0 (§4;
+//!   the list is §2 of [IBIS 8.0](https://ibis.org/ver8.0/ver8_0.pdf)).
+//!   Every version is then read with the same keywords.
+//! - Component, manufacturer, model and selector names and the `[Date]`
+//!   argument have at most 40 characters, pin names at most 5, and a pin
+//!   name is not repeated within a `[Pin]` (§§4, 5 and 6.1).
+//! - Sub-parameter names and values are case-sensitive (§3.2 rule 1).
+//!   `Vinh`, `Vinl`, `Vmeas`, `Cref`, `Rref` and `Vref` are written
+//!   `name = value`; the other sub-parameters take no `=` (§§5 and 6.1).
+//! - `Model_type`, `Polarity` and `Enable` take the values §6.1 lists;
+//!   `Si_location` and `Timing_location` are `Die` or `Pin` (§5).
+//!
+//! It leaves cross-references, required section coverage, version-specific
+//! keyword sets and electrical checks to later stages.
 //! A [`ModelSection`] records what the file says, including unavailable
 //! corners. The checker's [`crate::model::Model`] needs I-V and V-T tables
 //! which this reader currently preserves as [`Section`]s.

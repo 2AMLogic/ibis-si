@@ -53,6 +53,22 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 7.2\nextra\n")],
     ),
     (
+        "version-7-3",
+        &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 7.3\n")],
+    ),
+    (
+        "version-9-9",
+        &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 9.9\n")],
+    ),
+    (
+        "version-8-0",
+        &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 8.0\n")],
+    ),
+    (
+        "version-1-1",
+        &[("[IBIS Ver] 7.2\n", "[IBIS Ver] 1.1\n")],
+    ),
+    (
         "file-name-empty",
         &[("[File Name] linear.ibs", "[File Name]")],
     ),
@@ -63,6 +79,14 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     (
         "file-name-missing",
         &[("[File Name] linear.ibs\n", "")],
+    ),
+    (
+        "date-long",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Date] DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n")],
+    ),
+    (
+        "date-length-limit",
+        &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Date] DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n")],
     ),
     (
         "end-argument",
@@ -185,6 +209,38 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         &[("[Component] Driver\n", "[Component] Driver\nMode on\n")],
     ),
     (
+        "component-name-long",
+        &[("[Component] Driver", "[Component] CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")],
+    ),
+    (
+        "component-name-length-limit",
+        &[("[Component] Driver", "[Component] CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")],
+    ),
+    (
+        "si-location-invalid",
+        &[("[Component] Driver\n", "[Component] Driver\nSi_location Board\n")],
+    ),
+    (
+        "si-location-case",
+        &[("[Component] Driver\n", "[Component] Driver\nSi_location die\n")],
+    ),
+    (
+        "si-location-equals",
+        &[("[Component] Driver\n", "[Component] Driver\nSi_location=Die\n")],
+    ),
+    (
+        "si-location-equals-spaces",
+        &[
+            ("[Component] Driver\n", "[Component] Driver\nSi_location = Die\n"),
+        ],
+    ),
+    (
+        "timing-location-invalid",
+        &[
+            ("[Component] Driver\n", "[Component] Driver\nTiming_location Board\n"),
+        ],
+    ),
+    (
         "manufacturer-name-missing",
         &[("[Manufacturer] Example Lab", "[Manufacturer]")],
     ),
@@ -195,6 +251,14 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     (
         "manufacturer-missing",
         &[("[Manufacturer] Example Lab\n", "")],
+    ),
+    (
+        "manufacturer-name-long",
+        &[("[Manufacturer] Example Lab", "[Manufacturer] MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM")],
+    ),
+    (
+        "manufacturer-name-length-limit",
+        &[("[Manufacturer] Example Lab", "[Manufacturer] MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM")],
     ),
     (
         "package-typ-na",
@@ -246,12 +310,44 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "r-pkg-equals",
+        &[("R_pkg 1m NA NA", "R_pkg = 1m NA NA")],
+    ),
+    (
         "pin-four-columns",
         &[("A OUT Linear", "A OUT Linear X")],
     ),
     (
         "pin-two-columns",
         &[("A OUT Linear", "A OUT")],
+    ),
+    (
+        "pin-name-long",
+        &[("A OUT Linear", "ABCDEF OUT Linear")],
+    ),
+    (
+        "pin-name-length-limit",
+        &[("A OUT Linear", "ABCDE OUT Linear")],
+    ),
+    (
+        "pin-names-case-sensitive",
+        &[("A OUT Linear\n", "A OUT Linear\na RETURN Linear\n")],
+    ),
+    (
+        "signal-name-long",
+        &[("A OUT Linear", "A SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS Linear")],
+    ),
+    (
+        "signal-name-length-limit",
+        &[("A OUT Linear", "A SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS Linear")],
+    ),
+    (
+        "pin-model-name-long",
+        &[("A OUT Linear", "A OUT MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM")],
+    ),
+    (
+        "pin-duplicate",
+        &[("A OUT Linear\n", "A OUT Linear\nA RETURN Linear\n")],
     ),
     (
         "pin-header-four-columns",
@@ -268,6 +364,12 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     (
         "pin-header-unknown",
         &[("[Pin] signal_name model_name", "[Pin] signal_name model_name X_pin")],
+    ),
+    (
+        "pin-header-case",
+        &[
+            ("[Pin] signal_name model_name", "[Pin] Signal_Name Model_Name"),
+        ],
     ),
     (
         "pin-overrides",
@@ -358,8 +460,53 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "selector-name-long",
+        &[(
+            "[Model] Linear",
+            "[Model Selector] PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP\nLinear Fast buffer\n[Model] Linear",
+        )],
+    ),
+    (
+        "selector-name-length-limit",
+        &[(
+            "[Model] Linear",
+            "[Model Selector] PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP\nLinear Fast buffer\n[Model] Linear",
+        )],
+    ),
+    (
+        "selector-model-long",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            (
+                "[Model] Linear",
+                "[Model Selector] Pick\nMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM Fast buffer\n[Model] MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+            ),
+        ],
+    ),
+    (
+        "selector-model-length-limit",
+        &[
+            ("A OUT Linear", "A OUT Pick"),
+            (
+                "[Model] Linear",
+                "[Model Selector] Pick\nMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM Fast buffer\n[Model] MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+            ),
+        ],
+    ),
+    (
         "model-name-missing",
         &[("[Model] Linear", "[Model]")],
+    ),
+    (
+        "model-name-long",
+        &[("[Model] Linear", "[Model] MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM")],
+    ),
+    (
+        "model-name-length-limit",
+        &[
+            ("[Model] Linear", "[Model] MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"),
+            ("A OUT Linear", "A OUT MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"),
+        ],
     ),
     (
         "model-type-duplicate",
@@ -376,6 +523,30 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     (
         "model-type-rows",
         &[("Model_type I/O\n", "Model_type I/O\nextra\n")],
+    ),
+    (
+        "model-type-invalid",
+        &[("Model_type I/O", "Model_type Foo")],
+    ),
+    (
+        "model-type-case",
+        &[("Model_type I/O", "Model_type i/o")],
+    ),
+    (
+        "model-type-equals",
+        &[("Model_type I/O", "Model_type = I/O")],
+    ),
+    (
+        "model-type-name-case",
+        &[("Model_type I/O", "model_type I/O")],
+    ),
+    (
+        "polarity-invalid",
+        &[("Model_type I/O\n", "Model_type I/O\nPolarity Foo\n")],
+    ),
+    (
+        "enable-invalid",
+        &[("Model_type I/O\n", "Model_type I/O\nEnable Foo\n")],
     ),
     (
         "model-parameter-unknown",
@@ -402,6 +573,14 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         &[("C_comp 1p NA NA\n", "")],
     ),
     (
+        "c-comp-equals",
+        &[("C_comp 1p NA NA", "C_comp  =  1p NA NA")],
+    ),
+    (
+        "c-comp-name-case",
+        &[("C_comp 1p NA NA", "C_COMP 1p NA NA")],
+    ),
+    (
         "vinl-text",
         &[("Vinl = 0.8", "Vinl = abc")],
     ),
@@ -412,6 +591,18 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     (
         "vinl-value-missing",
         &[("Vinl = 0.8", "Vinl =")],
+    ),
+    (
+        "vinh-without-equals",
+        &[("Vinh = 2.0", "Vinh 2.0")],
+    ),
+    (
+        "vinh-name-case",
+        &[("Vinh = 2.0", "VINH = 2.0")],
+    ),
+    (
+        "rref-without-equals",
+        &[("Rref = 1MOhm", "Rref 1MOhm")],
     ),
     (
         "vinl-overflow",
@@ -602,27 +793,27 @@ fn ibischk(program: &OsStr, path: &Path) -> (String, Outcome) {
             _ => {}
         }
     }
-    let accepted = verdict.unwrap_or_else(|| {
-        panic!(
+    let line = line.flatten();
+    let accepted = match verdict {
+        Some(accepted) => {
+            assert!(
+                output.status.success(),
+                "ibischk {} on {}:\n{stdout}\n{stderr}",
+                output.status,
+                path.display()
+            );
+            accepted
+        }
+        // A version it cannot read stops ibischk before its verdict.
+        None if line.is_some() => false,
+        None => panic!(
             "ibischk gave no verdict on {} (status {}):\n{stdout}\n{stderr}",
             path.display(),
             output.status
-        )
-    });
-    assert!(
-        output.status.success(),
-        "ibischk {} on {}:\n{stdout}\n{stderr}",
-        output.status,
-        path.display()
-    );
+        ),
+    };
     let banner = stdout.lines().next().unwrap_or_default().to_owned();
-    (
-        banner,
-        Outcome {
-            accepted,
-            line: line.flatten(),
-        },
-    )
+    (banner, Outcome { accepted, line })
 }
 
 /// The rows of the disagreement table, in file order.
