@@ -313,22 +313,28 @@ fn pins<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Vec<Pin
     }
     let mut pins = Vec::new();
     for row in &section.rows {
-        let fields: Vec<_> = row.text.split_ascii_whitespace().collect();
+        let mut fields = row.text.split_ascii_whitespace();
         let error = |message| Diagnostic::error(row.line, section.keyword, message);
-        if fields.len() != 3 && (fields.len() != 6 || columns.len() != 5) {
+        let (Some(name), Some(signal), Some(model)) = (fields.next(), fields.next(), fields.next())
+        else {
+            diagnostics.push(error("expected three columns or six with pin headers"));
+            continue;
+        };
+        let remaining = fields.clone().count();
+        if remaining != 0 && (remaining != 3 || columns.len() != 5) {
             diagnostics.push(error("expected three columns or six with pin headers"));
             continue;
         }
         let mut pin = Pin {
             line: row.line,
-            name: fields[0],
-            signal: fields[1],
-            model: fields[2],
+            name,
+            signal,
+            model,
             r_pin: None,
             l_pin: None,
             c_pin: None,
         };
-        for (column, value) in columns[2..].iter().zip(&fields[3..]) {
+        for (column, value) in columns[2..].iter().zip(fields) {
             let slot = match *column {
                 "r_pin" => &mut pin.r_pin,
                 "l_pin" => &mut pin.l_pin,
