@@ -29,7 +29,11 @@ The [reader](ibis-si/src/parse/mod.rs) parses components, package defaults,
 pin overrides, model selectors and model attributes using
 [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–6.1. It expects ASCII
 lines ending in LF or CRLF, starting with `[IBIS Ver]` after any comments
-and ending with `[End]`. Numbers use base units. In a typ/min/max row,
+and ending with `[End]`. The declared version shall be one the
+specification names, 1.0 to 8.0. Names shall fit the length limits of
+§§4–6.1, sub-parameter names are case-sensitive, and `Vinh`, `Vinl`,
+`Vmeas`, `Cref`, `Rref` and `Vref` are written with `=`. Numbers use base
+units. In a typ/min/max row,
 typ must be numeric and `NA` in either other column becomes JSON `null`.
 Unsupported sections, including I-V, ramp and waveform tables, are retained
 as text with a warning. The reader leaves cross-reference and electrical

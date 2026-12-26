@@ -260,6 +260,283 @@ fn malformed_sections_and_fields() {
     }
 }
 
+#[test]
+fn versions_the_specification_does_not_name_are_rejected() {
+    for version in [
+        "7.3", "8.1", "9.9", "10.0", "07.2", "7.20", "7.2.0", "7", "x", "7.2V", "7_2",
+    ] {
+        let text = format!("[IBIS Ver] {version}\n[End]\n");
+        assert_error(text.as_bytes(), 1, "IBIS Ver", "approved IBIS version");
+    }
+}
+
+#[test]
+fn long_names_repeated_pins_and_unlisted_values_report_their_line() {
+    let long = "N".repeat(41);
+    for (body, line, keyword, reason) in [
+        (
+            format!("[Component] {long}"),
+            2,
+            "Component",
+            "40 characters",
+        ),
+        (
+            format!("[Component] C\n[Manufacturer] {long}"),
+            3,
+            "Manufacturer",
+            "40 characters",
+        ),
+        (format!("[Date] {long}"), 2, "Date", "40 characters"),
+        (
+            "[Component] C\n[Pin] signal_name model_name\nABCDEF OUT GND".into(),
+            4,
+            "Pin",
+            "pin name exceeds 5 characters",
+        ),
+        (
+            format!("[Component] C\n[Pin] signal_name model_name\nA {long} GND"),
+            4,
+            "Pin",
+            "signal name exceeds 40 characters",
+        ),
+        (
+            format!("[Component] C\n[Pin] signal_name model_name\nA OUT {long}"),
+            4,
+            "Pin",
+            "model name exceeds 40 characters",
+        ),
+        (format!("[Model] {long}"), 2, "Model", "40 characters"),
+        (
+            format!("[Model Selector] {long}\nM option"),
+            2,
+            "Model Selector",
+            "40 characters",
+        ),
+        (
+            format!("[Model Selector] S\n{long} option"),
+            3,
+            "Model Selector",
+            "model name exceeds 40 characters",
+        ),
+        (
+            "[Component] C\n[Pin] signal_name model_name\nA OUT GND\nA RETURN GND".into(),
+            5,
+            "Pin",
+            "repeated",
+        ),
+        (
+            "[Component] C\nSi_location Board".into(),
+            3,
+            "Component",
+            "Die or Pin",
+        ),
+        (
+            "[Component] C\nSi_location die".into(),
+            3,
+            "Component",
+            "Die or Pin",
+        ),
+        (
+            "[Component] C\nTiming_location Board".into(),
+            3,
+            "Component",
+            "Die or Pin",
+        ),
+        (
+            "[Model] M\nModel_type Foo".into(),
+            3,
+            "Model",
+            "Model_type value",
+        ),
+        (
+            "[Model] M\nModel_type i/o".into(),
+            3,
+            "Model",
+            "Model_type value",
+        ),
+        (
+            "[Model] M\nModel_type Input\nPolarity Foo".into(),
+            4,
+            "Model",
+            "Non-Inverting or Inverting",
+        ),
+        (
+            "[Model] M\nModel_type Input\nPolarity non-inverting".into(),
+            4,
+            "Model",
+            "Non-Inverting or Inverting",
+        ),
+        (
+            "[Model] M\nModel_type Input\nEnable Foo".into(),
+            4,
+            "Model",
+            "Active-High or Active-Low",
+        ),
+        (
+            "[Model] M\nModel_type Input\nEnable ACTIVE-LOW".into(),
+            4,
+            "Model",
+            "Active-High or Active-Low",
+        ),
+    ] {
+        let text = format!("[IBIS Ver] 7.2\n{body}\n[End]\n");
+        assert_error(text.as_bytes(), line, keyword, reason);
+    }
+}
+
+#[test]
+fn subparameter_names_are_case_sensitive_and_follow_their_spelling() {
+    for (body, line, keyword, reason) in [
+        (
+            "[Component] C\n[Package]\nr_PKG 1 NA NA",
+            4,
+            "Package",
+            "unknown package parameter",
+        ),
+        (
+            "[Component] C\n[Package]\nR_pkg = 1 NA NA",
+            4,
+            "Package",
+            "unexpected =",
+        ),
+        (
+            "[Component] C\nSI_LOCATION Die",
+            3,
+            "Component",
+            "unknown component",
+        ),
+        (
+            "[Component] C\nSi_location=Die",
+            3,
+            "Component",
+            "unexpected =",
+        ),
+        (
+            "[Component] C\nSi_location = Die",
+            3,
+            "Component",
+            "unexpected =",
+        ),
+        (
+            "[Component] C\n[Pin] Signal_Name Model_Name\nA OUT GND",
+            3,
+            "Pin",
+            "headers",
+        ),
+        (
+            "[Component] C\n[Pin] signal_name model_name R_PIN L_PIN C_PIN\nA OUT GND 1 1 1",
+            3,
+            "Pin",
+            "headers",
+        ),
+        (
+            "[Model] M\nmodel_type I/O",
+            3,
+            "Model",
+            "unknown model parameter",
+        ),
+        (
+            "[Model] M\nVINH = 2.0",
+            3,
+            "Model",
+            "unknown model parameter",
+        ),
+        (
+            "[Model] M\nC_COMP 1p NA NA",
+            3,
+            "Model",
+            "unknown model parameter",
+        ),
+        ("[Model] M\nVinh 2.0", 3, "Model", "name = value"),
+        ("[Model] M\nRref 1", 3, "Model", "name = value"),
+        ("[Model] M\nModel_type = I/O", 3, "Model", "unexpected ="),
+        ("[Model] M\nC_comp = 1p NA NA", 3, "Model", "unexpected ="),
+    ] {
+        let text = format!("[IBIS Ver] 7.2\n{body}\n[End]\n");
+        assert_error(text.as_bytes(), line, keyword, reason);
+    }
+}
+
+#[test]
+fn named_versions_and_names_at_their_limits_are_accepted() {
+    for version in [
+        "1.0", "1.1", "2.0", "2.1", "3.0", "3.1", "3.2", "4.0", "4.1", "4.2", "5.0", "5.1", "6.0",
+        "6.1", "7.0", "7.1", "7.2", "8.0",
+    ] {
+        let text = format!("| note\n[IBIS Ver]  {version} \n[End]\r\n");
+        let file = parse(text.as_bytes()).unwrap();
+        assert!(
+            file.diagnostics.is_empty(),
+            "{version}: {:?}",
+            file.diagnostics
+        );
+        assert_eq!(file.version, version);
+    }
+    let limit = |c: char| c.to_string().repeat(40);
+    let (component, maker, model, picker) = (limit('N'), limit('M'), limit('B'), limit('P'));
+    let input = format!(
+        "[IBIS Ver] 7.2\n[Date] {} | date\n[Component] {component}\nSi_location Die\n\
+         Timing_location Pin\n[Manufacturer] {maker}\n[Package]\nR_pkg 1m NA NA\n\
+         [Pin] signal_name model_name R_pin L_pin C_pin\n\
+         ABCDE {} {picker} NA 2n NA\na {} {model} 2m NA 2p\n\
+         [Model Selector] {picker}\n{model} Fast buffer option\n[Model] {model}\n\
+         Model_type I/O\nPolarity Non-Inverting\nEnable Active-High\nVinh=2.0V\n\
+         Vinl = 0.8\nC_comp 1p NA NA\n[End]\n",
+        "D".repeat(40),
+        limit('S'),
+        limit('s')
+    );
+    let file = parse(input.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    assert_eq!(file.metadata[0].keyword, "Date");
+    let port = &file.components[0];
+    assert_eq!(port.name, component);
+    assert_eq!(port.si_location, Some("Die"));
+    assert_eq!(port.timing_location, Some("Pin"));
+    assert_eq!(port.manufacturer, Some(maker.as_str()));
+    let names: Vec<_> = port.pins.iter().map(|pin| (pin.name, pin.signal)).collect();
+    assert_eq!(
+        names,
+        [("ABCDE", limit('S').as_str()), ("a", limit('s').as_str())]
+    );
+    assert_eq!(port.pins[0].model, picker);
+    assert_eq!(port.pins[0].l_pin, Some(2e-9));
+    assert_eq!(port.pins[1].model, model);
+    assert_eq!(
+        (port.pins[1].r_pin, port.pins[1].c_pin),
+        (Some(2e-3), Some(2e-12))
+    );
+    let selector = &file.model_selectors[0];
+    assert_eq!(
+        (selector.name, selector.entries[0].model),
+        (picker.as_str(), model.as_str())
+    );
+    assert_eq!(file.models[0].name, model);
+    assert_eq!(file.models[0].model_type, Some("I/O"));
+    assert_eq!(file.models[0].polarity, Some("Non-Inverting"));
+    assert_eq!(file.models[0].enable, Some("Active-High"));
+    assert_eq!(
+        (file.models[0].vinh, file.models[0].vinl),
+        (Some(2.0), Some(0.8))
+    );
+}
+
+#[test]
+fn a_repeated_pin_name_keeps_the_first_pin_and_the_rows_after_it() {
+    let input = b"[IBIS Ver] 7.2\n[Component] Port\n[Pin] signal_name model_name\n\
+                  A A GND\nA RETURN GND\nB B GND\n[End]\n";
+    let file = parse(input).unwrap_err().partial;
+    assert_eq!(
+        diagnostic_details(&file),
+        [(5, "Pin", "pin name repeated in this [Pin]")]
+    );
+    let pins = &file.components[0].pins;
+    assert_eq!(
+        pins.iter().map(|p| (p.line, p.name)).collect::<Vec<_>>(),
+        [(4, "A"), (6, "B")]
+    );
+}
+
 fn diagnostic_details<'a, 'b>(file: &'b IbisFile<'a>) -> Vec<(usize, &'a str, &'b str)> {
     file.diagnostics
         .iter()
