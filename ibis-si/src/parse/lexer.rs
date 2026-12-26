@@ -4,10 +4,6 @@
 
 use super::{Diagnostic, Row, Section};
 
-pub(super) fn key(keyword: &str) -> String {
-    keyword.to_ascii_lowercase().replace('_', " ")
-}
-
 fn content(line: &str, comment: char) -> &str {
     line.split_once(comment)
         .map_or(line, |(data, _)| data)
@@ -96,8 +92,9 @@ pub(super) fn sections<'a>(
                 ));
                 continue;
             }
-            let name = key(keyword);
-            if name == "comment char" {
+            if keyword.eq_ignore_ascii_case("comment char")
+                || keyword.eq_ignore_ascii_case("comment_char")
+            {
                 // The keyword was recognized in the stripped text, but the
                 // argument can start with the active comment character.
                 let argument = &raw[keyword.len() + 2..];
@@ -111,7 +108,7 @@ pub(super) fn sections<'a>(
                 }
                 continue;
             }
-            ended = name == "end";
+            ended = keyword.eq_ignore_ascii_case("end");
             sections.push(Section {
                 line,
                 keyword,

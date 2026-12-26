@@ -62,6 +62,7 @@ fn keywords_normalize_but_data_does_not() {
         .replace("[IBIS Ver]", "[IbIs_vEr]")
         .replace("[Component]", "[COMPONENT]")
         .replace("[Voltage Range]", "[vOltagE_rAnge]")
+        .replace("[End]", "[eNd]")
         .replace('\n', "\r\n");
     assert_eq!(
         parse(variant.as_bytes()).unwrap(),
@@ -123,6 +124,14 @@ fn comments_can_change_in_a_table_and_unsupported_sections_survive() {
     );
     assert_eq!(file.unknown.len(), warnings.len());
     assert_eq!(file.unknown[1].rows[0].text, "0 0 NA NA");
+    let text = include_str!("fixtures/vendor-extension.ibs");
+    let variant = text
+        .replace("[Comment_Char] !_char", "[cOmMent_ChAr] !_char")
+        .replace("[End]", "[eNd]");
+    assert_eq!(
+        parse(variant.as_bytes()).unwrap(),
+        parse(text.as_bytes()).unwrap()
+    );
 }
 
 #[test]
@@ -195,6 +204,7 @@ fn malformed_lines_and_incomplete_envelopes() {
         ),
         ("[IBIS Ver] 7.2\n[Component] C\n", 2, "End", "missing"),
         ("[IBIS Ver] 7.2\n[End]\n[Component] C\n", 3, "End", "after"),
+        ("[IBIS Ver] 7.2\n[eNd]\n[Component] C\n", 3, "End", "after"),
         ("[IBIS Ver] 7.2\n[End] data\n", 2, "End", "argument"),
         ("[IBIS Ver] 7.2\n[End]", 2, "file", "termination"),
         ("[IBIS Ver] 7.2\n| \u{0080}\n[End]\n", 2, "file", "ASCII"),

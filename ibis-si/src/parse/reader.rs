@@ -1,13 +1,17 @@
 //! IBIS 7.2 §§3.3–4 (keyword hierarchy and header), 5 (component,
 //! package, pin and selector), 6.1 and 9 (model statement and corners).
 
-use super::lexer::{key, number, optional_number};
+use super::lexer::{number, optional_number};
 use super::{
     Component, Corners, Diagnostic, IbisFile, ModelSection, ModelSelector, Package, Pin, Section,
     Selection, Severity,
 };
 
 type Diagnostics<'a> = Vec<Diagnostic<'a>>;
+
+fn key(keyword: &str) -> String {
+    keyword.to_ascii_lowercase().replace('_', " ")
+}
 
 /// The versions §2 of [IBIS 8.0](https://ibis.org/ver8.0/ver8_0.pdf) names
 /// for the file format. §4 asks for "the number of an approved IBIS
@@ -94,18 +98,18 @@ enum Owner {
 pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     let mut owner = Owner::File;
     let diagnostics = &mut file.diagnostics;
-    if !sections
-        .first()
-        .is_some_and(|s| key(s.keyword) == "ibis ver")
-    {
+    let mut sections = sections
+        .into_iter()
+        .map(|section| (key(section.keyword), section))
+        .peekable();
+    if !sections.peek().is_some_and(|(name, _)| name == "ibis ver") {
         diagnostics.push(Diagnostic::error(
             1,
             "IBIS Ver",
             "expected [IBIS Ver] first",
         ));
     }
-    for section in sections {
-        let name = key(section.keyword);
+    for (name, section) in sections {
         let argument = section.argument;
         let line = section.line;
         let error = |message| Diagnostic::error(line, section.keyword, message);
