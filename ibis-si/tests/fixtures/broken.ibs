@@ -1,0 +1,18 @@
+[IBIS Ver] 7.2
+[File Name] broken.ibs
+[File Rev] 0
+[Component] Broken
+[Manufacturer] Example Lab
+[Package]
+R_pkg NA 1m 2m
+L_pkg 4n 5n
+C_pkg 1p NA bogus
+[Pin] signal_name model_name
+1 OUT
+[Model Selector] Options
+Buffer
+[Model] Buffer
+Model_type Output
+C_comp NA NA NA
+[Voltage Range] NA 2.7 3.1
+[End]

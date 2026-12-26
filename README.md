@@ -17,6 +17,35 @@ and main cursor at every sampling phase, width at a threshold, and the two
 bit patterns behind the worst case. A report holds at most 4,096 phases and
 10,000 cursors per phase. Larger requests return an error.
 
+## Inspect an IBIS file
+
+Run `ibis-si inspect <file>` or try the synthetic example from the workspace root.
+
+```sh
+cargo run --quiet -- inspect ibis-si/tests/fixtures/board.ibs
+```
+
+The [reader](ibis-si/src/parse/mod.rs) parses components, package defaults,
+pin overrides, model selectors and model attributes using
+[IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–6.1. It expects ASCII
+lines ending in LF or CRLF, starting with `[IBIS Ver]` after any comments
+and ending with `[End]`. Numbers use base units. In a typ/min/max row,
+typ must be numeric and `NA` in either other column becomes JSON `null`.
+Unsupported sections, including I-V, ramp and waveform tables, are retained
+as text with a warning. The reader leaves cross-reference and electrical
+checks to later stages.
+
+The command prints one JSON object. Each list, including nested rows and
+diagnostics, has a `total`, a `limit` of 16 and the first 16 or fewer `items`
+in file order. The Rust API keeps every entry. Diagnostics include the
+severity, one-based line, keyword and message.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | `ok` is true. The file may have warnings. |
+| 1 | `ok` is false. The report includes partial results, even if an error falls beyond the preview. |
+| 2 | Command or I/O error, reported on stderr. |
+
 ## Why build this
 
 Board and package designers need to know whether a link will work before the board exists. IBIS files describe a chip's buffers without its transistors, and Touchstone files describe the channel. `ibis-si` joins the two in one MIT Rust engine: it reads the buffer model, takes the channel from [sparam](https://github.com/2AMLogic/sparam), and answers with waveforms, eye height, eye width and bit-error-rate contours an agent can read.
@@ -39,8 +68,9 @@ Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
 external `ngspice` run. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
-values. The planned IBIS reader will use the IBIS Open Forum's
-`ibischk` parser as its external reference. No oracle source code is shared.
+values. Reader tests use synthetic files. A comparison
+with the IBIS Open Forum's `ibischk` parser is planned. No oracle source
+code is shared.
 
 Run `cargo test --workspace` with `ngspice` on your path to include the
 external link comparison. A missing executable produces a named skip
