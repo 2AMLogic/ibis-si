@@ -1,7 +1,7 @@
 //! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1.
 
 use ibis_si::model::Corners;
-use ibis_si::parse::{parse, Severity};
+use ibis_si::parse::{parse, IbisFile, Severity};
 
 const BOARD: &str = include_str!("fixtures/board.ibs");
 
@@ -258,6 +258,60 @@ fn malformed_sections_and_fields() {
         let text = format!("[IBIS Ver] 7.2\n{body}\n[End]\n");
         assert_error(text.as_bytes(), line, keyword, reason);
     }
+}
+
+fn diagnostic_details<'a, 'b>(file: &'b IbisFile<'a>) -> Vec<(usize, &'a str, &'b str)> {
+    file.diagnostics
+        .iter()
+        .map(|d| (d.line, d.keyword, d.message.as_str()))
+        .collect()
+}
+
+#[test]
+fn wrong_width_pin_rows_report_one_error_each_and_keep_the_next_row() {
+    let input = b"[IBIS Ver] 7.2\n[Component] Port\n[Pin] signal_name model_name\n\
+                  A A GND extra\nB B GND 1p 2n 3p\nC C GND\n[End]\n";
+    let file = parse(input).unwrap_err().partial;
+    assert_eq!(
+        diagnostic_details(&file),
+        [
+            (4, "Pin", "expected three columns or six with pin headers"),
+            (5, "Pin", "expected three columns or six with pin headers"),
+        ]
+    );
+    let pins = &file.components[0].pins;
+    assert_eq!(
+        pins.iter().map(|p| (p.line, p.name)).collect::<Vec<_>>(),
+        [(6, "C")]
+    );
+}
+
+#[test]
+fn a_bad_numeric_override_keeps_the_pin_and_its_valid_overrides() {
+    let input = b"[IBIS Ver] 7.2\n[Component] Port\n\
+                  [Pin] signal_name model_name C_pin R_pin L_pin\n\
+                  A A GND 5pF bogus 2nH\nB B GND NA 1 NA\n[End]\n";
+    let file = parse(input).unwrap_err().partial;
+    assert_eq!(
+        diagnostic_details(&file),
+        [(4, "Pin", "expected a finite number")]
+    );
+    let pins = &file.components[0].pins;
+    let first = &pins[0];
+    assert_eq!(
+        (first.line, first.name, first.signal, first.model),
+        (4, "A", "A", "GND")
+    );
+    assert_eq!(
+        (first.r_pin, first.l_pin, first.c_pin),
+        (None, Some(2e-9), Some(5e-12))
+    );
+    let second = &pins[1];
+    assert_eq!((second.line, second.name), (5, "B"));
+    assert_eq!(
+        (second.r_pin, second.l_pin, second.c_pin),
+        (Some(1.), None, None)
+    );
 }
 
 #[test]
