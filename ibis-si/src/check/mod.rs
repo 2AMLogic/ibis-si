@@ -564,7 +564,7 @@ impl Checker<'_> {
         }
     }
 
-    fn monotonicity(&mut self, corner: Corner, name: DrivenState, state: &State) {
+    fn monotonicity(&mut self, corner: Corner, name: DrivenState, state: &State<'_>) {
         let subject = Subject::State(name);
         let grid = match state.combined() {
             Ok(grid) => grid,
@@ -625,8 +625,8 @@ impl Checker<'_> {
         edge: Edge,
         number: usize,
         waveform: &Waveform,
-        high: Option<&State>,
-        low: Option<&State>,
+        high: Option<&State<'_>>,
+        low: Option<&State<'_>>,
     ) {
         let subject = Subject::Waveform { edge, number };
         let at = Some(corner);
@@ -726,7 +726,7 @@ impl Checker<'_> {
             let usable = clamps_usable && has_output && (!present || device.is_some());
             usable.then(|| State {
                 device,
-                clamps: clamps.clone(),
+                clamps: &clamps,
             })
         };
         let high = state(model.pullup.is_some(), pullup);
@@ -751,7 +751,7 @@ impl Checker<'_> {
             if clamps_usable {
                 let off = State {
                     device: None,
-                    clamps: clamps.clone(),
+                    clamps: &clamps,
                 };
                 self.monotonicity(corner, DrivenState::Off, &off);
             } else {
@@ -798,7 +798,7 @@ impl Source {
     }
 
     /// Voltage at the measurement node with the buffer in `state`.
-    fn level(&self, state: &State) -> Result<f64, FindingKind> {
+    fn level(&self, state: &State<'_>) -> Result<f64, FindingKind> {
         let die = state.solve(self.voltage, self.r_total)?;
         let fraction = self.r_fixture / self.r_total;
         let level = self.voltage * (1.0 - fraction) + die * fraction;
@@ -846,7 +846,10 @@ pub fn dc_level(
         None => None,
     };
     Source::new(fixture, corner)?
-        .level(&State { device, clamps })
+        .level(&State {
+            device,
+            clamps: &clamps,
+        })
         .ok()
 }
 

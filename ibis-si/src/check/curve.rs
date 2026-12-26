@@ -7,7 +7,7 @@ use super::{FindingKind, CURRENT_EPS};
 pub(super) const VOLTAGE_EPS: f64 = 1e-9;
 
 /// `(pad voltage, current)` points with strictly increasing voltage.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Curve(Vec<(f64, f64)>);
 
 impl Curve {
@@ -62,12 +62,12 @@ impl Curve {
 }
 
 /// An output table (or none) in parallel with the clamp tables that exist.
-pub(super) struct State {
+pub(super) struct State<'a> {
     pub(super) device: Option<Curve>,
-    pub(super) clamps: Vec<Curve>,
+    pub(super) clamps: &'a [Curve],
 }
 
-impl State {
+impl State<'_> {
     /// The combined curve on the union of the breakpoints of all tables,
     /// limited to the output table's range when there is one. An output table
     /// is never extrapolated; a clamp holds its end current outside its table.
@@ -76,7 +76,7 @@ impl State {
             Some(d) => (d.first().0, d.last().0),
             None => (f64::NEG_INFINITY, f64::INFINITY),
         };
-        let tables = || self.device.iter().chain(&self.clamps);
+        let tables = || self.device.iter().chain(self.clamps);
         let mut grid: Vec<f64> = tables()
             .flat_map(|c| c.0.iter().map(|p| p.0))
             .filter(|v| *v >= low - VOLTAGE_EPS && *v <= high + VOLTAGE_EPS)
