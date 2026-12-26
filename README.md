@@ -2,6 +2,10 @@
 
 A from-scratch, MIT-licensed Rust library and CLI for IBIS buffer models and high-speed channel signal integrity: parse and check `.ibs` files, simulate a driver and receiver through a channel, and report eye openings as bounded JSON.
 
+The [checker](ibis-si/src/check/mod.rs) validates in-memory IBIS buffer
+tables. It checks I-V coverage, voltage ordering and monotonicity, and
+compares V-T waveform endpoints with the DC levels for each fixture.
+
 The Rust library now simulates lossless transmission lines with Thévenin
 drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
