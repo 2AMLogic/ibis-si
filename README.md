@@ -11,6 +11,12 @@ drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
 values across all nodes. Larger requests return an error.
 
+The [eye module](ibis-si/src/eye/mod.rs) computes the worst-case eye of a
+two-level link from one pulse response by peak-distortion analysis: height
+and main cursor at every sampling phase, width at a threshold, and the two
+bit patterns behind the worst case. A report holds at most 4,096 phases and
+10,000 cursors per phase. Larger requests return an error.
+
 ## Inspect an IBIS file
 
 Run `ibis-si inspect <file>` or try the synthetic example from the workspace root.
@@ -60,7 +66,9 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
-external `ngspice` run. Reader tests use synthetic files. A comparison
+external `ngspice` run. Eye tests compare every sampling phase with
+exhaustive superposition over all bit patterns and with hand-computed
+values. Reader tests use synthetic files. A comparison
 with the IBIS Open Forum's `ibischk` parser is planned. No oracle source
 code is shared.
 

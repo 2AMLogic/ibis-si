@@ -2,9 +2,11 @@
 //!
 //! [`parse`] reads the structure of an IBIS file and reports source lines.
 //! The [`check`] module validates I-V and V-T tables in an in-memory
-//! buffer [`model`]. The [`link`] module simulates lossless transmission lines.
+//! buffer [`model`]. The [`eye`] module computes the worst-case eye of a
+//! pulse response. The [`link`] module simulates lossless transmission lines.
 
 pub mod check;
+pub mod eye;
 pub mod link;
 pub mod model;
 pub mod parse;
