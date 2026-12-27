@@ -30,19 +30,13 @@ agy_hook=$(jq -er '.["loom-guards"].PreToolUse[] | select(.matcher == "*")
     | .hooks[].command' .agents/hooks.json)
 
 check_decision() {
-    local context="$1" expected="$2" command="$3" response="$4" rule=""
-    # In CI, prove the downloaded Rust guard decided the default-engine case.
-    # A missing or incompatible daemon silently delegates to Bash.
-    if [[ ${REQUIRE_RUST_GUARD:-0} == 1 && -z "$engine" && "$command" == 'git restore .' ]]; then
-        rule="ask:git-restore-dot"
-    fi
-    if jq -es --arg expected "$expected" --arg command "$command" --arg rule "$rule" '
+    local context="$1" expected="$2" command="$3" response="$4"
+    if jq -es --arg expected "$expected" --arg command "$command" '
         (.[0].hookSpecificOutput // .[0] // {}) as $out
         | ($out.permissionDecisionReason // $out.reason // "") as $reason
         | (($out.permissionDecision // $out.decision // "allow") == $expected)
-          and ($expected != "deny" or ($reason | test("cloud resource deletion|cloud-delete-ask")))
+          and ($expected != "deny" or ($reason | test("cloud resource deletion|cloud-delete-ask|docker")))
           and ($expected != "ask" or ($reason | contains($command)))
-          and ($reason | contains($rule))
     ' <<< "$response" >/dev/null; then
         return 0
     fi
@@ -52,7 +46,7 @@ check_decision() {
 
 check_checkout() {
     local checkout=$1 expected command claude_event agy_event response
-    local context="${engine:-default}, ${checkout##*/}"
+    local context="${checkout##*/}"
     while IFS=$'\t' read -r expected command; do
         # The commands are JSON fixture data. Only the registered hooks run.
         claude_event=$(jq -nc --arg cwd "$checkout" --arg cmd "$command" \
@@ -67,25 +61,46 @@ check_checkout() {
     done <<'CASES'
 ask	git restore .
 ask	git checkout .
+ask	git clean -fd
+ask	git reset --hard
+ask	gh release delete v1 --yes
+ask	kubectl delete pod fixture
+ask	sky down fixture
+ask	cat ~/.aws/credentials
+ask	printenv AWS_SECRET_ACCESS_KEY
+ask	systemctl stop nginx
+ask	aws iam delete-user --user-name fixture
+ask	aws ec2 terminate-instances --instance-ids i-fixture
+ask	aws s3 rm s3://fixture/key
+ask	docker rmi fixture
+deny	docker system prune -af
 deny	az group delete --name fixture --yes
 deny	gcloud compute instances delete fixture --quiet
 deny	git status && env CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud compute instances delete fixture --quiet
 allow	git status
+allow	git clean -n
+allow	gh release view v1
+allow	kubectl get pods
+allow	aws ec2 describe-instances
+allow	docker images
 allow	az group show --name fixture
 allow	gcloud compute instances list
 allow	printf '%s\n' 'gcloud compute instances delete fixture'
 CASES
 }
 
+# A stand-in for loom-daemon whose Rust guard allows everything. The repository
+# policy selects the Bash guard, so no decision below may come from this stub.
+printf '#!/bin/sh\nexit 10\n' > "$fixture/allow-all-daemon"
+chmod +x "$fixture/allow-all-daemon"
+hook_env=(env -i "PATH=$PATH" "HOME=$HOME" LOOM_CONFIG_DEFAULTS_FILE=
+    "LOOM_DAEMON_SELF_BIN=$fixture/allow-all-daemon")
+
 failures=0
-for engine in '' bash; do
-    hook_env=(env -i "PATH=$PATH" "HOME=$HOME" LOOM_CONFIG_DEFAULTS_FILE= "LOOM_GUARD_ENGINE=$engine"
-        "LOOM_DAEMON_SELF_BIN=${LOOM_DAEMON_SELF_BIN:-loom-daemon}")
-    check_checkout "$fixture/main"
-    check_checkout "$fixture/linked"
-done
+check_checkout "$fixture/main"
+check_checkout "$fixture/linked"
 
 if ((failures > 0)); then
     exit 1
 fi
-printf 'Git restore and cloud deletion policy passed in both checkouts through the Claude and Antigravity hooks.\n'
+printf 'Guard decisions passed in both checkouts through the Claude and Antigravity hooks.\n'
