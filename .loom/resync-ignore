@@ -1,0 +1,2 @@
+# Preserve the cloud deletion policy until Loom's Bash fallback honors guards.modes.cloud-delete-ask=deny.
+hooks/guard-destructive-generic.sh

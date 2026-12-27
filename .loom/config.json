@@ -7,6 +7,11 @@
       "known_hosts": []
     }
   },
+  "guards": {
+    "modes": {
+      "cloud-delete-ask": "deny"
+    }
+  },
   "terminals": [
     {
       "id": "terminal-1",

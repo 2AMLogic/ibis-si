@@ -11754,9 +11754,13 @@ _LIFECYCLE_DENY=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^system life
 if [[ -n "$_LIFECYCLE_DENY" ]]; then
     deny "BLOCKED: $_LIFECYCLE_DENY" "lifecycle"  # scan-reads: COMMAND_ASK_SCAN
 fi
-_CLOUD_DELETE_ASK=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^cloud resource deletion:' | head -1)
-if [[ -n "$_CLOUD_DELETE_ASK" ]]; then
-    ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_ASK — retiered to the ungated ask tier in #4216; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN
+_CLOUD_DELETE_REASON=$(printf '%s\n' "$_LIFECYCLE_CLOUD_REASONS" | grep '^cloud resource deletion:' | head -1)
+if [[ -n "$_CLOUD_DELETE_REASON" ]]; then
+    # Honor the same stricter repository policy as Loom's Rust guard.
+    if [[ -n "$REPO_ROOT" && "$(loom_config_get "$REPO_ROOT" guards.modes.cloud-delete-ask ask 2>/dev/null)" == deny ]]; then
+        deny "BLOCKED: $_CLOUD_DELETE_REASON (repository policy)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN
+    fi
+    ask "Command requires confirmation: $COMMAND ($_CLOUD_DELETE_REASON — retiered to the ungated ask tier in #4216; an interactive operator confirms, a headless session still blocks)" "cloud-delete-ask"  # scan-reads: COMMAND_ASK_SCAN
 fi
 
 # =============================================================================
