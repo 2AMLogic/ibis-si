@@ -299,7 +299,7 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                         let message = format!("duplicate [{keyword}]");
                         diagnostics.push(Diagnostic::error(line, keyword, message));
                     } else {
-                        iv_table(&section, slot, diagnostics);
+                        *slot = Some(iv_table(&section, diagnostics));
                     }
                     continue;
                 }
@@ -569,14 +569,9 @@ fn within<'a, 's>(
 }
 
 /// Reads a `[Pullup]`, `[Pulldown]`, `[GND Clamp]` or `[POWER Clamp]` table
-/// (§6.1) into `slot`: rows of `voltage typ min max`, the voltage in the
-/// keyword's own reference. A table that breaks a limit is kept, with the
-/// rows read.
-fn iv_table<'a>(
-    section: &Section<'a>,
-    slot: &mut Option<IvSection>,
-    diagnostics: &mut Diagnostics<'a>,
-) {
+/// (§6.1): rows of `voltage typ min max`, the voltage in the keyword's own
+/// reference. Returns a table with the rows read even if parsing reports errors.
+fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> IvSection {
     section.reject_argument(diagnostics);
     let keyword = section.keyword;
     if *IV_ROWS.start() > section.rows.len() {
@@ -609,10 +604,10 @@ fn iv_table<'a>(
             Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
         }
     }
-    *slot = Some(IvSection {
+    IvSection {
         line: section.line,
         rows,
-    });
+    }
 }
 
 /// A `[Ramp]` (§6.1): `dV/dt_r` and `dV/dt_f` are required and `R_load`
