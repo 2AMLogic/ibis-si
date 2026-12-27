@@ -287,37 +287,40 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 };
                 let keyword = section.keyword;
                 let model = &mut file.models[index];
-                let duplicate = match name.as_str() {
-                    "pullup" => model.pullup.is_some(),
-                    "pulldown" => model.pulldown.is_some(),
-                    "gnd clamp" => model.gnd_clamp.is_some(),
-                    "power clamp" => model.power_clamp.is_some(),
-                    "ramp" => model.ramp.is_some(),
-                    _ => false,
+                let slot = match name.as_str() {
+                    "pullup" => Some(&mut model.pullup),
+                    "pulldown" => Some(&mut model.pulldown),
+                    "gnd clamp" => Some(&mut model.gnd_clamp),
+                    "power clamp" => Some(&mut model.power_clamp),
+                    _ => None,
                 };
-                if duplicate {
-                    let message = format!("duplicate [{keyword}]");
-                    diagnostics.push(Diagnostic::error(line, keyword, message));
-                } else {
-                    match name.as_str() {
-                        "pullup" => model.pullup = iv_table(&section, diagnostics),
-                        "pulldown" => model.pulldown = iv_table(&section, diagnostics),
-                        "gnd clamp" => model.gnd_clamp = iv_table(&section, diagnostics),
-                        "power clamp" => model.power_clamp = iv_table(&section, diagnostics),
-                        "ramp" => model.ramp = ramp(&section, diagnostics),
-                        edge => {
-                            let list = if edge == "rising waveform" {
-                                &mut model.rising
-                            } else {
-                                &mut model.falling
-                            };
-                            if list.len() < WAVEFORMS {
-                                list.extend(waveform(&section, diagnostics));
-                            } else {
-                                let message =
-                                    format!("more than {WAVEFORMS} [{keyword}] in this [Model]");
-                                diagnostics.push(Diagnostic::error(line, keyword, message));
-                            }
+                if let Some(slot) = slot {
+                    if slot.is_some() {
+                        let message = format!("duplicate [{keyword}]");
+                        diagnostics.push(Diagnostic::error(line, keyword, message));
+                    } else {
+                        *slot = Some(iv_table(&section, diagnostics));
+                    }
+                    continue;
+                }
+                match name.as_str() {
+                    "ramp" if model.ramp.is_some() => {
+                        let message = format!("duplicate [{keyword}]");
+                        diagnostics.push(Diagnostic::error(line, keyword, message));
+                    }
+                    "ramp" => model.ramp = ramp(&section, diagnostics),
+                    edge => {
+                        let list = if edge == "rising waveform" {
+                            &mut model.rising
+                        } else {
+                            &mut model.falling
+                        };
+                        if list.len() < WAVEFORMS {
+                            list.extend(waveform(&section, diagnostics));
+                        } else {
+                            let message =
+                                format!("more than {WAVEFORMS} [{keyword}] in this [Model]");
+                            diagnostics.push(Diagnostic::error(line, keyword, message));
                         }
                     }
                 }
@@ -580,10 +583,10 @@ fn within<'a, 's>(
     section.rows.iter().take(limit)
 }
 
-/// A `[Pullup]`, `[Pulldown]`, `[GND Clamp]` or `[POWER Clamp]` table
+/// Reads a `[Pullup]`, `[Pulldown]`, `[GND Clamp]` or `[POWER Clamp]` table
 /// (§6.1): rows of `voltage typ min max`, the voltage in the keyword's own
-/// reference. A table that breaks a limit is kept, with the rows read.
-fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Option<IvSection> {
+/// reference. Returns a table with the rows read even if parsing reports errors.
+fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> IvSection {
     section.reject_argument(diagnostics);
     let keyword = section.keyword;
     if *IV_ROWS.start() > section.rows.len() {
@@ -601,10 +604,10 @@ fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Opt
             Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
         }
     }
-    Some(IvSection {
+    IvSection {
         line: section.line,
         rows,
-    })
+    }
 }
 
 /// A `[Ramp]` (§6.1): `dV/dt_r` and `dV/dt_f` are required and `R_load`

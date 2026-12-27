@@ -1396,6 +1396,66 @@ fn malformed_tables_report_their_line() {
 }
 
 #[test]
+fn a_first_table_is_kept_and_its_repeat_is_rejected_unread() {
+    for (body, rows, (error_line, reason), again) in [
+        ("", 0, (6, "expected at least 2 rows"), 7),
+        ("0 0 NA NA\n", 1, (6, "expected at least 2 rows"), 8),
+        (
+            "NA 0 NA NA\n0 0 NA NA\n",
+            1,
+            (7, "expected a finite number"),
+            9,
+        ),
+    ] {
+        for (keyword, repeated, field) in [
+            ("Pullup", "[PULLUP]", "pullup"),
+            ("Pulldown", "[pulldown]", "pulldown"),
+            ("GND Clamp", "[Gnd_Clamp]", "gnd clamp"),
+            ("POWER Clamp", "[power clamp]", "power clamp"),
+        ] {
+            let text = format!("{MODEL}[{keyword}]\n{body}{repeated} stuff\nNA NA NA NA\n[End]\n");
+            let file = parse(text.as_bytes()).unwrap_err().partial;
+            let model = &file.models[0];
+            let kept = match field {
+                "pullup" => &model.pullup,
+                "pulldown" => &model.pulldown,
+                "gnd clamp" => &model.gnd_clamp,
+                _ => &model.power_clamp,
+            };
+            assert_eq!(
+                kept.as_ref().map(|table| (table.line, table.rows.len())),
+                Some((6, rows)),
+                "{keyword}"
+            );
+            let spelled = &repeated[1..repeated.len() - 1];
+            assert_eq!(
+                diagnostic_details(&file),
+                [
+                    (error_line, keyword, reason),
+                    (again, spelled, &format!("duplicate [{spelled}]")),
+                ],
+                "{keyword}"
+            );
+        }
+    }
+    let text = format!(
+        "{MODEL}[Ramp]\ndV/dt_r 1/1n NA NA\n[RAMP]\ndV/dt_r 2/1n NA NA\ndV/dt_f 2/1n NA NA\n\
+         [ramp]\ndV/dt_r 3/1n NA NA\ndV/dt_f 3/1n NA NA\n[End]\n"
+    );
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    let model = &file.models[0];
+    let ramp = model.ramp.as_ref().unwrap();
+    assert_eq!((ramp.line, ramp.dv_dt_r.value.typ), (8, Some(2.0 / N)));
+    assert_eq!(
+        diagnostic_details(&file),
+        [
+            (6, "Ramp", "expected dV/dt_r and dV/dt_f"),
+            (11, "ramp", "duplicate [ramp]"),
+        ]
+    );
+}
+
+#[test]
 fn tables_beyond_their_limits_report_the_first_extra_row_or_keyword() {
     let rows = |count: usize| {
         (0..count)
