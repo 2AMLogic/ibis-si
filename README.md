@@ -11,6 +11,15 @@ drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
 values across all nodes. Larger requests return an error.
 
+The [buffer module](ibis-si/src/buffer/mod.rs) is the behavioural buffer: it
+solves the pull-up and pull-down switching coefficients of an edge from its
+V-T waveforms in one corner, with the current into `C_comp`, and replays the
+edge into a resistor and capacitor. Two waveforms give both coefficients; one
+waveform assumes they sum to one, and the result says which was used. Driving
+a source fixture on its own time grid reproduces its waveform to rounding.
+A coefficient set or a waveform holds at most 1,000,000 samples. Larger
+requests return an error.
+
 The [eye module](ibis-si/src/eye/mod.rs) computes the worst-case eye of a
 two-level link from one pulse response by peak-distortion analysis: height
 and main cursor at every sampling phase, width at a threshold, and the two
@@ -70,7 +79,10 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
-external `ngspice` run. Eye tests compare every sampling phase with
+external `ngspice` run. Buffer tests recover closed-form coefficients from
+synthetic waveforms, replay each source fixture on both edges and all three
+corners, and compare a load that was not used in the derivation with an
+`ngspice` deck of the same buffer. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
 values. Reader tests use synthetic files, and a differential test runs the
 IBIS Open Forum's `ibischk` on all of them and on small edits of
@@ -80,8 +92,8 @@ disagreement is listed with its specification basis in
 oracle source code is shared.
 
 Run `cargo test --workspace` with `ngspice` on your path to include the
-external link comparison. A missing executable produces a named skip
-locally and a failure in CI. The `ibischk` comparison runs when `IBISCHK`
+external link and buffer comparisons. A missing executable produces a named
+skip locally and a failure in CI. The `ibischk` comparison runs when `IBISCHK`
 names the program, as in `IBISCHK=ibischk cargo test --workspace`, and fails
 when the program cannot run. [`docs/ibischk.md`](docs/ibischk.md) records the
 download CI pins and its terms.
