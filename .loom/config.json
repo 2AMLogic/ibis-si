@@ -9,6 +9,8 @@
   },
   "guards": {
     "modes": {
+      "ask:git-checkout-dot": "ask",
+      "ask:git-restore-dot": "ask",
       "cloud-delete-ask": "deny"
     }
   },

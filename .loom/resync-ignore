@@ -1,2 +1,4 @@
-# Preserve the cloud deletion policy until Loom's Bash fallback honors guards.modes.cloud-delete-ask=deny.
+# Retire when Loom's Bash fallback honors cloud-delete-ask from the guard root.
 hooks/guard-destructive-generic.sh
+# Retire when Loom's Rust engine reads rule modes from the guard root in linked worktrees.
+hooks/guard-destructive.sh

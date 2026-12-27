@@ -148,6 +148,17 @@ case "$ENGINE" in
         DAEMON="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
         if command -v "$DAEMON" >/dev/null 2>&1; then
             INPUT="$(cat 2>/dev/null)" || INPUT=""
+            # Loom 0.20.192 reads Rust rule modes from the event's worktree.
+            # Supply the owner's declared modes via Rust's native overrides
+            # so the event keeps its real cwd and session overrides still win.
+            while IFS=$'\t' read -r name mode; do
+                [[ -n "${!name+x}" ]] || export "$name=$mode"
+            done < <(jq -rs '
+                select(length == 1) | .[0].guards.modes | objects | to_entries[]
+                | select(.value == "ask" or .value == "deny" or .value == "log")
+                | [("LOOM_GUARD_MODE_" + (.key | ascii_upcase | gsub("[^A-Z0-9]"; "_"))), .value]
+                | @tsv
+            ' "$CANONICAL_ROOT/.loom/config.json" 2>/dev/null)
             RC=0
             DECISION="$(printf '%s' "$INPUT" | "$DAEMON" guard bash 2>/dev/null)" || RC=$?
             if [[ "$RC" -eq 10 ]]; then

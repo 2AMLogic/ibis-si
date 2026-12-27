@@ -47,12 +47,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            loom_sha256: 687196f4e1f6931f6153100cccba0989fc72d3d2a7a6e607b5b27bebc24d4e48
+          - runner: ubuntu-24.04-arm
+            loom_sha256: 9892d04120a6ff443330d725f94878f77a94289e8cd8854015f09f2a0cc727fb
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      - name: Check registered cloud deletion guards
-        run: bash scripts/cloud-guard-selftest.sh
+      - name: Check registered Git and cloud guards
+        env:
+          LOOM_VERSION: 0.20.192
+          LOOM_SHA256: ${{ matrix.loom_sha256 }}
+          REQUIRE_RUST_GUARD: "1"
+        run: |
+          asset="loom-daemon-$(uname -m)-unknown-linux-gnu"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/2AMLogic/loom/releases/download/v$LOOM_VERSION/$asset"
+          echo "$LOOM_SHA256  $RUNNER_TEMP/$asset" | sha256sum --check -
+          chmod +x "$RUNNER_TEMP/$asset"
+          LOOM_DAEMON_SELF_BIN="$RUNNER_TEMP/$asset" bash scripts/cloud-guard-selftest.sh
       - name: Install ngspice for the transmission line comparison
         run: sudo apt-get update && sudo apt-get install -y ngspice
       - run: cargo test --workspace
