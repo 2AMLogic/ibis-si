@@ -529,14 +529,29 @@ fn optional(
     }
 }
 
-/// The typ, min and max columns of a table row, where `NA` is `None` in any
-/// column (§6.1); the checker reports an `NA` endpoint.
-fn currents(typ: &str, min: &str, max: &str) -> Result<Corners, &'static str> {
-    Ok(Corners {
-        typ: optional_number(typ)?,
-        min: optional_number(min)?,
-        max: optional_number(max)?,
-    })
+/// A row of an I-V or a waveform table (§6.1): its numeric axis, then the
+/// typ, min and max columns, where `NA` is `None` in any of them; the
+/// checker reports an `NA` endpoint. A row that does not hold exactly
+/// those four columns fails with `wrong_width`, before any number is read.
+fn table_row(text: &str, wrong_width: &'static str) -> Result<(f64, Corners), &'static str> {
+    let mut fields = text.split_ascii_whitespace();
+    let (Some(axis), Some(typ), Some(min), Some(max), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(wrong_width);
+    };
+    Ok((
+        number(axis)?,
+        Corners {
+            typ: optional_number(typ)?,
+            min: optional_number(min)?,
+            max: optional_number(max)?,
+        },
+    ))
 }
 
 /// A `[Ramp]` rate, written `voltage/time` (§6.1), in volts per second.
@@ -577,27 +592,12 @@ fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Opt
     }
     let mut rows = Vec::new();
     for row in within(section, *IV_ROWS.end(), diagnostics) {
-        let mut fields = row.text.split_ascii_whitespace();
-        let (Some(voltage), Some(typ), Some(min), Some(max), None) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            let message = "expected a voltage and typ, min and max currents";
-            diagnostics.push(Diagnostic::error(row.line, keyword, message));
-            continue;
-        };
-        let parsed = number(voltage).and_then(|voltage| {
-            Ok(IvRow {
+        match table_row(row.text, "expected a voltage and typ, min and max currents") {
+            Ok((voltage, current)) => rows.push(IvRow {
                 line: row.line,
                 voltage,
-                current: currents(typ, min, max)?,
-            })
-        });
-        match parsed {
-            Ok(row) => rows.push(row),
+                current,
+            }),
             Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
         }
     }
@@ -747,27 +747,12 @@ fn waveform<'a>(
             }
             continue;
         }
-        let mut fields = row.text.split_ascii_whitespace();
-        let (Some(time), Some(typ), Some(min), Some(max), None) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            let message = "expected a time and typ, min and max voltages";
-            diagnostics.push(Diagnostic::error(row.line, keyword, message));
-            continue;
-        };
-        let parsed = number(time).and_then(|time| {
-            Ok(WaveformRow {
+        match table_row(row.text, "expected a time and typ, min and max voltages") {
+            Ok((time, voltage)) => points.push(WaveformRow {
                 line: row.line,
                 time,
-                voltage: currents(typ, min, max)?,
-            })
-        });
-        match parsed {
-            Ok(point) => points.push(point),
+                voltage,
+            }),
             Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
         }
     }
