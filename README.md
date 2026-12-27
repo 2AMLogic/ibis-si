@@ -5,6 +5,7 @@ A from-scratch, MIT-licensed Rust library and CLI for IBIS buffer models and hig
 The [checker](ibis-si/src/check/mod.rs) validates in-memory IBIS buffer
 tables. It checks I-V coverage, voltage ordering and monotonicity, and
 compares V-T waveform endpoints with the DC levels for each fixture.
+`ibis-si inspect` runs it on every `[Model]` of a file.
 
 The Rust library now simulates lossless transmission lines with Thévenin
 drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
@@ -26,27 +27,43 @@ cargo run --quiet -- inspect ibis-si/tests/fixtures/board.ibs
 ```
 
 The [reader](ibis-si/src/parse/mod.rs) parses components, package defaults,
-pin overrides, model selectors and model attributes using
+pin overrides, model selectors, model attributes and the `[Pullup]`,
+`[Pulldown]`, `[GND Clamp]`, `[POWER Clamp]`, `[Ramp]`, `[Rising Waveform]`
+and `[Falling Waveform]` tables using
 [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–6.1. It expects ASCII
 lines ending in LF or CRLF, starting with `[IBIS Ver]` after any comments
 and ending with `[End]`. The declared version shall be one the
 specification names, 1.0 to 8.0. Names shall fit the length limits of
 §§4–6.1, sub-parameter names are case-sensitive, and `Vinh`, `Vinl`,
 `Vmeas`, `Cref`, `Rref` and `Vref` are written with `=`. Numbers use base
-units. In a typ/min/max row,
-typ must be numeric and `NA` in either other column becomes JSON `null`.
-Unsupported sections, including I-V, ramp and waveform tables, are retained
-as text with a warning. The reader leaves cross-reference and electrical
-checks to later stages.
+units. In a typ/min/max row of a reference or range, typ must be numeric;
+in a table, `NA` in any current or voltage column becomes JSON `null`. An
+I-V table has 2 to 100 rows and a waveform table 2 to 1000, with at most
+100 waveforms of an edge in a model. A waveform gives `R_fixture` and
+`V_fixture` before its first row, and `[Ramp]` gives `dV/dt_r` and
+`dV/dt_f` as `voltage/time`. Each table keyword line and row keeps its line
+number, and an I-V voltage keeps its keyword's own reference. Other
+unsupported sections, `[Submodel]` and the tables after it included, are
+retained as text with a warning. The reader leaves cross-reference and
+electrical checks to later stages.
 
-The command prints one JSON object. Each list, including nested rows and
-diagnostics, has a `total`, a `limit` of 16 and the first 16 or fewer `items`
-in file order. The Rust API keeps every entry. Diagnostics include the
-severity, one-based line, keyword and message.
+`inspect` then runs the [checker](ibis-si/src/check/mod.rs) on every
+`[Model]` and reports each finding and skipped check under `check` with the
+line it is about: the row or point a finding names, or else the keyword
+line of its table. A finding on the high, low or off state reports the
+keyword line of the `[Pullup]`, the `[Pulldown]` or the first clamp table.
+A finding fails the file. A skipped check, such as a column that is
+entirely `NA`, does not.
+
+The command prints one JSON object. Each list, including nested rows,
+points, diagnostics, findings and skips, has a `total`, a `limit` of 16 and
+the first 16 or fewer `items` in file order. The Rust API keeps every
+entry. Diagnostics include the severity, one-based line, keyword and
+message.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | `ok` is true. The file may have warnings. |
+| 0 | `ok` is true: the reader reports no error and the checker no finding. The file may have warnings and skipped checks. |
 | 1 | `ok` is false. The report includes partial results, even if an error falls beyond the preview. |
 | 2 | Command or I/O error, reported on stderr. |
 
