@@ -8,7 +8,6 @@
     }
   },
   "guards": {
-    "engine": "bash",
     "modes": {
       "cloud-delete-ask": "deny"
     }

@@ -1,2 +1,4 @@
 # Retire when Loom's Bash fallback honors cloud-delete-ask from the guard root.
 hooks/guard-destructive-generic.sh
+# Retire when Loom can enforce both native and Bash decisions by default.
+hooks/guard-destructive.sh

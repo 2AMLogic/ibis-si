@@ -119,14 +119,26 @@ _guard_setting() {
 # stdin; until then the guard reads the hook event from ours. Unset first: an
 # INPUT in the session's environment is not the hook event.
 unset INPUT
+RUST_ASK=""
 _run_bash_guard() {
     [[ -n "${INPUT+set}" ]] || exec bash "$1"
+    if [[ -n "$RUST_ASK" ]]; then
+        # A native ask survives a silent Bash allow. Bash can still deny.
+        local decision
+        decision="$(printf '%s' "$INPUT" | bash "$1")" || true
+        case "$(jq -r '.hookSpecificOutput.permissionDecision' <<< "$decision")" in
+            ask|deny) printf '%s\n' "$decision" ;;
+            *) printf '%s\n' "$RUST_ASK" ;;
+        esac
+        exit 0
+    fi
     printf '%s' "$INPUT" | bash "$1" || exit $?
     exit 0
 }
 
-# guards.engine (#17242): which guard decides. Unset or "rust" is the Rust
-# guard linked into loom-daemon, in every repo, Repo Skills installed or not.
+# This repo previously registered two independent guards. By default enforce
+# both: a Rust deny is final, and Bash still checks a Rust allow or ask.
+# An explicit "rust" retains Loom's single-engine behavior (#17242).
 # "bash" selects the bash guard below, and so does any other value, since only
 # someone opting out sets one ("shadow" is Repo Skills' word for bash deciding
 # with Rust beside it, which the vendored guard does by itself). The
@@ -151,8 +163,17 @@ case "$ENGINE" in
             RC=0
             DECISION="$(printf '%s' "$INPUT" | "$DAEMON" guard bash 2>/dev/null)" || RC=$?
             if [[ "$RC" -eq 10 ]]; then
-                [[ -z "$DECISION" ]] || printf '%s\n' "$DECISION"
-                exit 0
+                if [[ "$ENGINE" == rust ]]; then
+                    [[ -z "$DECISION" ]] || printf '%s\n' "$DECISION"
+                    exit 0
+                fi
+                if [[ -n "$DECISION" ]]; then
+                    case "$(jq -r '.hookSpecificOutput.permissionDecision' <<< "$DECISION")" in
+                        ask) RUST_ASK="$DECISION" ;;
+                        # A nonempty native response is also safe to forward if jq is unavailable.
+                        deny|'') printf '%s\n' "$DECISION"; exit 0 ;;
+                    esac
+                fi
             fi
         fi
         ;;
@@ -205,7 +226,9 @@ else
 fi
 MSG="No generic command guard can run in this checkout: $PROBLEM, and Loom's own copy (guard-destructive-generic.sh, next to guard-destructive.sh) is missing, empty or unreadable. Repair, from a terminal in the main checkout: run .loom/scripts/resync-installed.sh, then commit .loom/hooks/guard-destructive-generic.sh if this repository tracks .loom/hooks. If the file is there but unreadable, make it readable (chmod +r). If .loom/hooks is a link, resync changes nothing: the machine-level Loom install it leads to is damaged. From the Loom source, run install.sh --host --root DIR --channel NAME, with the link_root and channel recorded in .loom/install-metadata.json, and follow what it reports."
 echo "[loom] BROKEN GUARD INSTALL: $MSG" >&2
-if [[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" == "1" ]]; then
+if [[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" == "1" && -n "$RUST_ASK" ]]; then
+    printf '%s\n' "$RUST_ASK"
+elif [[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" == "1" ]]; then
     printf '{"systemMessage":"%s"}\n' "Commands are running unguarded (LOOM_GUARD_WIRING_FAILOPEN=1). $MSG"
 else
     printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
