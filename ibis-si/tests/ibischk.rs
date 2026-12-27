@@ -175,6 +175,9 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         "comment-char-then-old-comment",
         &[
             ("[File Rev] 1.0\n", "[File Rev] 1.0\n[Comment Char] !_char | comment\n"),
+            ("| V    typ   min  max", "! V    typ   min  max"),
+            ("| V    typ    min  max", "! V    typ    min  max"),
+            ("| variable  typ    min  max", "! variable  typ    min  max"),
         ],
     ),
     (
@@ -672,6 +675,176 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         "keyword-unknown",
         &[("[File Rev] 1.0\n", "[File Rev] 1.0\n[Vendor_Info] stuff\nmore stuff\n")],
     ),
+    (
+        "pullup-argument",
+        &[("[Pullup]\n", "[Pullup] stuff\n")],
+    ),
+    (
+        "pullup-outside-model",
+        &[(
+            "[Pin] signal_name model_name\n",
+            "[Pullup]\n0 0 NA NA\n1 1 NA NA\n[Pin] signal_name model_name\n",
+        )],
+    ),
+    (
+        "pullup-duplicate",
+        &[(
+            "[Pulldown]\n",
+            "[Pullup]\n0 0 NA NA\n1 1 NA NA\n[Pulldown]\n",
+        )],
+    ),
+    (
+        "pullup-three-columns",
+        &[(
+            "0     0     NA   NA\n1     -25m  NA   NA\n",
+            "0     0     NA\n1     -25m  NA   NA\n",
+        )],
+    ),
+    (
+        "pullup-five-columns",
+        &[(
+            "0     0     NA   NA\n1     -25m  NA   NA\n",
+            "0     0     NA   NA   1\n1     -25m  NA   NA\n",
+        )],
+    ),
+    (
+        "pullup-na-voltage",
+        &[(
+            "0     0     NA   NA\n1     -25m  NA   NA\n",
+            "NA    0     NA   NA\n1     -25m  NA   NA\n",
+        )],
+    ),
+    (
+        "pullup-row-bad-number",
+        &[(
+            "0     0     NA   NA\n1     -25m  NA   NA\n",
+            "0     x     NA   NA\n1     -25m  NA   NA\n",
+        )],
+    ),
+    (
+        "pullup-interior-typ-na",
+        &[("1     -25m  NA   NA", "1     NA    NA   NA")],
+    ),
+    (
+        "pullup-endpoint-na",
+        &[("7.2   -180m NA   NA", "7.2   NA    NA   NA")],
+    ),
+    (
+        "pullup-descending",
+        &[(
+            "-3.6  90m   NA   NA\n-1.8  45m   NA   NA\n0     0     NA   NA\n1     -25m  NA   NA\n\
+             2     -50m  NA   NA\n3.6   -90m  NA   NA\n7.2   -180m NA   NA\n",
+            "7.2   -180m NA   NA\n3.6   -90m  NA   NA\n2     -50m  NA   NA\n1     -25m  NA   NA\n\
+             0     0     NA   NA\n-1.8  45m   NA   NA\n-3.6  90m   NA   NA\n",
+        )],
+    ),
+    (
+        "pullup-voltage-unordered",
+        &[(
+            "1     -25m  NA   NA\n2     -50m  NA   NA\n",
+            "2     -50m  NA   NA\n1     -25m  NA   NA\n",
+        )],
+    ),
+    (
+        "pullup-voltage-repeated",
+        &[("2     -50m  NA   NA\n", "1     -25m  NA   NA\n")],
+    ),
+    (
+        "table-keyword-case",
+        &[
+            ("[Pullup]", "[pULLUP]"),
+            ("[Pulldown]", "[PULLDOWN]"),
+            ("[POWER Clamp]", "[Power_Clamp]"),
+            ("[GND Clamp]", "[gnd clamp]"),
+            ("[Ramp]", "[rAmP]"),
+        ],
+    ),
+    (
+        "table-rows-tabs-and-units",
+        &[
+            (
+                "0     0     NA   NA\n1     -25m  NA   NA\n",
+                "0V\t0A\tNA\tNA\n1V\t-25mA\tNA\tNA\n",
+            ),
+            ("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r     2.0V/1ns  NA   NA"),
+        ],
+    ),
+    (
+        "ramp-argument",
+        &[("[Ramp]\n", "[Ramp] stuff\n")],
+    ),
+    (
+        "ramp-outside-model",
+        &[(
+            "[Pin] signal_name model_name\n",
+            "[Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\n[Pin] signal_name model_name\n",
+        )],
+    ),
+    (
+        "ramp-duplicate",
+        &[(
+            "[Ramp]\n",
+            "[Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\n[Ramp]\n",
+        )],
+    ),
+    (
+        "ramp-missing-dvdt-f",
+        &[("dV/dt_f     2.0/1n  NA   NA\n", "")],
+    ),
+    (
+        "ramp-typ-na",
+        &[("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r     NA       NA   NA")],
+    ),
+    (
+        "ramp-two-columns",
+        &[("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r     2.0/1n  NA")],
+    ),
+    (
+        "ramp-four-columns",
+        &[(
+            "dV/dt_r     2.0/1n  NA   NA",
+            "dV/dt_r     2.0/1n  1.0/1n  3.0/1n 4.0/1n",
+        )],
+    ),
+    (
+        "ramp-single-number",
+        &[("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r     2.0E9    NA   NA")],
+    ),
+    (
+        "ramp-rate-equals",
+        &[("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r = 2.0/1n  NA   NA")],
+    ),
+    (
+        "ramp-rate-zero-time",
+        &[("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r     2.0/0n  NA   NA")],
+    ),
+    (
+        "ramp-rate-negative",
+        &[("dV/dt_r     2.0/1n  NA   NA", "dV/dt_r     -2.0/1n  NA   NA")],
+    ),
+    (
+        "ramp-rate-min-max",
+        &[(
+            "dV/dt_r     2.0/1n  NA   NA",
+            "dV/dt_r     2.0/1n  1.0/1n  3.0/1n",
+        )],
+    ),
+    (
+        "ramp-load-without-equals",
+        &[("R_load = 50", "R_load 50")],
+    ),
+    (
+        "ramp-load-na",
+        &[("R_load = 50", "R_load = NA")],
+    ),
+    (
+        "ramp-load-duplicate",
+        &[("R_load = 50\n", "R_load = 50\nR_load = 50\n")],
+    ),
+    (
+        "ramp-unknown-parameter",
+        &[("R_load = 50\n", "R_load = 50\nT_load = 1\n")],
+    ),
 ];
 
 /// What a tool says about one file.
@@ -744,6 +917,20 @@ fn cases() -> Vec<Case> {
             bytes: text.into_bytes(),
         });
     }
+    // The 94 rows after the last [Pullup] row make 101.
+    let extra: String = (8..102).map(|v| format!("{v} 0 NA NA\n")).collect();
+    let text = LINEAR.replace(
+        "7.2   -180m NA   NA\n",
+        &format!("7.2   -180m NA   NA\n{extra}"),
+    );
+    fs::create_dir_all(root.join("pullup-101-rows")).unwrap();
+    let path = root.join("pullup-101-rows").join("linear.ibs");
+    fs::write(&path, &text).unwrap();
+    cases.push(Case {
+        name: "linear:pullup-101-rows".to_owned(),
+        path,
+        bytes: text.into_bytes(),
+    });
     let names: BTreeSet<_> = cases.iter().map(|case| &case.name).collect();
     assert_eq!(names.len(), cases.len(), "two cases share a name");
     cases

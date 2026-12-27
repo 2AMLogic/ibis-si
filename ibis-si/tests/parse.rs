@@ -1,7 +1,10 @@
-//! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1.
+//! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1, with its tables.
 
-use ibis_si::model::Corners;
-use ibis_si::parse::{parse, IbisFile, Severity};
+use ibis_si::check::{DrivenState, Edge, FindingKind, Subject, TableKind};
+use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, WaveformPoint};
+use ibis_si::parse::{
+    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, Severity, WaveformRow,
+};
 
 const BOARD: &str = include_str!("fixtures/board.ibs");
 
@@ -90,7 +93,9 @@ fn keywords_normalize_but_data_does_not() {
 
 #[test]
 fn comments_can_change_in_a_table_and_unsupported_sections_survive() {
-    let file = parse(include_bytes!("fixtures/vendor-extension.ibs")).unwrap();
+    let file = parse(include_bytes!("fixtures/vendor-extension.ibs"))
+        .unwrap_err()
+        .partial;
     assert_eq!(
         file.components[0]
             .package
@@ -108,29 +113,50 @@ fn comments_can_change_in_a_table_and_unsupported_sections_survive() {
     let warnings: Vec<_> = file
         .diagnostics
         .iter()
+        .filter(|d| d.severity == Severity::Warning)
         .map(|d| {
             assert_eq!(d.severity, Severity::Warning);
             (d.line, d.keyword)
         })
         .collect();
+    assert_eq!(warnings, [(14, "Vendor_Field")]);
+    assert_eq!(file.unknown.len(), 1);
+    // The tables are read: the one-row [Pullup] is kept with its error, the
+    // [Ramp] without dV/dt_f and the waveform without V_fixture are not.
+    let model = &file.models[0];
     assert_eq!(
-        warnings,
+        model.pullup,
+        Some(IvSection {
+            line: 22,
+            rows: vec![IvRow {
+                line: 23,
+                voltage: 0.0,
+                current: Corners {
+                    typ: Some(0.0),
+                    min: None,
+                    max: None,
+                },
+            }],
+        })
+    );
+    assert!(model.ramp.is_none());
+    assert!(model.rising.is_empty());
+    assert_eq!(
+        diagnostic_details(&file),
         [
-            (14, "Vendor_Field"),
-            (22, "Pullup"),
-            (24, "Ramp"),
-            (26, "Rising Waveform")
+            (14, "Vendor_Field", "unsupported keyword, retained as text"),
+            (22, "Pullup", "expected at least 2 rows"),
+            (24, "Ramp", "expected dV/dt_r and dV/dt_f"),
+            (26, "Rising Waveform", "expected R_fixture and V_fixture"),
         ]
     );
-    assert_eq!(file.unknown.len(), warnings.len());
-    assert_eq!(file.unknown[1].rows[0].text, "0 0 NA NA");
     let text = include_str!("fixtures/vendor-extension.ibs");
     let variant = text
         .replace("[Comment_Char] !_char", "[cOmMent_ChAr] !_char")
         .replace("[End]", "[eNd]");
     assert_eq!(
-        parse(variant.as_bytes()).unwrap(),
-        parse(text.as_bytes()).unwrap()
+        parse(variant.as_bytes()).unwrap_err().partial,
+        parse(text.as_bytes()).unwrap_err().partial
     );
 }
 
@@ -637,5 +663,803 @@ fn bounded_random_truncation_and_binary_input_always_fail() {
         assert!(parse(&bytes).is_err());
         let arbitrary: Vec<_> = (0..random() % 256).map(|_| random() as u8).collect();
         assert!(parse(&arbitrary).is_err());
+    }
+}
+
+const TABLES: &str = include_str!("fixtures/tables.ibs");
+
+/// A `[Model]` with its references, five lines before the tables.
+const MODEL: &str = "[IBIS Ver] 7.2\n[Model] M\nModel_type Output\nC_comp 1p NA NA\n\
+                     [Voltage Range] 3.3 3.0 3.6\n";
+
+/// The reader multiplies a mantissa by its unit's scale.
+const M: f64 = 1e-3;
+const N: f64 = 1e-9;
+const P: f64 = 1e-12;
+
+fn iv_row(line: usize, voltage: f64, typ: f64, min: f64, max: f64) -> IvRow {
+    IvRow {
+        line,
+        voltage,
+        current: Corners::new(typ, min, max),
+    }
+}
+
+fn vt_row(line: usize, time: f64, typ: f64, min: f64, max: f64) -> WaveformRow {
+    WaveformRow {
+        line,
+        time,
+        voltage: Corners::new(typ, min, max),
+    }
+}
+
+#[test]
+fn every_table_keyword_is_read_with_its_lines() {
+    let file = parse(TABLES.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    assert_eq!(file.models.len(), 1);
+    let model = &file.models[0];
+    assert_eq!(
+        model.pulldown,
+        Some(IvSection {
+            line: 22,
+            rows: vec![
+                iv_row(24, -3.6, -144.0 * M, -72.0 * M, -120.0 * M),
+                iv_row(25, -1.8, -72.0 * M, -36.0 * M, -60.0 * M),
+                iv_row(26, 0.0, 0.0, 0.0, 0.0),
+                iv_row(27, 1.8, 72.0 * M, 36.0 * M, 60.0 * M),
+                iv_row(28, 3.6, 144.0 * M, 72.0 * M, 120.0 * M),
+                iv_row(29, 7.2, 288.0 * M, 144.0 * M, 240.0 * M),
+            ],
+        })
+    );
+    assert_eq!(
+        model.pullup,
+        Some(IvSection {
+            line: 30,
+            rows: vec![
+                iv_row(32, -3.6, 90.0 * M, 72.0 * M, 120.0 * M),
+                iv_row(33, -1.8, 45.0 * M, 36.0 * M, 60.0 * M),
+                iv_row(34, 0.0, 0.0, 0.0, 0.0),
+                iv_row(35, 1.8, -45.0 * M, -36.0 * M, -60.0 * M),
+                iv_row(36, 3.6, -90.0 * M, -72.0 * M, -120.0 * M),
+                iv_row(37, 7.2, -180.0 * M, -144.0 * M, -240.0 * M),
+            ],
+        })
+    );
+    assert_eq!(
+        model.power_clamp,
+        Some(IvSection {
+            line: 38,
+            rows: vec![
+                iv_row(40, -3.6, 360.0 * M, 300.0 * M, 450.0 * M),
+                iv_row(41, -1.8, 180.0 * M, 150.0 * M, 225.0 * M),
+                iv_row(42, 0.0, 0.0, 0.0, 0.0),
+                iv_row(43, 3.6, 0.0, 0.0, 0.0),
+            ],
+        })
+    );
+    assert_eq!(
+        model.gnd_clamp,
+        Some(IvSection {
+            line: 44,
+            rows: vec![
+                iv_row(46, -3.6, -360.0 * M, -300.0 * M, -450.0 * M),
+                iv_row(47, -1.8, -180.0 * M, -150.0 * M, -225.0 * M),
+                iv_row(48, 0.0, 0.0, 0.0, 0.0),
+                iv_row(49, 3.6, 0.0, 0.0, 0.0),
+            ],
+        })
+    );
+    let ramp = model.ramp.as_ref().unwrap();
+    assert_eq!(ramp.line, 50);
+    assert_eq!(
+        (ramp.dv_dt_r, ramp.dv_dt_f, ramp.r_load),
+        (
+            Located {
+                line: 52,
+                value: Corners::new(2.4e9, 1.8e9, 3.6e9),
+            },
+            Located {
+                line: 53,
+                value: Corners::new(1.8e9, 1.2e9, 3.0e9),
+            },
+            Some(Located {
+                line: 54,
+                value: 50.0,
+            }),
+        )
+    );
+    assert_eq!(model.rising.len(), 1);
+    let rising = &model.rising[0];
+    assert_eq!(rising.line, 55);
+    assert_eq!(
+        rising.fixture,
+        FixtureSection {
+            r_fixture: Located {
+                line: 56,
+                value: 50.0,
+            },
+            v_fixture: Located {
+                line: 57,
+                value: 0.0,
+            },
+            v_fixture_min: Some(Located {
+                line: 58,
+                value: 0.05,
+            }),
+            v_fixture_max: Some(Located {
+                line: 59,
+                value: 0.1,
+            }),
+            r_dut: Some(Located {
+                line: 60,
+                value: 1.0,
+            }),
+            c_dut: None,
+            l_dut: None,
+            c_fixture: None,
+            l_fixture: None,
+        }
+    );
+    assert_eq!(
+        rising.points,
+        vec![
+            vt_row(62, 0.0, 0.0, 0.0252, 0.0383),
+            vt_row(63, 0.5 * N, 0.9, 0.7, 1.1),
+            vt_row(64, N, 1.6, 1.3, 2.0),
+            vt_row(65, 2.0 * N, 1.8132, 1.5104, 2.2605),
+        ]
+    );
+    assert_eq!(model.falling.len(), 1);
+    let falling = &model.falling[0];
+    assert_eq!(falling.line, 66);
+    assert_eq!(
+        falling.fixture,
+        FixtureSection {
+            r_fixture: Located {
+                line: 67,
+                value: 50.0,
+            },
+            v_fixture: Located {
+                line: 68,
+                value: 3.3,
+            },
+            v_fixture_min: Some(Located {
+                line: 69,
+                value: 3.0,
+            }),
+            v_fixture_max: Some(Located {
+                line: 70,
+                value: 3.6,
+            }),
+            r_dut: None,
+            c_dut: Some(Located {
+                line: 73,
+                value: 2.0 * P,
+            }),
+            l_dut: Some(Located {
+                line: 74,
+                value: 0.5 * N,
+            }),
+            c_fixture: Some(Located {
+                line: 71,
+                value: 10.0 * P,
+            }),
+            l_fixture: Some(Located {
+                line: 72,
+                value: 1.0 * N,
+            }),
+        }
+    );
+    assert_eq!(
+        falling.points,
+        vec![
+            vt_row(76, 0.0, 3.3, 3.0, 3.6),
+            vt_row(77, 0.5 * N, 2.6, 2.3, 2.7),
+            vt_row(78, N, 1.5, 1.8, 1.7),
+            vt_row(79, 2.0 * N, 1.1, 1.5, 1.35),
+        ]
+    );
+    assert_eq!(file.check(), Check::default());
+}
+
+#[test]
+fn the_checker_model_keeps_the_tables_as_the_file_states_them() {
+    let file = parse(TABLES.as_bytes()).unwrap();
+    let model = file.models[0].model();
+    assert_eq!(model.name, "Tables");
+    assert!(!model.ecl);
+    assert_eq!(model.voltage_range, Some(Corners::new(3.3, 3.0, 3.6)));
+    assert_eq!(model.pullup_reference, None);
+    let voltages = |table: &Option<IvTable>| {
+        table
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|point| point.voltage)
+            .collect::<Vec<_>>()
+    };
+    // The Vcc-relative tables keep the file's voltage column.
+    assert_eq!(voltages(&model.pullup), [-3.6, -1.8, 0.0, 1.8, 3.6, 7.2]);
+    assert_eq!(voltages(&model.power_clamp), [-3.6, -1.8, 0.0, 3.6]);
+    assert_eq!(voltages(&model.pulldown), [-3.6, -1.8, 0.0, 1.8, 3.6, 7.2]);
+    assert_eq!(voltages(&model.gnd_clamp), [-3.6, -1.8, 0.0, 3.6]);
+    assert_eq!(
+        model.pullup.as_ref().unwrap()[5],
+        IvPoint {
+            voltage: 7.2,
+            current: Corners::new(-180.0 * M, -144.0 * M, -240.0 * M),
+        }
+    );
+    assert_eq!(
+        model.rising[0].fixture,
+        Fixture {
+            r_fixture: 50.0,
+            v_fixture: 0.0,
+            v_fixture_min: Some(0.05),
+            v_fixture_max: Some(0.1),
+            r_dut: Some(1.0),
+        }
+    );
+    assert_eq!(
+        model.falling[0].fixture,
+        Fixture {
+            r_fixture: 50.0,
+            v_fixture: 3.3,
+            v_fixture_min: Some(3.0),
+            v_fixture_max: Some(3.6),
+            r_dut: None,
+        }
+    );
+    assert_eq!(
+        model.rising[0].points[3],
+        WaveformPoint {
+            time: 2.0 * N,
+            voltage: Corners::new(1.8132, 1.5104, 2.2605),
+        }
+    );
+    assert_eq!((model.rising.len(), model.falling.len()), (1, 1));
+}
+
+#[test]
+fn ecl_model_types_set_the_flag() {
+    for (kind, ecl) in [
+        ("Input_ECL", true),
+        ("Output_ECL", true),
+        ("I/O_ECL", true),
+        ("3-state_ECL", true),
+        ("Output", false),
+        ("Output_diff", false),
+    ] {
+        let text = TABLES.replace("Model_type I/O", &format!("Model_type {kind}"));
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.models[0].model().ecl, ecl, "{kind}");
+    }
+}
+
+#[test]
+fn na_is_absent_in_any_column_and_an_endpoint_is_left_to_the_checker() {
+    let text = TABLES.replace("1.8    72m    36m    60m\n", "1.8    NA     36m    NA\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    assert_eq!(
+        file.models[0].pulldown.as_ref().unwrap().rows[3].current,
+        Corners {
+            typ: None,
+            min: Some(36.0 * M),
+            max: None,
+        }
+    );
+    assert_eq!(file.check(), Check::default());
+
+    let text = TABLES.replace("7.2    288m   144m   240m\n", "7.2    NA     144m   240m\n");
+    let file = parse(text.as_bytes()).unwrap();
+    let check = file.check();
+    assert_eq!(check.findings.total, 1);
+    let finding = &check.findings.items[0].item;
+    assert_eq!(
+        (finding.kind, finding.subject, finding.corner, finding.index,),
+        (
+            FindingKind::MissingEndpoint,
+            Subject::Table(TableKind::Pulldown),
+            Some(Corner::Typ),
+            Some(5),
+        )
+    );
+
+    let text = TABLES.replace(
+        "1n       1.6      1.3      2.0\n",
+        "1n       NA       1.3      NA\n",
+    );
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        file.models[0].rising[0].points[2].voltage,
+        Corners {
+            typ: None,
+            min: Some(1.3),
+            max: None,
+        }
+    );
+    assert_eq!(file.check(), Check::default());
+
+    let text = TABLES.replace(
+        "2n       1.8132   1.5104   2.2605\n",
+        "2n       1.8132   NA       2.2605\n",
+    );
+    let file = parse(text.as_bytes()).unwrap();
+    let finding = &file.check().findings.items[0].item;
+    assert_eq!(
+        (finding.kind, finding.subject, finding.corner, finding.index,),
+        (
+            FindingKind::MissingWaveformEndpoint,
+            Subject::Waveform {
+                edge: Edge::Rising,
+                number: 0
+            },
+            Some(Corner::Min),
+            Some(3),
+        )
+    );
+
+    // An NA optional fixture value is absent.
+    let text = TABLES
+        .replace("V_fixture_min = 0.05\n", "V_fixture_min = NA\n")
+        .replace("R_dut = 1\n", "R_dut = NA\n");
+    let file = parse(text.as_bytes()).unwrap();
+    let rising = &file.models[0].rising[0];
+    assert_eq!(
+        (rising.fixture.v_fixture_min, rising.fixture.r_dut),
+        (None, None)
+    );
+    let fixture = &file.models[0].model().rising[0].fixture;
+    assert_eq!((fixture.v_fixture_min, fixture.r_dut), (None, None));
+}
+
+#[test]
+fn a_finding_reports_the_line_of_its_row_or_keyword() {
+    let file = parse(TABLES.as_bytes()).unwrap();
+    let model = &file.models[0];
+    let line = |subject, index| model.line_of(subject, index);
+    assert_eq!(line(Subject::Model, None), 13);
+    for (kind, keyword, first) in [
+        (TableKind::Pulldown, 22, 24),
+        (TableKind::Pullup, 30, 32),
+        (TableKind::GndClamp, 44, 46),
+        (TableKind::PowerClamp, 38, 40),
+    ] {
+        assert_eq!(line(Subject::Table(kind), None), keyword);
+        assert_eq!(line(Subject::Table(kind), Some(0)), first);
+        assert_eq!(line(Subject::Table(kind), Some(3)), first + 3);
+        assert_eq!(line(Subject::Table(kind), Some(100)), keyword);
+    }
+    // A state reports its output table, whatever grid position the index is.
+    assert_eq!(line(Subject::State(DrivenState::High), None), 30);
+    assert_eq!(line(Subject::State(DrivenState::Low), Some(9)), 22);
+    // The off state reports the first clamp table in the file.
+    assert_eq!(line(Subject::State(DrivenState::Off), None), 38);
+    assert_eq!(
+        line(
+            Subject::Waveform {
+                edge: Edge::Rising,
+                number: 0
+            },
+            None
+        ),
+        55
+    );
+    assert_eq!(
+        line(
+            Subject::Waveform {
+                edge: Edge::Rising,
+                number: 0
+            },
+            Some(3)
+        ),
+        65
+    );
+    assert_eq!(
+        line(
+            Subject::Waveform {
+                edge: Edge::Falling,
+                number: 0
+            },
+            Some(0)
+        ),
+        76
+    );
+    // A subject without its table reports the [Model].
+    assert_eq!(
+        line(
+            Subject::Waveform {
+                edge: Edge::Falling,
+                number: 3
+            },
+            None
+        ),
+        13
+    );
+    let second = "[Rising Waveform]\nR_fixture = 75\nV_fixture = 1\n0 0 NA NA\n1n 1 NA NA\n";
+    let text = TABLES.replace(
+        "[Falling Waveform]\n",
+        &format!("{second}[Falling Waveform]\n"),
+    );
+    let model = &parse(text.as_bytes()).unwrap().models[0];
+    assert_eq!(model.rising.len(), 2);
+    assert_eq!(
+        model.line_of(
+            Subject::Waveform {
+                edge: Edge::Rising,
+                number: 1
+            },
+            Some(1)
+        ),
+        70
+    );
+}
+
+#[test]
+fn a_non_monotonic_table_is_a_check_finding_at_the_output_keyword() {
+    let file = parse(include_bytes!("fixtures/non-monotonic.ibs")).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let check = file.check();
+    assert_eq!((check.findings.total, check.skipped.total), (2, 0));
+    for (entry, corner) in check.findings.items.iter().zip([Corner::Typ, Corner::Min]) {
+        assert_eq!(entry.line, 22);
+        let finding = &entry.item;
+        assert_eq!(
+            (finding.kind, finding.subject, finding.corner, finding.index,),
+            (
+                FindingKind::NonMonotonic,
+                Subject::State(DrivenState::Low),
+                Some(corner),
+                Some(9),
+            )
+        );
+    }
+}
+
+#[test]
+fn tables_after_a_submodel_belong_to_no_model() {
+    let input = b"[IBIS Ver] 7.2\n\
+                  [Model] M\nModel_type Output\nC_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n\
+                  [Submodel] S\nSubmodel_type Output\nC_comp 1p NA NA\n\
+                  [Pulldown]\n-3.3 0 NA NA\n0 0 NA NA\n\
+                  [Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\n\
+                  [Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA\n1n 0 NA NA\n\
+                  [Model] N\nModel_type Input\nC_comp 1p NA NA\n\
+                  [GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n[End]\n";
+    let file = parse(input).unwrap();
+    assert!(file
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == Severity::Warning));
+    let retained: Vec<_> = file
+        .unknown
+        .iter()
+        .map(|section| (section.line, section.keyword))
+        .collect();
+    assert_eq!(
+        retained,
+        [
+            (6, "Submodel"),
+            (9, "Pulldown"),
+            (12, "Ramp"),
+            (15, "Rising Waveform")
+        ]
+    );
+    let model = &file.models[0];
+    assert!(model.pulldown.is_none() && model.ramp.is_none());
+    assert!(model.rising.is_empty() && model.falling.is_empty());
+    assert!(file.models[1].gnd_clamp.is_some());
+    // A keyword the submodel does not take still needs a [Model].
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel] S\n[Voltage Range] 3.3 NA NA\n[End]\n",
+        4,
+        "Voltage Range",
+        "preceding [Model]",
+    );
+}
+
+#[test]
+fn malformed_tables_report_their_line() {
+    for (body, line, keyword, reason) in [
+        ("[Pullup]\n", 6, "Pullup", "at least 2 rows"),
+        ("[Pullup]\n0 0 NA NA\n", 6, "Pullup", "at least 2 rows"),
+        (
+            "[Pullup] stuff\n0 0 NA NA\n1 1 NA NA\n",
+            6,
+            "Pullup",
+            "unexpected keyword argument",
+        ),
+        (
+            "[Pullup]\nNA 0 NA NA\n1 1 NA NA\n",
+            7,
+            "Pullup",
+            "expected a finite number",
+        ),
+        (
+            "[Pullup]\n0 NA NA NA NA\n1 1 NA NA\n",
+            7,
+            "Pullup",
+            "expected a voltage and typ, min and max currents",
+        ),
+        (
+            "[Pullup]\n0 NA NA\n1 1 NA NA\n",
+            7,
+            "Pullup",
+            "expected a voltage and typ, min and max currents",
+        ),
+        (
+            "[Pullup]\n0 0 NA NA\n1 1 NA NA\n[Pullup]\n0 0 NA NA\n",
+            9,
+            "Pullup",
+            "duplicate [Pullup]",
+        ),
+        (
+            "[Pullup]\n0 0 NA NA\n1 1 NA NA\n[POWER Clamp]\n0 0 NA NA\n1 1 NA NA\n[Power_Clamp]\n0 0 NA NA\n",
+            12,
+            "Power_Clamp",
+            "duplicate [Power_Clamp]",
+        ),
+        ("[Ramp]\n", 6, "Ramp", "expected dV/dt_r and dV/dt_f"),
+        (
+            "[Ramp]\ndV/dt_r 1/1n NA NA\n",
+            6,
+            "Ramp",
+            "expected dV/dt_r and dV/dt_f",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 2.0E9 NA NA\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a numeric typ value",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/0n NA NA\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a numeric typ value",
+        ),
+        (
+            "[Ramp]\ndV/dt_r -1/1n NA NA\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a numeric typ value",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n 2.0E9 NA\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a positive voltage/time",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n 1/1n\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected typ, min and max columns",
+        ),
+        (
+            "[Ramp]\ndV/dt_r NA 1/1n 2/1n\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a numeric typ value",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\nR_load 50\n",
+            9,
+            "Ramp",
+            "expected name = value",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\nR_load = NA\n",
+            9,
+            "Ramp",
+            "expected a finite number",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\nR_load = 50\nR_load = 50\n",
+            10,
+            "Ramp",
+            "duplicate declaration",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\nT_load = 1\n",
+            9,
+            "Ramp",
+            "unknown ramp parameter",
+        ),
+        (
+            "[Ramp]\ndV/dt_r = 1/1n NA NA\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "unexpected =",
+        ),
+        (
+            "[Ramp] stuff\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\n",
+            6,
+            "Ramp",
+            "unexpected keyword argument",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\n0 0 NA NA\n1n 1 NA NA\n",
+            6,
+            "Rising Waveform",
+            "expected R_fixture and V_fixture",
+        ),
+        (
+            "[Rising Waveform]\nV_fixture = 0\n0 0 NA NA\n1n 1 NA NA\n",
+            6,
+            "Rising Waveform",
+            "expected R_fixture and V_fixture",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n",
+            6,
+            "Rising Waveform",
+            "at least 2 rows",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA\n",
+            6,
+            "Rising Waveform",
+            "at least 2 rows",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture 50\nV_fixture = 0\n0 0 NA NA\n1n 1 NA NA\n",
+            7,
+            "Rising Waveform",
+            "expected name = value",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = NA\n0 0 NA NA\n1n 1 NA NA\n",
+            8,
+            "Rising Waveform",
+            "expected a finite number",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\nR_fixture = 50\n0 0 NA NA\n1n 1 NA NA\n",
+            9,
+            "Rising Waveform",
+            "duplicate declaration",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\nFoo = 1\n0 0 NA NA\n1n 1 NA NA\n",
+            9,
+            "Rising Waveform",
+            "Foo: unknown waveform parameter",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\nR_load = 50\n0 0 NA NA\n1n 1 NA NA\n",
+            9,
+            "Rising Waveform",
+            "unknown waveform parameter",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA\nR_dut = 1\n1n 1 NA NA\n",
+            10,
+            "Rising Waveform",
+            "sub-parameter after the first data row",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\nNA 0 NA NA\n1n 1 NA NA\n",
+            9,
+            "Rising Waveform",
+            "expected a finite number",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA\n1n 1 NA NA\n",
+            9,
+            "Rising Waveform",
+            "expected a time and typ, min and max voltages",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA NA\n1n 1 NA NA\n",
+            9,
+            "Rising Waveform",
+            "expected a time and typ, min and max voltages",
+        ),
+        (
+            "[Rising Waveform] stuff\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA\n1n 1 NA NA\n",
+            6,
+            "Rising Waveform",
+            "unexpected keyword argument",
+        ),
+    ] {
+        let text = format!("{MODEL}{body}[End]\n");
+        assert_error(text.as_bytes(), line, keyword, reason);
+    }
+}
+
+#[test]
+fn tables_beyond_their_limits_report_the_first_extra_row_or_keyword() {
+    let rows = |count: usize| {
+        (0..count)
+            .map(|v| format!("{v} 0 NA NA\n"))
+            .collect::<String>()
+    };
+    let text = format!("{MODEL}[Pullup]\n{}[End]\n", rows(100));
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(file.models[0].pullup.as_ref().unwrap().rows.len(), 100);
+    let text = format!("{MODEL}[Pullup]\n{}[End]\n", rows(101));
+    assert_error(text.as_bytes(), 107, "Pullup", "table exceeds 100 rows");
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    assert_eq!(file.models[0].pullup.as_ref().unwrap().rows.len(), 100);
+
+    let points = |count: usize| {
+        (0..count)
+            .map(|t| format!("{t}n 0 NA NA\n"))
+            .collect::<String>()
+    };
+    let fixture = "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n";
+    let text = format!("{MODEL}{fixture}{}[End]\n", points(1000));
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(file.models[0].rising[0].points.len(), 1000);
+    let text = format!("{MODEL}{fixture}{}[End]\n", points(1001));
+    assert_error(
+        text.as_bytes(),
+        1009,
+        "Rising Waveform",
+        "table exceeds 1000 rows",
+    );
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    assert_eq!(file.models[0].rising[0].points.len(), 1000);
+
+    let waveform = |fixture: f64| {
+        format!("[Rising Waveform]\nR_fixture = 50\nV_fixture = {fixture}\n0 0 NA NA\n1n 1 NA NA\n")
+    };
+    let many = (0..100).map(|i| waveform(i as f64)).collect::<String>();
+    let text = format!("{MODEL}{many}[End]\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(file.models[0].rising.len(), 100);
+    let text = format!("{MODEL}{many}{}\n[End]\n", waveform(100.0));
+    assert_error(
+        text.as_bytes(),
+        506,
+        "Rising Waveform",
+        "more than 100 [Rising Waveform]",
+    );
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    assert_eq!(file.models[0].rising.len(), 100);
+}
+
+#[test]
+fn table_keywords_normalize_but_subparameter_names_do_not() {
+    let variant = TABLES
+        .replace("[Pulldown]", "[PULLDOWN]")
+        .replace("[POWER Clamp]", "[Power_Clamp]")
+        .replace("[GND Clamp]", "[gnd clamp]")
+        .replace("[Ramp]", "[rAmP]")
+        .replace("[Rising Waveform]", "[rising_waveform]")
+        .replace("[Falling Waveform]", "[FALLING_WAVEFORM]")
+        .replace('\n', "\r\n");
+    assert_eq!(
+        parse(variant.as_bytes()).unwrap(),
+        parse(TABLES.as_bytes()).unwrap()
+    );
+    for (from, to, line, keyword, reason) in [
+        (
+            "R_fixture = 50\nV_fixture = 0\n",
+            "r_fixture = 50\nV_fixture = 0\n",
+            56,
+            "Rising Waveform",
+            "unknown waveform parameter",
+        ),
+        (
+            "dV/dt_r     2.4/1n",
+            "dv/dt_r     2.4/1n",
+            52,
+            "Ramp",
+            "unknown ramp parameter",
+        ),
+        (
+            "R_load = 50\n",
+            "r_load = 50\n",
+            54,
+            "Ramp",
+            "unknown ramp parameter",
+        ),
+    ] {
+        assert_error(TABLES.replace(from, to).as_bytes(), line, keyword, reason);
     }
 }

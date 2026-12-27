@@ -1,6 +1,6 @@
 //! Structural reader for the IBIS Open Forum's [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf),
 //! §§3.2–4 (syntax, hierarchy and header), 5 (components and selectors),
-//! and 6.1 (model attributes and voltage references).
+//! and 6.1 (model attributes, voltage references and tables).
 //!
 //! [`parse`] borrows names and text from the input. It checks the file
 //! envelope and the syntax of supported sections:
@@ -16,12 +16,27 @@
 //!   `name = value`; the other sub-parameters take no `=` (§§5 and 6.1).
 //! - `Model_type`, `Polarity` and `Enable` take the values §6.1 lists;
 //!   `Si_location` and `Timing_location` are `Die` or `Pin` (§5).
+//! - The four I-V tables hold 2 to 100 rows of `voltage typ min max`, and
+//!   `[Rising Waveform]` and `[Falling Waveform]` 2 to 1000 rows of
+//!   `time typ min max`, at most 100 of an edge in a `[Model]` (§6.1). The
+//!   voltage and time are numbers. `NA` is `None` in any other column; an
+//!   `NA` endpoint is left to the checker. An I-V voltage keeps its
+//!   keyword's own reference, as [`crate::model`] stores it.
+//! - A waveform gives `R_fixture` and `V_fixture` before its first row.
+//!   `V_fixture_min`, `V_fixture_max`, `R_dut`, `C_dut`, `L_dut`,
+//!   `C_fixture` and `L_fixture` are optional; each is written
+//!   `name = value`, and `NA` in an optional one is absent. A `[Ramp]`
+//!   gives `dV/dt_r` and `dV/dt_f` as typ, min and max positive
+//!   `voltage/time` rates, and may give `R_load = ohms`.
+//! - Each table keyword is read once under its `[Model]`. A `[Submodel]`
+//!   and the tables that follow it are kept as text and belong to no model.
 //!
 //! It leaves cross-references, required section coverage, version-specific
 //! keyword sets and electrical checks to later stages.
-//! A [`ModelSection`] records what the file says, including unavailable
-//! corners. The checker's [`crate::model::Model`] needs I-V and V-T tables
-//! which this reader currently preserves as [`Section`]s.
+//! A [`ModelSection`] records what the file says, with line numbers,
+//! including unavailable corners. [`ModelSection::model`] is the
+//! [`crate::model::Model`] the checker reads; [`IbisFile::check`] runs the
+//! checker on every model and adds the line of each finding and skip.
 //!
 //! All lists are complete in memory. JSON serialization previews the first
 //! [`MAX_ITEMS`] entries of each list and includes its total and limit.
@@ -29,26 +44,33 @@
 mod lexer;
 mod reader;
 
-use crate::model::Corners;
+use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
+use crate::model::{Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
 use serde::{Serialize, Serializer};
 use std::fmt;
 
 /// Maximum number of items per list in an inspection, including nested lists.
 pub const MAX_ITEMS: usize = 16;
 
+#[derive(Serialize)]
+struct Preview<'a, T> {
+    total: usize,
+    limit: usize,
+    items: &'a [T],
+}
+
+impl<'a, T> Preview<'a, T> {
+    fn new(items: &'a [T], total: usize) -> Self {
+        Self {
+            total,
+            limit: MAX_ITEMS,
+            items: &items[..items.len().min(MAX_ITEMS)],
+        }
+    }
+}
+
 fn preview<T: Serialize, S: Serializer>(items: &[T], serializer: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Preview<'a, T> {
-        total: usize,
-        limit: usize,
-        items: &'a [T],
-    }
-    Preview {
-        total: items.len(),
-        limit: MAX_ITEMS,
-        items: &items[..items.len().min(MAX_ITEMS)],
-    }
-    .serialize(serializer)
+    Preview::new(items, items.len()).serialize(serializer)
 }
 
 /// Read an ASCII .ibs file. Errors include the partial file and all diagnostics.
@@ -99,6 +121,76 @@ pub struct IbisFile<'a> {
     pub unknown: Vec<Section<'a>>,
     #[serde(serialize_with = "preview")]
     pub diagnostics: Vec<Diagnostic<'a>>,
+}
+
+impl IbisFile<'_> {
+    /// Checks every model in file order with [`check_model`] and adds the
+    /// line each finding and skip reports, as [`ModelSection::line_of`]
+    /// gives it. The lists are then sorted by line. Each model contributes
+    /// at most [`crate::check::MAX_FINDINGS`] entries to a list, while
+    /// `total` counts them all.
+    pub fn check(&self) -> Check {
+        let mut check = Check::default();
+        for section in &self.models {
+            let report = check_model(&section.model());
+            check.findings.total += report.total_findings;
+            check
+                .findings
+                .items
+                .extend(report.findings.into_iter().map(|item| WithLine {
+                    line: section.line_of(item.subject, item.index),
+                    item,
+                }));
+            check.skipped.total += report.total_skipped;
+            check
+                .skipped
+                .items
+                .extend(report.skipped.into_iter().map(|item| WithLine {
+                    line: section.line_of(item.subject, None),
+                    item,
+                }));
+        }
+        check.findings.items.sort_by_key(|entry| entry.line);
+        check.skipped.items.sort_by_key(|entry| entry.line);
+        check
+    }
+}
+
+/// What [`IbisFile::check`] reports on every model of a file.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Check {
+    #[serde(serialize_with = "capped")]
+    pub findings: Capped<WithLine<Finding>>,
+    #[serde(serialize_with = "capped")]
+    pub skipped: Capped<WithLine<Skip>>,
+}
+
+/// A list that holds fewer items than its `total` when a cap applies.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Capped<T> {
+    pub total: usize,
+    pub items: Vec<T>,
+}
+
+impl<T> Default for Capped<T> {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            items: Vec::new(),
+        }
+    }
+}
+
+/// A checker finding or skip with the one-based line it reports.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct WithLine<T> {
+    pub line: usize,
+    #[serde(flatten)]
+    pub item: T,
+}
+
+fn capped<T: Serialize, S: Serializer>(list: &Capped<T>, serializer: S) -> Result<S::Ok, S::Error> {
+    Preview::new(&list.items, list.total).serialize(serializer)
 }
 
 #[derive(Debug)]
@@ -166,6 +258,77 @@ pub struct Row<'a> {
     pub text: &'a str,
 }
 
+/// A value and the one-based line it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Located<T> {
+    pub line: usize,
+    pub value: T,
+}
+
+/// One row of an I-V table: the voltage in the keyword's own reference and
+/// the current into the component, `NA` as `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct IvRow {
+    pub line: usize,
+    pub voltage: f64,
+    pub current: Corners,
+}
+
+/// A `[Pullup]`, `[Pulldown]`, `[GND Clamp]` or `[POWER Clamp]` table,
+/// rows in file order.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct IvSection {
+    pub line: usize,
+    #[serde(serialize_with = "preview")]
+    pub rows: Vec<IvRow>,
+}
+
+/// A `[Ramp]`: the rates in volts per second, `NA` as `None`, and `R_load`
+/// in ohms.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct RampSection {
+    pub line: usize,
+    pub dv_dt_r: Located<Corners>,
+    pub dv_dt_f: Located<Corners>,
+    pub r_load: Option<Located<f64>>,
+}
+
+/// The fixture of a waveform: `R_fixture` in ohms, the voltages in volts,
+/// `R_dut` in ohms, inductances in henries and capacitances in farads. An
+/// absent or `NA` optional value is `None`.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct FixtureSection {
+    pub r_fixture: Located<f64>,
+    pub v_fixture: Located<f64>,
+    /// `V_fixture_min`; `v_fixture` applies to the min corner if absent.
+    pub v_fixture_min: Option<Located<f64>>,
+    /// `V_fixture_max`; `v_fixture` applies to the max corner if absent.
+    pub v_fixture_max: Option<Located<f64>>,
+    pub r_dut: Option<Located<f64>>,
+    pub c_dut: Option<Located<f64>>,
+    pub l_dut: Option<Located<f64>>,
+    pub c_fixture: Option<Located<f64>>,
+    pub l_fixture: Option<Located<f64>>,
+}
+
+/// One row of a V-T table: the time in seconds and the voltage at the
+/// measurement node, `NA` as `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct WaveformRow {
+    pub line: usize,
+    pub time: f64,
+    pub voltage: Corners,
+}
+
+/// A `[Rising Waveform]` or `[Falling Waveform]`, points in file order.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct WaveformSection {
+    pub line: usize,
+    pub fixture: FixtureSection,
+    #[serde(serialize_with = "preview")]
+    pub points: Vec<WaveformRow>,
+}
+
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Component<'a> {
     pub line: usize,
@@ -214,7 +377,9 @@ pub struct Selection<'a> {
     pub description: &'a str,
 }
 
-/// Attributes from §6.1 in base units and degrees Celsius. No defaults applied.
+/// Attributes and tables from §6.1 in base units and degrees Celsius. No
+/// defaults applied. The `C_comp_*` values and `[Ramp]` are not read by
+/// the checker.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct ModelSection<'a> {
     pub line: usize,
@@ -239,4 +404,135 @@ pub struct ModelSection<'a> {
     pub pulldown_reference: Option<Corners>,
     pub power_clamp_reference: Option<Corners>,
     pub gnd_clamp_reference: Option<Corners>,
+    pub pulldown: Option<IvSection>,
+    pub pullup: Option<IvSection>,
+    pub gnd_clamp: Option<IvSection>,
+    pub power_clamp: Option<IvSection>,
+    pub ramp: Option<RampSection>,
+    #[serde(serialize_with = "preview")]
+    pub rising: Vec<WaveformSection>,
+    #[serde(serialize_with = "preview")]
+    pub falling: Vec<WaveformSection>,
+}
+
+impl ModelSection<'_> {
+    /// The [`Model`] the checker reads: the attributes and tables as the
+    /// file states them, without line numbers. `ecl` is set for the
+    /// `*_ECL` model types. `R_load`, `C_fixture`, `L_fixture`, `C_dut`
+    /// and `L_dut` are not part of it.
+    pub fn model(&self) -> Model {
+        let table = |section: &Option<IvSection>| {
+            section.as_ref().map(|table| {
+                table
+                    .rows
+                    .iter()
+                    .map(|row| IvPoint {
+                        voltage: row.voltage,
+                        current: row.current,
+                    })
+                    .collect()
+            })
+        };
+        let waveform = |section: &WaveformSection| {
+            let fixture = &section.fixture;
+            let optional = |value: &Option<Located<f64>>| value.map(|v| v.value);
+            Waveform {
+                fixture: Fixture {
+                    r_fixture: fixture.r_fixture.value,
+                    v_fixture: fixture.v_fixture.value,
+                    v_fixture_min: optional(&fixture.v_fixture_min),
+                    v_fixture_max: optional(&fixture.v_fixture_max),
+                    r_dut: optional(&fixture.r_dut),
+                },
+                points: section
+                    .points
+                    .iter()
+                    .map(|point| WaveformPoint {
+                        time: point.time,
+                        voltage: point.voltage,
+                    })
+                    .collect(),
+            }
+        };
+        Model {
+            name: self.name.to_owned(),
+            ecl: self.model_type.is_some_and(|kind| kind.ends_with("_ECL")),
+            voltage_range: self.voltage_range,
+            pullup_reference: self.pullup_reference,
+            pulldown_reference: self.pulldown_reference,
+            power_clamp_reference: self.power_clamp_reference,
+            gnd_clamp_reference: self.gnd_clamp_reference,
+            pulldown: table(&self.pulldown),
+            pullup: table(&self.pullup),
+            gnd_clamp: table(&self.gnd_clamp),
+            power_clamp: table(&self.power_clamp),
+            rising: self.rising.iter().map(waveform).collect(),
+            falling: self.falling.iter().map(waveform).collect(),
+        }
+    }
+
+    /// The one-based line a checker finding or skip about `subject`
+    /// reports:
+    ///
+    /// - [`Subject::Model`]: the `[Model]` keyword.
+    /// - [`Subject::Table`]: the row at `index`, or the table's keyword
+    ///   line without an index.
+    /// - [`Subject::State`]: the keyword line of the state's output table,
+    ///   `[Pullup]` for high and `[Pulldown]` for low, and that of the
+    ///   clamp table that comes first in the file for off. `index` counts
+    ///   the combined grid there and is not a source row.
+    /// - [`Subject::Waveform`]: the point at `index`, or the keyword line
+    ///   of that waveform without an index.
+    ///
+    /// A subject whose table does not exist reports the `[Model]` line.
+    pub fn line_of(&self, subject: Subject, index: Option<usize>) -> usize {
+        let iv = |table: Option<&IvSection>| match (table, index) {
+            (Some(table), Some(index)) => table.rows.get(index).map_or(table.line, |row| row.line),
+            (Some(table), None) => table.line,
+            (None, _) => self.line,
+        };
+        let table = |kind| {
+            iv(match kind {
+                TableKind::Pulldown => self.pulldown.as_ref(),
+                TableKind::Pullup => self.pullup.as_ref(),
+                TableKind::GndClamp => self.gnd_clamp.as_ref(),
+                TableKind::PowerClamp => self.power_clamp.as_ref(),
+            })
+        };
+        match subject {
+            Subject::Model => self.line,
+            Subject::Table(kind) => table(kind),
+            Subject::State(state) => {
+                let output = match state {
+                    DrivenState::High => Some(TableKind::Pullup),
+                    DrivenState::Low => Some(TableKind::Pulldown),
+                    DrivenState::Off => None,
+                };
+                output.map_or_else(
+                    || {
+                        self.gnd_clamp
+                            .iter()
+                            .chain(&self.power_clamp)
+                            .map(|table| table.line)
+                            .min()
+                            .unwrap_or(self.line)
+                    },
+                    table,
+                )
+            }
+            Subject::Waveform { edge, number } => {
+                let list = match edge {
+                    Edge::Rising => &self.rising,
+                    Edge::Falling => &self.falling,
+                };
+                list.get(number).map_or(self.line, |waveform| match index {
+                    Some(index) => waveform
+                        .points
+                        .get(index)
+                        .map_or(waveform.line, |point| point.line),
+                    None => waveform.line,
+                })
+            }
+        }
+    }
 }
