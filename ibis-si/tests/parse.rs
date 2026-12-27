@@ -1400,7 +1400,12 @@ fn a_first_table_is_kept_and_its_repeat_is_rejected_unread() {
     for (body, rows, (error_line, reason), again) in [
         ("", 0, (6, "expected at least 2 rows"), 7),
         ("0 0 NA NA\n", 1, (6, "expected at least 2 rows"), 8),
-        ("NA 0 NA NA\n0 0 NA NA\n", 1, (7, "expected a finite number"), 9),
+        (
+            "NA 0 NA NA\n0 0 NA NA\n",
+            1,
+            (7, "expected a finite number"),
+            9,
+        ),
     ] {
         for (keyword, repeated, field) in [
             ("Pullup", "[PULLUP]", "pullup"),
