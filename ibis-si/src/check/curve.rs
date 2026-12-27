@@ -4,17 +4,17 @@
 use super::{FindingKind, CURRENT_EPS};
 
 /// Pad voltages closer than this are one grid point.
-pub(super) const VOLTAGE_EPS: f64 = 1e-9;
+pub(crate) const VOLTAGE_EPS: f64 = 1e-9;
 
 /// `(pad voltage, current)` points with strictly increasing voltage.
 #[derive(Debug)]
-pub(super) struct Curve(Vec<(f64, f64)>);
+pub(crate) struct Curve(Vec<(f64, f64)>);
 
 impl Curve {
     /// Sorts by voltage and merges coincident points. `None` if coincident
     /// points disagree on the current, or fewer than two distinct points
     /// remain.
-    pub(super) fn new(mut points: Vec<(f64, f64)>) -> Option<Self> {
+    pub(crate) fn new(mut points: Vec<(f64, f64)>) -> Option<Self> {
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut conflict = false;
         points.dedup_by(|later, kept| {
@@ -28,16 +28,21 @@ impl Curve {
         (points.len() >= 2).then_some(Self(points))
     }
 
-    fn first(&self) -> (f64, f64) {
+    pub(crate) fn first(&self) -> (f64, f64) {
         self.0[0]
     }
 
-    fn last(&self) -> (f64, f64) {
+    pub(crate) fn last(&self) -> (f64, f64) {
         self.0[self.0.len() - 1]
     }
 
+    /// The points, in ascending voltage.
+    pub(crate) fn points(&self) -> &[(f64, f64)] {
+        &self.0
+    }
+
     /// Linear interpolation, holding the end current outside the table.
-    fn at(&self, v: f64) -> Result<f64, FindingKind> {
+    pub(crate) fn at(&self, v: f64) -> Result<f64, FindingKind> {
         let i = self.0.partition_point(|p| p.0 < v);
         if i == 0 {
             return Ok(self.first().1);

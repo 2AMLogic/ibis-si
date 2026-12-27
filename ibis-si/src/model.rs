@@ -1,10 +1,10 @@
 //! In-memory buffer model, as much of an IBIS `[Model]` as [`crate::check`]
-//! reads (IBIS Version 7.2, section 6.1).
+//! and [`crate::buffer`] read (IBIS Version 7.2, section 6.1).
 //!
 //! Values are stored exactly as a `.ibs` file states them: table voltages keep
 //! their keyword's own reference, currents are positive into the component,
-//! and every `NA` is `None`. All quantities are in volts, amperes, ohms and
-//! seconds.
+//! and every `NA` is `None`. All quantities are in volts, amperes, ohms,
+//! farads and seconds.
 
 use serde::Serialize;
 
@@ -66,8 +66,10 @@ pub struct IvPoint {
 /// An I-V table, rows in file order.
 pub type IvTable = Vec<IvPoint>;
 
-/// The test load of a waveform. `C_fixture`, `L_fixture`, `C_dut` and `L_dut`
-/// do not affect DC levels and are not stored.
+/// The test load of a waveform. A reactive element is zero if absent, as
+/// section 6.1 defaults it. [`crate::buffer`] solves `c_fixture` and `c_dut`
+/// as capacitance at the pad and refuses a fixture that states any of the
+/// other three.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fixture {
     pub r_fixture: f64,
@@ -78,6 +80,14 @@ pub struct Fixture {
     pub v_fixture_max: Option<f64>,
     /// `R_dut`; zero if absent.
     pub r_dut: Option<f64>,
+    /// `L_fixture` in henries; zero if absent.
+    pub l_fixture: Option<f64>,
+    /// `C_fixture` in farads; zero if absent.
+    pub c_fixture: Option<f64>,
+    /// `L_dut` in henries; zero if absent.
+    pub l_dut: Option<f64>,
+    /// `C_dut` in farads; zero if absent.
+    pub c_dut: Option<f64>,
 }
 
 /// One row of a V-T table.
@@ -94,14 +104,21 @@ pub struct Waveform {
     pub points: Vec<WaveformPoint>,
 }
 
-/// The parts of a `[Model]` that the checker reads. An absent keyword is
-/// `None` or an empty list.
+/// The parts of a `[Model]` that the checker and the buffer module read. An
+/// absent keyword is `None` or an empty list.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub name: String,
     /// True for the `*_ECL` model types. Both output tables then use the
     /// pullup supply as their reference and span 2.2 V below it.
     pub ecl: bool,
+    /// `C_comp` in farads. It wins over the four `C_comp_*` splits, which
+    /// section 6.1 forbids using at the same time.
+    pub c_comp: Option<Corners>,
+    pub c_comp_pullup: Option<Corners>,
+    pub c_comp_pulldown: Option<Corners>,
+    pub c_comp_power_clamp: Option<Corners>,
+    pub c_comp_gnd_clamp: Option<Corners>,
     pub voltage_range: Option<Corners>,
     pub pullup_reference: Option<Corners>,
     pub pulldown_reference: Option<Corners>,

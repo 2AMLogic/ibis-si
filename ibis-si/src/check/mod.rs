@@ -94,7 +94,7 @@
 //! the 2.2 V output table span for this tolerance because both tables
 //! share a reference.
 
-mod curve;
+pub(crate) mod curve;
 
 use crate::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform};
 use curve::{Combined, Curve, VOLTAGE_EPS};
@@ -130,7 +130,8 @@ impl TableKind {
         TableKind::PowerClamp,
     ];
 
-    fn pad_voltage(self, model: &Model, reference: f64, voltage: f64) -> f64 {
+    /// The pad voltage of a table row, from the reference of `corner`.
+    pub fn pad_voltage(self, model: &Model, reference: f64, voltage: f64) -> f64 {
         match self {
             TableKind::Pulldown if !model.ecl => reference + voltage,
             TableKind::GndClamp => reference + voltage,
@@ -138,7 +139,8 @@ impl TableKind {
         }
     }
 
-    fn table(self, model: &Model) -> Option<&[IvPoint]> {
+    /// The table's rows, or `None` if the keyword is absent.
+    pub fn table(self, model: &Model) -> Option<&[IvPoint]> {
         match self {
             TableKind::Pulldown => model.pulldown.as_deref(),
             TableKind::Pullup => model.pullup.as_deref(),
@@ -162,7 +164,9 @@ impl TableKind {
         }
     }
 
-    fn reference(self, model: &Model, corner: Corner) -> Option<f64> {
+    /// The table's reference in `corner`, or `None` if the keyword is absent
+    /// or its column is `NA`.
+    pub fn reference(self, model: &Model, corner: Corner) -> Option<f64> {
         finite(self.keyword(model)?.get(corner))
     }
 }
