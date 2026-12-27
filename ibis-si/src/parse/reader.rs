@@ -1,10 +1,12 @@
 //! IBIS 7.2 §§3.3–4 (keyword hierarchy and header), 5 (component,
-//! package, pin and selector), 6.1 and 9 (model statement and corners).
+//! package, pin and selector), 6.1 and 9 (model statement, corners and
+//! tables).
 
 use super::lexer::{number, optional_number};
 use super::{
-    Component, Corners, Diagnostic, IbisFile, ModelSection, ModelSelector, Package, Pin, Section,
-    Selection, Severity,
+    Component, Corners, Diagnostic, FixtureSection, IbisFile, IvRow, IvSection, Located,
+    ModelSection, ModelSelector, Package, Pin, RampSection, Row, Section, Selection, Severity,
+    WaveformRow, WaveformSection,
 };
 
 type Diagnostics<'a> = Vec<Diagnostic<'a>>;
@@ -57,6 +59,24 @@ const MODEL_TYPES: [&str; 21] = [
 const POLARITIES: [&str; 2] = ["Non-Inverting", "Inverting"];
 const ENABLES: [&str; 2] = ["Active-High", "Active-Low"];
 
+/// §6.1: the rows of an I-V table, and of a V-T table.
+const IV_ROWS: std::ops::RangeInclusive<usize> = 2..=100;
+const WAVEFORM_ROWS: std::ops::RangeInclusive<usize> = 2..=1000;
+/// §6.1: the waveforms of one edge in a `[Model]`.
+const WAVEFORMS: usize = 100;
+/// §6.1: the sub-parameters of a waveform, each written `name = value`.
+const FIXTURE: [&str; 9] = [
+    "R_fixture",
+    "V_fixture",
+    "V_fixture_min",
+    "V_fixture_max",
+    "R_dut",
+    "C_dut",
+    "L_dut",
+    "C_fixture",
+    "L_fixture",
+];
+
 fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
     if slot.is_some() {
         return Err("duplicate declaration");
@@ -93,6 +113,18 @@ enum Owner {
     File,
     Component(usize),
     Model(usize),
+    /// The tables of a `[Submodel]` belong to it, not to the `[Model]` before.
+    Submodel,
+}
+
+/// The diagnostic of a section the reader keeps as text.
+fn retained<'a>(section: &Section<'a>) -> Diagnostic<'a> {
+    Diagnostic {
+        severity: Severity::Warning,
+        line: section.line,
+        keyword: section.keyword,
+        message: "unsupported keyword, retained as text".into(),
+    }
 }
 
 pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
@@ -242,14 +274,62 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     diagnostics.push(error(reason));
                 }
             }
+            "pullup" | "pulldown" | "gnd clamp" | "power clamp" | "ramp" | "rising waveform"
+            | "falling waveform" => {
+                let Owner::Model(index) = owner else {
+                    if matches!(owner, Owner::Submodel) {
+                        diagnostics.push(retained(&section));
+                        file.unknown.push(section);
+                    } else {
+                        diagnostics.push(error("expected a preceding [Model]"));
+                    }
+                    continue;
+                };
+                let keyword = section.keyword;
+                let model = &mut file.models[index];
+                let duplicate = match name.as_str() {
+                    "pullup" => model.pullup.is_some(),
+                    "pulldown" => model.pulldown.is_some(),
+                    "gnd clamp" => model.gnd_clamp.is_some(),
+                    "power clamp" => model.power_clamp.is_some(),
+                    "ramp" => model.ramp.is_some(),
+                    _ => false,
+                };
+                if duplicate {
+                    let message = format!("duplicate [{keyword}]");
+                    diagnostics.push(Diagnostic::error(line, keyword, message));
+                } else {
+                    match name.as_str() {
+                        "pullup" => model.pullup = iv_table(&section, diagnostics),
+                        "pulldown" => model.pulldown = iv_table(&section, diagnostics),
+                        "gnd clamp" => model.gnd_clamp = iv_table(&section, diagnostics),
+                        "power clamp" => model.power_clamp = iv_table(&section, diagnostics),
+                        "ramp" => model.ramp = ramp(&section, diagnostics),
+                        edge => {
+                            let list = if edge == "rising waveform" {
+                                &mut model.rising
+                            } else {
+                                &mut model.falling
+                            };
+                            if list.len() < WAVEFORMS {
+                                list.extend(waveform(&section, diagnostics));
+                            } else {
+                                let message =
+                                    format!("more than {WAVEFORMS} [{keyword}] in this [Model]");
+                                diagnostics.push(Diagnostic::error(line, keyword, message));
+                            }
+                        }
+                    }
+                }
+            }
+            "submodel" => {
+                owner = Owner::Submodel;
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
             "end" => section.reject_argument(diagnostics),
             _ => {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Warning,
-                    line,
-                    keyword: section.keyword,
-                    message: "unsupported keyword, retained as text".into(),
-                });
+                diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
         }
@@ -342,25 +422,31 @@ impl<'a> Section<'a> {
         }
     }
 
+    /// A sub-parameter row, split at its first space, tab or `=`.
+    fn parameter(&self, row: &Row<'a>) -> Parameter<'a> {
+        let (name, rest) = row
+            .text
+            .split_at(row.text.find([' ', '\t', '=']).unwrap_or(row.text.len()));
+        let rest = rest.trim_start();
+        let (equals, value) = match rest.strip_prefix('=') {
+            Some(value) => (true, value),
+            None => (false, rest),
+        };
+        Parameter {
+            line: row.line,
+            name,
+            value: value.trim_start(),
+            equals,
+        }
+    }
+
     fn parameters(
         &self,
         diagnostics: &mut Diagnostics<'a>,
         mut set: impl FnMut(Parameter<'a>) -> Result<(), &'static str>,
     ) {
         for row in &self.rows {
-            let (name, rest) = row
-                .text
-                .split_at(row.text.find([' ', '\t', '=']).unwrap_or(row.text.len()));
-            let rest = rest.trim_start();
-            let (equals, value) = match rest.strip_prefix('=') {
-                Some(value) => (true, value),
-                None => (false, rest),
-            };
-            let parameter = Parameter {
-                name,
-                value: value.trim_start(),
-                equals,
-            };
+            let parameter = self.parameter(row);
             if let Err(reason) = set(parameter) {
                 diagnostics.push(Diagnostic::error(
                     row.line,
@@ -376,6 +462,7 @@ impl<'a> Section<'a> {
 /// data, so it is case-sensitive (§3.2 rule 1).
 #[derive(Clone, Copy)]
 struct Parameter<'a> {
+    line: usize,
     name: &'a str,
     value: &'a str,
     equals: bool,
@@ -408,17 +495,328 @@ fn single(value: &str) -> Result<&str, &'static str> {
     Ok(value)
 }
 
-fn corners(value: &str) -> Result<Corners, &'static str> {
+/// A typ/min/max triple whose typ is numeric; `NA` in either other column
+/// is `None`. `column` parses one value of the kind the row holds.
+fn triple(
+    value: &str,
+    column: fn(&str) -> Result<f64, &'static str>,
+) -> Result<Corners, &'static str> {
     let mut fields = value.split_ascii_whitespace();
     let typ =
-        number(fields.next().unwrap_or_default()).map_err(|_| "expected a numeric typ value")?;
+        column(fields.next().unwrap_or_default()).map_err(|_| "expected a numeric typ value")?;
     let (Some(min), Some(max), None) = (fields.next(), fields.next(), fields.next()) else {
         return Err("expected typ, min and max columns");
     };
     Ok(Corners {
         typ: Some(typ),
+        min: optional(min, column)?,
+        max: optional(max, column)?,
+    })
+}
+
+fn corners(value: &str) -> Result<Corners, &'static str> {
+    triple(value, number)
+}
+
+fn optional(
+    token: &str,
+    column: fn(&str) -> Result<f64, &'static str>,
+) -> Result<Option<f64>, &'static str> {
+    if token.eq_ignore_ascii_case("NA") {
+        Ok(None)
+    } else {
+        column(token).map(Some)
+    }
+}
+
+/// The typ, min and max columns of a table row, where `NA` is `None` in any
+/// column (§6.1); the checker reports an `NA` endpoint.
+fn currents(typ: &str, min: &str, max: &str) -> Result<Corners, &'static str> {
+    Ok(Corners {
+        typ: optional_number(typ)?,
         min: optional_number(min)?,
         max: optional_number(max)?,
+    })
+}
+
+/// A `[Ramp]` rate, written `voltage/time` (§6.1), in volts per second.
+fn slew(token: &str) -> Result<f64, &'static str> {
+    token
+        .split_once('/')
+        .and_then(|(voltage, time)| Some((number(voltage).ok()?, number(time).ok()?)))
+        .filter(|(voltage, time)| *voltage > 0.0 && *time > 0.0)
+        .and_then(|(voltage, time)| (voltage / time).is_finite().then_some(voltage / time))
+        .ok_or("expected a positive voltage/time")
+}
+
+/// The rows of a table up to `limit`, reporting the first one beyond it.
+fn within<'a, 's>(
+    section: &'s Section<'a>,
+    limit: usize,
+    diagnostics: &mut Diagnostics<'a>,
+) -> impl Iterator<Item = &'s Row<'a>> {
+    if let Some(row) = section.rows.get(limit) {
+        diagnostics.push(Diagnostic::error(
+            row.line,
+            section.keyword,
+            format!("table exceeds {limit} rows"),
+        ));
+    }
+    section.rows.iter().take(limit)
+}
+
+/// A `[Pullup]`, `[Pulldown]`, `[GND Clamp]` or `[POWER Clamp]` table
+/// (§6.1): rows of `voltage typ min max`, the voltage in the keyword's own
+/// reference. A table that breaks a limit is kept, with the rows read.
+fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Option<IvSection> {
+    section.reject_argument(diagnostics);
+    let keyword = section.keyword;
+    if *IV_ROWS.start() > section.rows.len() {
+        let message = format!("expected at least {} rows", IV_ROWS.start());
+        diagnostics.push(Diagnostic::error(section.line, keyword, message));
+    }
+    let mut rows = Vec::new();
+    for row in within(section, *IV_ROWS.end(), diagnostics) {
+        let mut fields = row.text.split_ascii_whitespace();
+        let (Some(voltage), Some(typ), Some(min), Some(max), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            let message = "expected a voltage and typ, min and max currents";
+            diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            continue;
+        };
+        let parsed = number(voltage).and_then(|voltage| {
+            Ok(IvRow {
+                line: row.line,
+                voltage,
+                current: currents(typ, min, max)?,
+            })
+        });
+        match parsed {
+            Ok(row) => rows.push(row),
+            Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
+        }
+    }
+    Some(IvSection {
+        line: section.line,
+        rows,
+    })
+}
+
+/// A `[Ramp]` (§6.1): `dV/dt_r` and `dV/dt_f` are required and `R_load`
+/// is optional. A `[Ramp]` without both rates is not kept; an absent one
+/// is reported at the keyword, a malformed one at its row.
+fn ramp<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Option<RampSection> {
+    section.reject_argument(diagnostics);
+    let mut rates = [None, None];
+    let mut r_load = None;
+    section.parameters(diagnostics, |p| match p.name {
+        "dV/dt_r" => assign(
+            &mut rates[0],
+            Located {
+                line: p.line,
+                value: triple(p.plain()?, slew)?,
+            },
+        ),
+        "dV/dt_f" => assign(
+            &mut rates[1],
+            Located {
+                line: p.line,
+                value: triple(p.plain()?, slew)?,
+            },
+        ),
+        "R_load" => assign(
+            &mut r_load,
+            Located {
+                line: p.line,
+                value: number(p.assigned()?)?,
+            },
+        ),
+        _ => Err("unknown ramp parameter"),
+    });
+    let [dv_dt_r, dv_dt_f] = rates;
+    if dv_dt_r.is_none() || dv_dt_f.is_none() {
+        if !given(section, "dV/dt_r") || !given(section, "dV/dt_f") {
+            let message = "expected dV/dt_r and dV/dt_f";
+            diagnostics.push(Diagnostic::error(section.line, section.keyword, message));
+        }
+        return None;
+    }
+    Some(RampSection {
+        line: section.line,
+        dv_dt_r: dv_dt_r?,
+        dv_dt_f: dv_dt_f?,
+        r_load,
+    })
+}
+
+/// Whether a section has a sub-parameter row named `name`.
+fn given(section: &Section, name: &str) -> bool {
+    section
+        .rows
+        .iter()
+        .any(|row| section.parameter(row).name == name)
+}
+
+/// The fixture sub-parameters of a waveform while it is read.
+#[derive(Default)]
+struct FixtureValues {
+    r_fixture: Option<Located<f64>>,
+    v_fixture: Option<Located<f64>>,
+    v_fixture_min: Option<Located<Option<f64>>>,
+    v_fixture_max: Option<Located<Option<f64>>>,
+    r_dut: Option<Located<Option<f64>>>,
+    c_dut: Option<Located<Option<f64>>>,
+    l_dut: Option<Located<Option<f64>>>,
+    c_fixture: Option<Located<Option<f64>>>,
+    l_fixture: Option<Located<Option<f64>>>,
+}
+
+impl FixtureValues {
+    fn set(&mut self, p: Parameter) -> Result<(), &'static str> {
+        let line = p.line;
+        let optional =
+            |p: Parameter| optional_number(p.assigned()?).map(|value| Located { line, value });
+        match p.name {
+            "R_fixture" => assign(
+                &mut self.r_fixture,
+                Located {
+                    line,
+                    value: number(p.assigned()?)?,
+                },
+            ),
+            "V_fixture" => assign(
+                &mut self.v_fixture,
+                Located {
+                    line,
+                    value: number(p.assigned()?)?,
+                },
+            ),
+            "V_fixture_min" => assign(&mut self.v_fixture_min, optional(p)?),
+            "V_fixture_max" => assign(&mut self.v_fixture_max, optional(p)?),
+            "R_dut" => assign(&mut self.r_dut, optional(p)?),
+            "C_dut" => assign(&mut self.c_dut, optional(p)?),
+            "L_dut" => assign(&mut self.l_dut, optional(p)?),
+            "C_fixture" => assign(&mut self.c_fixture, optional(p)?),
+            "L_fixture" => assign(&mut self.l_fixture, optional(p)?),
+            _ => Err("unknown waveform parameter"),
+        }
+    }
+}
+
+/// A `[Rising Waveform]` or `[Falling Waveform]` (§6.1): the fixture
+/// sub-parameters, `R_fixture` and `V_fixture` required, before rows of
+/// `time V(typ) V(min) V(max)`. A waveform without its fixture is not kept;
+/// an absent one of the two is reported at the keyword, a malformed one at
+/// its row.
+fn waveform<'a>(
+    section: &Section<'a>,
+    diagnostics: &mut Diagnostics<'a>,
+) -> Option<WaveformSection> {
+    section.reject_argument(diagnostics);
+    let keyword = section.keyword;
+    let mut fixture = FixtureValues::default();
+    let mut points = Vec::new();
+    let mut data_rows = 0;
+    for row in &section.rows {
+        let p = section.parameter(row);
+        if FIXTURE.contains(&p.name) {
+            if data_rows > 0 {
+                let message = "sub-parameter after the first data row";
+                diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            } else if let Err(reason) = fixture.set(p) {
+                let message = format!("{}: {reason}", p.name);
+                diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            }
+            continue;
+        }
+        if p.equals {
+            let message = format!("{}: unknown waveform parameter", p.name);
+            diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            continue;
+        }
+        data_rows += 1;
+        if data_rows > *WAVEFORM_ROWS.end() {
+            if data_rows == *WAVEFORM_ROWS.end() + 1 {
+                let message = format!("table exceeds {} rows", WAVEFORM_ROWS.end());
+                diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            }
+            continue;
+        }
+        let mut fields = row.text.split_ascii_whitespace();
+        let (Some(time), Some(typ), Some(min), Some(max), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            let message = "expected a time and typ, min and max voltages";
+            diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            continue;
+        };
+        let parsed = number(time).and_then(|time| {
+            Ok(WaveformRow {
+                line: row.line,
+                time,
+                voltage: currents(typ, min, max)?,
+            })
+        });
+        match parsed {
+            Ok(point) => points.push(point),
+            Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
+        }
+    }
+    let FixtureValues {
+        r_fixture,
+        v_fixture,
+        v_fixture_min,
+        v_fixture_max,
+        r_dut,
+        c_dut,
+        l_dut,
+        c_fixture,
+        l_fixture,
+    } = fixture;
+    let (Some(r_fixture), Some(v_fixture)) = (r_fixture, v_fixture) else {
+        if !given(section, "R_fixture") || !given(section, "V_fixture") {
+            let message = "expected R_fixture and V_fixture";
+            diagnostics.push(Diagnostic::error(section.line, keyword, message));
+        }
+        return None;
+    };
+    if *WAVEFORM_ROWS.start() > data_rows {
+        let message = format!("expected at least {} rows", WAVEFORM_ROWS.start());
+        diagnostics.push(Diagnostic::error(section.line, keyword, message));
+    }
+    Some(WaveformSection {
+        line: section.line,
+        fixture: FixtureSection {
+            r_fixture,
+            v_fixture,
+            v_fixture_min: optional_value(v_fixture_min),
+            v_fixture_max: optional_value(v_fixture_max),
+            r_dut: optional_value(r_dut),
+            c_dut: optional_value(c_dut),
+            l_dut: optional_value(l_dut),
+            c_fixture: optional_value(c_fixture),
+            l_fixture: optional_value(l_fixture),
+        },
+        points,
+    })
+}
+
+/// The optional fixture value that was given, `None` when absent or `NA`.
+fn optional_value(value: Option<Located<Option<f64>>>) -> Option<Located<f64>> {
+    value.and_then(|located| {
+        located.value.map(|value| Located {
+            line: located.line,
+            value,
+        })
     })
 }
 

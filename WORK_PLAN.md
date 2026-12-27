@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-26T04:10:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-27T04:27:32Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -19,20 +19,19 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#2**: Parse the IBIS file structure into a typed model with line-numbered diagnostics
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#6**: Install the external oracles in CI and compare the IBIS reader with ibischk *(held)*
+_None._
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#2**: Parse the IBIS file structure into a typed model with line-numbered diagnostics
-- **#5**: Compute the worst-case eye from a pulse response by peak-distortion analysis
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -44,7 +43,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#32**: Derive switching coefficients from V-T waveforms and reproduce the waveforms
 
 ## PRs Awaiting Review
 
@@ -62,13 +61,11 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#2**: Parse the IBIS file structure into a typed model with line-numbered diagnostics *(curated)*
-- **#5**: Compute the worst-case eye from a pulse response by peak-distortion analysis *(curated)*
-- **#6**: Install the external oracles in CI and compare the IBIS reader with ibischk *(curated)* *(held)*
+- **#32**: Derive switching coefficients from V-T waveforms and reproduce the waveforms *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#7**: Drop the prose-grammar declaration scanner from the licence gate *(hermit)* *(held)*
+_None._
 
 ## Epics
 
@@ -79,14 +76,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 1 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 0 |
+| Very important | 0 |
+| Important | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 3 |
-| Architect / Hermit proposals | 1 |
+| Curated | 1 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
