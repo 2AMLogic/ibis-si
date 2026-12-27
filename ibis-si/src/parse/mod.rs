@@ -416,10 +416,9 @@ pub struct ModelSection<'a> {
 }
 
 impl ModelSection<'_> {
-    /// The [`Model`] the checker reads: the attributes and tables as the
-    /// file states them, without line numbers. `ecl` is set for the
-    /// `*_ECL` model types. `R_load`, `C_fixture`, `L_fixture`, `C_dut`
-    /// and `L_dut` are not part of it.
+    /// The [`Model`] used by the checker and buffer solver, with attributes,
+    /// tables and waveform fixtures as stated in the file. `ecl` is set for
+    /// the `*_ECL` model types.
     pub fn model(&self) -> Model {
         let table = |section: &Option<IvSection>| {
             section.as_ref().map(|table| {
@@ -443,6 +442,10 @@ impl ModelSection<'_> {
                     v_fixture_min: optional(&fixture.v_fixture_min),
                     v_fixture_max: optional(&fixture.v_fixture_max),
                     r_dut: optional(&fixture.r_dut),
+                    l_fixture: optional(&fixture.l_fixture),
+                    c_fixture: optional(&fixture.c_fixture),
+                    l_dut: optional(&fixture.l_dut),
+                    c_dut: optional(&fixture.c_dut),
                 },
                 points: section
                     .points
@@ -457,6 +460,11 @@ impl ModelSection<'_> {
         Model {
             name: self.name.to_owned(),
             ecl: self.model_type.is_some_and(|kind| kind.ends_with("_ECL")),
+            c_comp: self.c_comp,
+            c_comp_pullup: self.c_comp_pullup,
+            c_comp_pulldown: self.c_comp_pulldown,
+            c_comp_power_clamp: self.c_comp_power_clamp,
+            c_comp_gnd_clamp: self.c_comp_gnd_clamp,
             voltage_range: self.voltage_range,
             pullup_reference: self.pullup_reference,
             pulldown_reference: self.pulldown_reference,

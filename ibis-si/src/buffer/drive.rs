@@ -17,12 +17,19 @@ pub(super) fn drive(
     {
         return Err(Error::InvalidLoad);
     }
-    let duration = coefficients.start_s + step_s * samples as f64;
-    if !(step_s.is_finite() && step_s > 0.0 && samples > 0 && duration.is_finite()) {
+    if !(step_s.is_finite() && step_s > 0.0 && samples > 0) {
+        return Err(Error::InvalidStep);
+    }
+    let end = coefficients.start_s + step_s * (samples - 1) as f64;
+    if !end.is_finite() {
         return Err(Error::InvalidStep);
     }
     let tables = Tables::new(model, coefficients.corner)?;
-    let grid = tables.grid();
+    let (low, high) = tables.range();
+    if low > high {
+        return Err(Error::NoSolution(0));
+    }
+    let grid = tables.grid(low, high);
     let c_pad = tables.c_comp + load.c_f.unwrap_or(0.0);
     let g = c_pad / step_s;
     if !g.is_finite() {
@@ -32,16 +39,20 @@ pub(super) fn drive(
         grid: &grid,
         tables: &tables,
         load,
+        low,
+        high,
         roots: Vec::new(),
     };
     let mut volts = Vec::with_capacity(samples);
     let (ku, kd) = coefficients.start_state();
     let mut v = solver.solve(ku, kd, 0.0, None, 0)?;
     volts.push(v);
-    for step in 0..samples - 1 {
-        let time = coefficients.start_s + (step as f64 + 0.5) * step_s;
+    let capacitive = c_pad > 0.0;
+    let offset = if capacitive { 0.5 } else { 0.0 };
+    for sample in 1..samples {
+        let time = coefficients.start_s + (sample as f64 - offset) * step_s;
         let (ku, kd) = coefficients.at(time);
-        v = solver.solve(ku, kd, g, Some(v), step + 1)?;
+        v = solver.solve(ku, kd, g, capacitive.then_some(v), sample)?;
         volts.push(v);
     }
     Ok(Transient {
@@ -56,6 +67,8 @@ struct Solver<'a> {
     tables: &'a Tables,
     grid: &'a [f64],
     load: Load,
+    low: f64,
+    high: f64,
     roots: Vec<f64>,
 }
 
@@ -65,8 +78,9 @@ impl Solver<'_> {
     ///
     /// The equation is `I_tables(v_mid) + g · (v − v_previous) = (V − v_mid) / R`,
     /// with `v_mid = v` at DC and the midpoint of the step otherwise. It is
-    /// piecewise linear in `v`, with its breakpoints where `v_mid` meets a
-    /// table point, so one pass over the grid finds every root.
+    /// piecewise linear in `v`. Scan the allowed endpoint voltages, with
+    /// breakpoints where `v_mid` meets a table point. Restricting `v` itself
+    /// to the common table range keeps every returned sample in range.
     fn solve(
         &mut self,
         ku: f64,
@@ -77,8 +91,16 @@ impl Solver<'_> {
     ) -> Result<f64, Error> {
         self.roots.clear();
         let (mut before_v, mut before_r) = (0.0_f64, 0.0_f64);
-        for &v_mid in self.grid {
-            let v = previous.map_or(v_mid, |p| 2.0 * v_mid - p);
+        let breakpoints = self
+            .grid
+            .iter()
+            .map(|&mid| previous.map_or(mid, |p| mid.mul_add(2.0, -p)))
+            .filter(|v| self.low < *v && *v < self.high);
+        for v in std::iter::once(self.low)
+            .chain(breakpoints)
+            .chain(std::iter::once(self.high))
+        {
+            let v_mid = previous.map_or(v, |p| p.midpoint(v));
             let currents = self.tables.at(v_mid).map_err(|outside| match outside {
                 Outside::Table => Error::NoSolution(sample),
                 Outside::NonFinite => Error::NonFinite,
@@ -93,7 +115,10 @@ impl Solver<'_> {
                 return Err(Error::NonFinite);
             }
             // A residual within the rounding of its terms is a root.
-            let rounding = 4.0 * f64::EPSILON * (out.abs() + capacitor.abs() + source.abs());
+            let rounding = [out, capacitor, source]
+                .into_iter()
+                .map(|term| term.abs() * (4.0 * f64::EPSILON))
+                .sum::<f64>();
             let r = if value.abs() <= rounding { 0.0 } else { value };
             if r == 0.0 {
                 self.roots.push(v);
@@ -102,7 +127,8 @@ impl Solver<'_> {
                 // give a well-defined fraction along the segment.
                 let scale = before_r.abs().max(r.abs());
                 let fraction = (before_r / scale) / (before_r / scale - r / scale);
-                self.roots.push(before_v + (v - before_v) * fraction);
+                let root = before_v * (1.0 - fraction) + v * fraction;
+                self.roots.push(root.clamp(before_v, v));
             }
             (before_v, before_r) = (v, r);
         }

@@ -1,5 +1,6 @@
 //! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1, with its tables.
 
+use ibis_si::buffer::{derive, Error};
 use ibis_si::check::{DrivenState, Edge, FindingKind, Subject, TableKind};
 use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, WaveformPoint};
 use ibis_si::parse::{
@@ -56,6 +57,12 @@ fn components_pins_selectors_and_models_stay_in_file_order() {
     assert_eq!(slow.pullup_reference.unwrap().typ, Some(3.3));
     assert_eq!(slow.gnd_clamp_reference.unwrap().typ, Some(0.));
     assert!(slow.voltage_range.is_none());
+    let model = slow.model();
+    assert_eq!(model.c_comp, None);
+    assert_eq!(model.c_comp_pullup, slow.c_comp_pullup);
+    assert_eq!(model.c_comp_pulldown, slow.c_comp_pulldown);
+    assert_eq!(model.c_comp_power_clamp, slow.c_comp_power_clamp);
+    assert_eq!(model.c_comp_gnd_clamp, slow.c_comp_gnd_clamp);
 }
 
 #[test]
@@ -865,11 +872,19 @@ fn every_table_keyword_is_read_with_its_lines() {
 }
 
 #[test]
-fn the_checker_model_keeps_the_tables_as_the_file_states_them() {
+fn the_model_keeps_the_electrical_values_as_the_file_states_them() {
     let file = parse(TABLES.as_bytes()).unwrap();
     let model = file.models[0].model();
     assert_eq!(model.name, "Tables");
     assert!(!model.ecl);
+    assert_eq!(
+        model.c_comp,
+        Some(Corners {
+            typ: Some(P),
+            min: None,
+            max: None
+        })
+    );
     assert_eq!(model.voltage_range, Some(Corners::new(3.3, 3.0, 3.6)));
     assert_eq!(model.pullup_reference, None);
     let voltages = |table: &Option<IvTable>| {
@@ -900,6 +915,7 @@ fn the_checker_model_keeps_the_tables_as_the_file_states_them() {
             v_fixture_min: Some(0.05),
             v_fixture_max: Some(0.1),
             r_dut: Some(1.0),
+            ..Fixture::default()
         }
     );
     assert_eq!(
@@ -910,6 +926,10 @@ fn the_checker_model_keeps_the_tables_as_the_file_states_them() {
             v_fixture_min: Some(3.0),
             v_fixture_max: Some(3.6),
             r_dut: None,
+            l_fixture: Some(N),
+            c_fixture: Some(10.0 * P),
+            l_dut: Some(0.5 * N),
+            c_dut: Some(2.0 * P),
         }
     );
     assert_eq!(
@@ -920,6 +940,10 @@ fn the_checker_model_keeps_the_tables_as_the_file_states_them() {
         }
     );
     assert_eq!((model.rising.len(), model.falling.len()), (1, 1));
+    assert_eq!(
+        derive(&model, Corner::Typ, Edge::Falling),
+        Err(Error::UnsupportedFixture(0))
+    );
 }
 
 #[test]

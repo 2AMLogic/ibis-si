@@ -1,8 +1,10 @@
 use super::{
-    Coefficients, Currents, Error, Load, Method, Outside, Tables, CONDITION_EPS, MAX_SAMPLES,
+    time_fraction, Coefficients, Currents, Error, Load, Method, Outside, Tables, CONDITION_EPS,
+    MAX_SAMPLES,
 };
 use crate::check::Edge;
 use crate::model::{Corner, Fixture, Model, Waveform};
+use std::ops::RangeInclusive;
 
 /// One waveform of the edge in the corner's column, with its fixture.
 struct Sampled {
@@ -24,8 +26,9 @@ impl Sampled {
             return self.volts[last];
         }
         let i = self.times.partition_point(|t| *t <= time) - 1;
-        let fraction = (time - self.times[i]) / (self.times[i + 1] - self.times[i]);
-        self.volts[i] + (self.volts[i + 1] - self.volts[i]) * fraction
+        let fraction = time_fraction(time, self.times[i], self.times[i + 1]);
+        let (a, b) = (self.volts[i], self.volts[i + 1]);
+        (a * (1.0 - fraction) + b * fraction).clamp(a.min(b), a.max(b))
     }
 }
 
@@ -35,6 +38,7 @@ fn sample(
     index: usize,
     corner: Corner,
     c_comp: f64,
+    range: &RangeInclusive<f64>,
 ) -> Result<Sampled, Error> {
     let load = fixture_load(&waveform.fixture, corner, index)?;
     let mut times = Vec::with_capacity(waveform.points.len());
@@ -46,6 +50,9 @@ fn sample(
         if let Some(voltage) = point.voltage.get(corner) {
             if !voltage.is_finite() {
                 return Err(Error::InvalidWaveform(index));
+            }
+            if !range.contains(&voltage) {
+                return Err(Error::TableRange(index));
             }
             times.push(point.time);
             volts.push(voltage);
@@ -61,6 +68,9 @@ fn sample(
         return Err(Error::InvalidWaveform(index));
     }
     let c_pad = c_comp + load.c_f.unwrap_or(0.0);
+    if !c_pad.is_finite() {
+        return Err(Error::NonFinite);
+    }
     Ok(Sampled {
         times,
         volts,
@@ -87,12 +97,17 @@ fn fixture_load(fixture: &Fixture, corner: Corner, index: usize) -> Result<Load,
         Corner::Max => fixture.v_fixture_max,
     }
     .unwrap_or(fixture.v_fixture);
-    let c_f = fixture.c_fixture.unwrap_or(0.0) + fixture.c_dut.unwrap_or(0.0);
+    let (c_fixture, c_dut) = (
+        fixture.c_fixture.unwrap_or(0.0),
+        fixture.c_dut.unwrap_or(0.0),
+    );
+    let c_f = c_fixture + c_dut;
     let valid = volts.is_finite()
         && fixture.r_fixture.is_finite()
         && fixture.r_fixture > 0.0
         && c_f.is_finite()
-        && c_f >= 0.0;
+        && c_fixture >= 0.0
+        && c_dut >= 0.0;
     if !valid {
         return Err(Error::InvalidFixture(index));
     }
@@ -196,7 +211,7 @@ fn interpolate(
             k += 1;
         }
         for i in gap..k {
-            let fraction = (times[i] - times[gap - 1]) / (times[k] - times[gap - 1]);
+            let fraction = time_fraction(times[i], times[gap - 1], times[k]);
             pullup[i] = pullup[gap - 1] + (pullup[k] - pullup[gap - 1]) * fraction;
             pulldown[i] = pulldown[gap - 1] + (pulldown[k] - pulldown[gap - 1]) * fraction;
             count += 1;
@@ -223,13 +238,26 @@ pub(super) fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coeffi
         (false, _) => Method::OneTable,
     };
     let used = if method == Method::TwoWaveforms { 2 } else { 1 };
-    let sources = waveforms[..used]
+    let waveforms = &waveforms[..used];
+    if waveforms
+        .iter()
+        .try_fold(MAX_SAMPLES, |remaining, wave| {
+            remaining.checked_sub(wave.points.len())
+        })
+        .is_none()
+    {
+        return Err(Error::SampleLimit);
+    }
+    let (low, high) = tables.range();
+    let range = low..=high;
+    let sources = waveforms
         .iter()
         .enumerate()
-        .map(|(index, waveform)| sample(waveform, index, corner, tables.c_comp))
+        .map(|(index, waveform)| sample(waveform, index, corner, tables.c_comp, &range))
         .collect::<Result<Vec<_>, _>>()?;
-    if sources.iter().map(|s| s.times.len()).sum::<usize>() > MAX_SAMPLES {
-        return Err(Error::SampleLimit);
+    // Resampling one fixture on two grids cannot give independent equations.
+    if matches!(sources.as_slice(), [first, second] if first.load == second.load) {
+        return Err(Error::Underdetermined);
     }
 
     // The union of the time grids, within the time the waveforms share.
@@ -257,22 +285,33 @@ pub(super) fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coeffi
     let mut pullup = vec![0.0; count];
     let mut pulldown = vec![0.0; count];
     let mut solved = vec![false; count];
-    let mut v = [0.0; 2];
     let mut rhs = [0.0; 2];
     let mut currents: Vec<Currents> = Vec::with_capacity(sources.len());
     for (k, pair) in times.windows(2).enumerate() {
         let (t0, t1) = (pair[0], pair[1]);
-        midpoints.push(0.5 * (t0 + t1));
+        let time = t0.midpoint(t1);
+        if !time.is_finite() || midpoints.last().is_some_and(|&last| last >= time) {
+            return Err(Error::InvalidTimeGrid);
+        }
+        midpoints.push(time);
+        // Keep the capacitor term finite when opposite-signed times would
+        // overflow the duration. Scale its numerator and denominator alike.
+        let duration = t1 - t0;
+        let (duration, charge_scale) = if duration.is_finite() {
+            (duration, 1.0)
+        } else {
+            (t1 * 0.5 - t0 * 0.5, 0.5)
+        };
         currents.clear();
         for (i, source) in sources.iter().enumerate() {
             let (a, b) = (source.at(t0), source.at(t1));
-            v[i] = 0.5 * (a + b);
-            let c = tables.at(v[i]).map_err(|outside| match outside {
+            let v = a.midpoint(b);
+            let c = tables.at(v).map_err(|outside| match outside {
                 Outside::Table => Error::TableRange(i),
                 Outside::NonFinite => Error::NonFinite,
             })?;
-            rhs[i] = (source.load.volts - v[i]) / source.load.r_ohm
-                - source.c_pad * (b - a) / (t1 - t0)
+            rhs[i] = (source.load.volts - v) / source.load.r_ohm
+                - source.c_pad * (charge_scale * b - charge_scale * a) / duration
                 - c.clamps;
             if !rhs[i].is_finite() {
                 return Err(Error::NonFinite);

@@ -75,7 +75,8 @@
 //! interpolated linearly between the nearest determined intervals, or held
 //! from the nearest one at either end, and [`Coefficients::interpolated`]
 //! counts them. [`Error::Underdetermined`] is returned when no interval is
-//! determined, as with two identical fixtures. An interval is undetermined
+//! determined or when both fixtures have the same effective resistance,
+//! voltage and capacitance in the chosen corner. An interval is undetermined
 //! when the two rows are nearly parallel, their determinant below
 //! [`CONDITION_EPS`] of the product of their largest entries, or when the
 //! output tables carry less than `CONDITION_EPS` of the measured current, so
@@ -100,15 +101,24 @@
 //! [`drive`] steps the edge into a [`Load`]: a voltage behind a resistance,
 //! with a shunt capacitance, all in parallel with `C_comp`. Sample 0 is the DC
 //! level of the load in the edge's start state, the low state for a rising
-//! edge and the high state for a falling one. Each step uses the implicit
-//! midpoint rule: the coefficients, the tables and the load at the midpoint
-//! voltage, and the capacitor current `C Δv / Δt`. The tables make the
-//! equation piecewise linear, so each step is solved exactly on their
-//! breakpoints. A pad voltage with no solution inside the output tables, or
-//! more than one, is an error naming the sample. Driving a source fixture on
-//! its own time grid reproduces its waveform to rounding. The coefficients
-//! are interpolated linearly in time and held outside the derived range; a
-//! waveform with a flat start and end therefore holds its DC states there.
+//! edge and the high state for a falling one. With capacitance, each step
+//! uses the implicit midpoint rule. It evaluates the coefficients at the
+//! midpoint time, the tables and load at the midpoint voltage, and the
+//! capacitor current as `C Δv / Δt`. The tables make the equation piecewise
+//! linear, so the solver can use their breakpoints to find the root. With
+//! zero total capacitance, each subsequent sample solves
+//! the resistive equilibrium using the coefficients at that sample's time.
+//! A sample with no solution inside the output tables, or more than one,
+//! gives an error naming the sample.
+//!
+//! Capacitive replay into a source fixture matches its piecewise-linear
+//! waveform to rounding when it starts at the waveform's initial voltage,
+//! its uniform steps coincide with the derivation intervals, and each
+//! interval is determined and has a unique root. On a different replay grid
+//! there is discretization error.
+//! Interpolated coefficients in undetermined intervals can change the
+//! waveform or leave no in-range solution. Coefficients are interpolated
+//! linearly in time and held outside the derived range.
 //!
 //! ```
 //! use ibis_si::buffer::{derive, drive, Load, Method};
@@ -153,18 +163,19 @@
 //!
 //! Results are deterministic: the same model and corner give the same
 //! coefficients and waveform. A derivation or a run above [`MAX_SAMPLES`]
-//! samples returns [`Error::SampleLimit`] before allocating.
+//! samples returns [`Error::SampleLimit`] before allocating waveform storage.
 
 mod derive;
 mod drive;
 
-use crate::check::curve::{Curve, VOLTAGE_EPS};
+use crate::check::curve::Curve;
 use crate::check::{Edge, TableKind};
 use crate::model::{Corner, Model};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Most time samples in one derived coefficient set or one driven waveform.
+/// Maximum total input rows of the waveforms used in a derivation, or
+/// samples in a driven waveform.
 pub const MAX_SAMPLES: usize = 1_000_000;
 
 /// Relative size below which a determinant, or an output-table current
@@ -221,6 +232,8 @@ pub enum Error {
     /// The waveform needs two or more points with finite, strictly
     /// increasing times and finite voltages in the corner.
     InvalidWaveform(usize),
+    /// The interval midpoints cannot be represented as strictly increasing times.
+    InvalidTimeGrid,
     /// The table has fewer than two distinct usable voltages, or different
     /// currents at one voltage.
     InvalidTable(TableKind),
@@ -262,6 +275,7 @@ impl fmt::Display for Error {
                 f,
                 "waveform {i} needs finite, increasing times and finite voltages"
             ),
+            Self::InvalidTimeGrid => f.write_str("the interval midpoints must be strictly increasing"),
             Self::InvalidTable(kind) => {
                 write!(f, "the {kind:?} table has fewer than two usable points")
             }
@@ -313,18 +327,30 @@ pub struct Coefficients {
     pub method: Method,
     /// The first time the waveforms share: the edge's reference time.
     pub start_s: f64,
-    /// Midpoints of the intervals, strictly increasing.
-    pub times: Vec<f64>,
-    /// `Ku(t)` at each of `times`.
-    pub pullup: Vec<f64>,
-    /// `Kd(t)` at each of `times`.
-    pub pulldown: Vec<f64>,
+    times: Vec<f64>,
+    pullup: Vec<f64>,
+    pulldown: Vec<f64>,
     /// Intervals whose coefficients were interpolated or held, because the
     /// waveforms do not determine them there.
     pub interpolated: usize,
 }
 
 impl Coefficients {
+    /// Midpoints of the intervals, strictly increasing.
+    pub fn times(&self) -> &[f64] {
+        &self.times
+    }
+
+    /// `Ku(t)` at each of [`Self::times`].
+    pub fn pullup(&self) -> &[f64] {
+        &self.pullup
+    }
+
+    /// `Kd(t)` at each of [`Self::times`].
+    pub fn pulldown(&self) -> &[f64] {
+        &self.pulldown
+    }
+
     /// The coefficients before the edge, by the model's definition: the low
     /// state for a rising edge and the high state for a falling one.
     pub fn start_state(&self) -> (f64, f64) {
@@ -345,11 +371,21 @@ impl Coefficients {
             let last = times.len() - 1;
             return (self.pullup[last], self.pulldown[last]);
         }
-        let fraction = (time - times[i - 1]) / (times[i] - times[i - 1]);
+        let fraction = time_fraction(time, times[i - 1], times[i]);
         (
             self.pullup[i - 1] + (self.pullup[i] - self.pullup[i - 1]) * fraction,
             self.pulldown[i - 1] + (self.pulldown[i] - self.pulldown[i - 1]) * fraction,
         )
+    }
+}
+
+/// Position of a time within a finite, increasing pair of endpoints.
+fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
+    let width = end - start;
+    if width.is_finite() {
+        (time - start) / width
+    } else {
+        (time * 0.5 - start * 0.5) / (end * 0.5 - start * 0.5)
     }
 }
 
@@ -441,18 +477,16 @@ impl Tables {
         (low, high)
     }
 
-    /// Every table point inside the range, and the range's ends.
-    fn grid(&self) -> Vec<f64> {
-        let (low, high) = self.range();
+    /// Every distinct table point strictly inside the common range.
+    fn grid(&self, low: f64, high: f64) -> Vec<f64> {
         let mut grid: Vec<f64> = self
             .outputs()
             .chain(self.clamps.iter())
             .flat_map(|c| c.points().iter().map(|p| p.0))
-            .filter(|v| *v >= low && *v <= high)
+            .filter(|v| *v > low && *v < high)
             .collect();
-        grid.extend([low, high]);
         grid.sort_by(f64::total_cmp);
-        grid.dedup_by(|later, kept| *later - *kept <= VOLTAGE_EPS);
+        grid.dedup();
         grid
     }
 

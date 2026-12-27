@@ -24,8 +24,8 @@ const STEP: f64 = 5e-12;
 /// coefficients are within this of the continuous-time ones. The measured
 /// error is at most 1.6e-5 over both edges and all three corners.
 const COEFFICIENT_TOL: f64 = 1e-4;
-/// Driving a source fixture on its own grid reproduces it to rounding; the
-/// measured error is 3e-15 V.
+/// Replay on the derivation grid agrees to rounding for determined intervals
+/// with a unique solution.
 const REPLAY_TOL: f64 = 1e-9;
 /// ngspice prints six significant digits, so its reference is itself within
 /// 5e-6 V; the measured worst disagreement on the derivation's grid is
@@ -328,10 +328,10 @@ fn worst(
     expected: impl Fn(f64) -> (f64, f64),
     range: std::ops::Range<f64>,
 ) -> f64 {
-    k.times
+    k.times()
         .iter()
-        .zip(&k.pullup)
-        .zip(&k.pulldown)
+        .zip(k.pullup())
+        .zip(k.pulldown())
         .filter(|((&t, _), _)| range.contains(&t))
         .map(|((&t, &ku), &kd)| {
             let (eu, ed) = expected(t);
@@ -370,14 +370,14 @@ fn two_waveforms_recover_closed_form_coefficients() {
             let k = derive(&model, corner, edge).unwrap();
             assert_eq!(k.method, Method::TwoWaveforms);
             assert_eq!(k.interpolated, 0);
-            assert_eq!(k.times.len(), (END / STEP) as usize);
+            assert_eq!(k.times().len(), (END / STEP) as usize);
             assert_eq!((k.corner, k.edge), (corner, edge));
             assert_eq!(k, derive(&model, corner, edge).unwrap());
             let expected = |t| two_waveforms(kind, A, B, corner, edge, t);
             let error = worst(&k, expected, ALL);
             assert!(error < COEFFICIENT_TOL, "{edge:?} {corner:?}: {error:e}");
             let slack = k
-                .times
+                .times()
                 .iter()
                 .map(|&t| {
                     let (ku, kd) = expected(t);
@@ -471,7 +471,7 @@ fn one_output_table_needs_one_coefficient() {
             let k = derive(&model, corner, edge).unwrap();
             assert_eq!(k.method, Method::OneTable);
             assert_eq!(k.interpolated, 0);
-            assert!(k.pullup.iter().all(|&ku| ku == 0.0));
+            assert!(k.pullup().iter().all(|&ku| ku == 0.0));
             let error = worst(&k, |t| open_drain(kind, B, corner, edge, t), ALL);
             assert!(error < COEFFICIENT_TOL, "{edge:?} {corner:?}: {error:e}");
             let error = replay_error(kind, &model, &k, B);
@@ -482,13 +482,26 @@ fn one_output_table_needs_one_coefficient() {
 
 #[test]
 fn identical_fixtures_are_underdetermined() {
-    let model = Kind::PushPull.model(&[A, A], STEP);
+    let mut model = Kind::PushPull.model(&[A, A], STEP);
     for edge in [Edge::Rising, Edge::Falling] {
         assert_eq!(
             derive(&model, Corner::Typ, edge),
             Err(Error::Underdetermined)
         );
     }
+    // The min-corner load is the same with an explicit 0 V override and
+    // with the same capacitance split differently between the fixture and DUT.
+    // The second waveform's coarser grid does not make it independent.
+    model.rising[0].fixture.c_fixture = Some(2e-12);
+    let duplicate = &mut model.rising[1];
+    duplicate.fixture.v_fixture_min = Some(0.0);
+    duplicate.fixture.c_fixture = Some(1e-12);
+    duplicate.fixture.c_dut = Some(1e-12);
+    duplicate.points = duplicate.points.iter().step_by(20).copied().collect();
+    assert_eq!(
+        derive(&model, Corner::Min, Edge::Rising),
+        Err(Error::Underdetermined)
+    );
 }
 
 #[test]
@@ -505,10 +518,22 @@ fn resting_waveforms_leave_undetermined_intervals() {
     assert!(k.interpolated >= resting, "{}", k.interpolated);
     assert!(k.interpolated < 2 * resting, "{}", k.interpolated);
     assert!(worst(&k, expected, 0.0..C.t0 + C.span / 2.0) < COEFFICIENT_TOL);
-    assert!(k.pullup.iter().chain(&k.pulldown).all(|c| c.is_finite()));
-    for list in [&k.pullup, &k.pulldown] {
+    assert!(k.pullup().iter().chain(k.pulldown()).all(|c| c.is_finite()));
+    for list in [k.pullup(), k.pulldown()] {
         let held = list[list.len() - 1];
         assert!(list[list.len() - resting..].iter().all(|&c| c == held));
+    }
+    for source in [B, C] {
+        assert!(matches!(
+            drive(
+                &model,
+                &k,
+                source.load(Corner::Typ),
+                STEP,
+                (END / STEP) as usize + 1
+            ),
+            Err(Error::NoSolution(_))
+        ));
     }
 }
 
@@ -524,7 +549,7 @@ fn waveforms_on_different_grids_share_the_union() {
         .push(B.waveform(kind, Edge::Falling, 2.0 * STEP));
     let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
     assert_eq!(k.method, Method::TwoWaveforms);
-    assert_eq!(k.times.len(), (END / STEP) as usize);
+    assert_eq!(k.times().len(), (END / STEP) as usize);
     assert_eq!(k.interpolated, 0);
     let error = worst(
         &k,
@@ -552,6 +577,17 @@ fn waveforms_on_different_grids_share_the_union() {
         .map(|(i, &v)| (v - b.points[i / 2].voltage.typ.unwrap()).abs())
         .fold(0.0, f64::max);
     assert!(error < REPLAY_TOL, "{error:e}");
+
+    // Replaying at the coarser fixture's own step interpolates coefficients
+    // between the derivation midpoints. Its error is about 5.52 µV.
+    let wave = drive(&model, &k, B.load(Corner::Typ), 2.0 * STEP, b.points.len()).unwrap();
+    let error = wave
+        .volts
+        .iter()
+        .zip(&b.points)
+        .map(|(&v, point)| (v - point.voltage.typ.unwrap()).abs())
+        .fold(0.0, f64::max);
+    assert!(error < 1e-5, "{error:e}");
 }
 
 #[test]
@@ -581,6 +617,137 @@ fn oversized_inputs_return_the_sample_limit() {
     assert_eq!(
         derive(&model, Corner::Typ, Edge::Rising),
         Err(Error::SampleLimit)
+    );
+
+    // Every consumed row counts, including rows without a voltage in min.
+    let mut model = kind.model(&[A], STEP);
+    let points = &mut model.rising[0].points;
+    points.clear();
+    points.extend((0..=MAX_SAMPLES).map(|i| WaveformPoint {
+        time: i as f64 * STEP,
+        voltage: Corners {
+            typ: Some(0.0),
+            min: (i == 0 || i == MAX_SAMPLES).then_some(0.0),
+            max: None,
+        },
+    }));
+    assert_eq!(
+        derive(&model, Corner::Min, Edge::Rising),
+        Err(Error::SampleLimit)
+    );
+}
+
+#[test]
+fn coefficient_midpoints_are_finite_and_increasing() {
+    let first = 1e308_f64;
+    let mut model = Kind::PushPull.model(&[A], STEP);
+    model.rising[0].points = [(first, 0.0), (1.1e308, 1.0)]
+        .map(|(time, voltage)| WaveformPoint {
+            time,
+            voltage: Corners::uniform(voltage),
+        })
+        .to_vec();
+    let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let [time] = k.times() else {
+        panic!("expected one interval")
+    };
+    assert!((*time / 1e308 - 1.05).abs() < 1e-15);
+    let coefficients = (k.pullup()[0], k.pulldown()[0]);
+    for time in [first, *time, 1.1e308] {
+        assert_eq!(k.at(time), coefficients);
+    }
+
+    // The span from the first midpoint to the last exceeds the largest finite f64.
+    model.rising[0].points = [
+        (-1.6e308, 0.0),
+        (-1.5e308, 0.0),
+        (1.5e308, 0.5),
+        (1.6e308, 1.0),
+    ]
+    .map(|(time, voltage)| WaveformPoint {
+        time,
+        voltage: Corners::uniform(voltage),
+    })
+    .to_vec();
+    let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    assert_eq!(k.times().len(), 3);
+    assert!(k.times().windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(k.times()[1], 0.0);
+    assert_eq!(k.at(0.0), (k.pullup()[1], k.pulldown()[1]));
+
+    // These neighboring intervals round to the same representable midpoint.
+    let center = 1.0_f64;
+    model.rising[0].points = [center.next_down(), center, center.next_up()]
+        .map(|time| WaveformPoint {
+            time,
+            voltage: Corners::uniform(0.0),
+        })
+        .to_vec();
+    assert_eq!(
+        derive(&model, Corner::Typ, Edge::Rising),
+        Err(Error::InvalidTimeGrid)
+    );
+}
+
+#[test]
+fn resistive_replay_solves_at_each_sample_time() {
+    let mut model = Kind::PushPull.model(&[A], STEP);
+    model.c_comp = Some(Corners::uniform(0.0));
+    let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let load = Load {
+        volts: 1.5,
+        r_ohm: 75.0,
+        c_f: None,
+    };
+    let step = 1e-9;
+    let wave = drive(&model, &k, load, step, 8).unwrap();
+    let dc = |ku: f64, kd: f64| {
+        (ku * vcc(Corner::Typ) / R_UP + load.volts / load.r_ohm)
+            / (ku / R_UP + kd / R_DOWN + 1.0 / load.r_ohm)
+    };
+    assert!((wave.volts[0] - dc(0.0, 1.0)).abs() < REPLAY_TOL);
+    for (sample, &v) in wave.volts.iter().enumerate().skip(1) {
+        let (ku, kd) = k.at(sample as f64 * step);
+        assert!((v - dc(ku, kd)).abs() < REPLAY_TOL, "sample {sample}: {v}");
+    }
+    assert!(wave.volts[3..]
+        .iter()
+        .all(|&v| (v - dc(1.0, 0.0)).abs() < REPLAY_TOL));
+}
+
+#[test]
+fn derivation_and_replay_check_endpoint_voltages() {
+    let mut model = Kind::PushPull.model(&[A], STEP);
+    let step = 1e-9;
+    model.rising[0].points = [(0.0, 0.0), (step, 8.0)]
+        .map(|(time, voltage)| WaveformPoint {
+            time,
+            voltage: Corners::uniform(voltage),
+        })
+        .to_vec();
+    assert_eq!(
+        derive(&model, Corner::Typ, Edge::Rising),
+        Err(Error::TableRange(0))
+    );
+
+    // Limit the pulldown table to 1 V. The source step lands on the boundary,
+    // while the slower replay would cross it with a valid midpoint.
+    model.pulldown = Some(
+        [-1.0, 0.0, 1.0]
+            .map(|v| IvPoint {
+                voltage: v,
+                current: Corners::uniform(v / R_DOWN),
+            })
+            .to_vec(),
+    );
+    model.rising[0].points[1].voltage = Corners::uniform(1.0);
+    let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let load = A.load(Corner::Typ);
+    let wave = drive(&model, &k, load, step, 2).unwrap();
+    assert!((wave.volts[1] - 1.0).abs() < REPLAY_TOL);
+    assert_eq!(
+        drive(&model, &k, load, 10.0 * step, 2),
+        Err(Error::NoSolution(1))
     );
 }
 

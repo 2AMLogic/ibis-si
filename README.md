@@ -16,10 +16,11 @@ The [buffer module](ibis-si/src/buffer/mod.rs) is the behavioural buffer: it
 solves the pull-up and pull-down switching coefficients of an edge from its
 V-T waveforms in one corner, with the current into `C_comp`, and replays the
 edge into a resistor and capacitor. Two waveforms give both coefficients; one
-waveform assumes they sum to one, and the result says which was used. Driving
-a source fixture on its own time grid reproduces its waveform to rounding.
-A coefficient set or a waveform holds at most 1,000,000 samples. Larger
-requests return an error.
+waveform assumes they sum to one, and the result says which was used. With
+capacitance, replay into a source fixture can match its waveform to rounding
+on the derivation grid. Other replay grids and undetermined intervals affect
+that agreement. Derivation accepts up to 1,000,000 input rows across the
+waveforms it uses, and replay produces up to 1,000,000 samples.
 
 The [eye module](ibis-si/src/eye/mod.rs) computes the worst-case eye of a
 two-level link from one pulse response by peak-distortion analysis: height
