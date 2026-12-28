@@ -182,7 +182,9 @@ the ideal line, that series resistance and shunt conductance settle by Ohm's
 law and the line equations, including as the start of a driven link, that
 an RC-dominated line follows the diffusion solution and a low-loss line its
 wavefront attenuation, and that a pulse's spectrum matches the line
-equations with skin and dielectric loss. Both ends of a constant-RLC line
+equations with skin and dielectric loss. Long or finely stepped dielectric
+lines, which run as sections in series, are compared in time with a numerical
+inversion of the line equations, from before the wavefront on. Both ends of a constant-RLC line
 are compared with `ngspice`'s `LTRA` element for matched and mismatched
 loads. Each fit's error and frequency band are reported. A line must meet
 its fit tolerance, residue limit and a passivity bound on the discrete

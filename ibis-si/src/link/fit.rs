@@ -285,23 +285,7 @@ pub(super) fn fit(
         dc: residues,
         direct,
     };
-    // Measure on a denser grid in the requested band, including both ends.
-    let (low, high) = band;
-    let checks = (((high / low).log10() * CHECK_PER_DECADE).ceil() as usize).max(8) * 4;
-    let mut peak = 0.0_f64;
-    let mut error = 0.0_f64;
-    for k in 0..=checks {
-        let omega = low * (high / low).powf(k as f64 / checks as f64);
-        let exact = function(omega);
-        let magnitude = exact.abs();
-        let distance = (function_fit.at(omega) - exact).abs();
-        if !distance.is_finite() || !magnitude.is_finite() {
-            error = f64::INFINITY;
-            break;
-        }
-        peak = peak.max(magnitude);
-        error = error.max(distance);
-    }
+    let (peak, error) = measure(band, |omega| function_fit.at(omega), function);
     let residues = function_fit.dc.iter().map(|dc| dc.abs()).sum::<f64>();
     let relative = |value| if value == 0.0 { 0.0 } else { value / peak };
     Fit {
@@ -309,6 +293,33 @@ pub(super) fn fit(
         error: relative(error),
         residues: relative(residues),
     }
+}
+
+/// The exact function's largest magnitude over `band`, and the largest
+/// distance from `approximation` to it there, on a grid denser than the
+/// fit's samples and including both ends.
+pub(super) fn measure(
+    band: (f64, f64),
+    approximation: impl Fn(f64) -> Cx,
+    exact: impl Fn(f64) -> Cx,
+) -> (f64, f64) {
+    let (low, high) = band;
+    let checks = (((high / low).log10() * CHECK_PER_DECADE).ceil() as usize).max(8) * 4;
+    let mut peak = 0.0_f64;
+    let mut error = 0.0_f64;
+    for k in 0..=checks {
+        let omega = low * (high / low).powf(k as f64 / checks as f64);
+        let exact = exact(omega);
+        let magnitude = exact.abs();
+        let distance = (approximation(omega) - exact).abs();
+        if !distance.is_finite() || !magnitude.is_finite() {
+            error = f64::INFINITY;
+            break;
+        }
+        peak = peak.max(magnitude);
+        error = error.max(distance);
+    }
+    (peak, error)
 }
 
 /// The residues of `poles` that fit `function` over `omegas` in the

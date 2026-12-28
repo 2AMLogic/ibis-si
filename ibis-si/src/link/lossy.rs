@@ -53,14 +53,32 @@
 //! A retry can sample a wider range to constrain the tails seen by the
 //! discrete convolution.
 //!
-//! Only the front delay `d·√(LC)` is extracted. The dielectric's
-//! permittivity in the band is above `ε_∞`, and the extra delay that
-//! gives is left to the poles of `Ã`, which follow it poorly once it
-//! spans several steps. Such a line, long or finely stepped, is refused:
-//! with a tangent of 0.02, 0.3 m of 250 nH/m and 100 pF/m line at a 25 ps
-//! step is already over the residue limit.
+//! Only the front delay `d·√(LC)` is extracted, so nothing arrives before
+//! the wavefront. The dielectric's permittivity in the band is above
+//! `ε_∞`, and the extra delay that gives is left to the poles of `Ã`,
+//! which follow it poorly once it spans several steps: the residues grow
+//! past the residue limit. Such a line is split into equal sections. `Ã`
+//! of one section, `e^{−(d/n)(γ − jω√(LC))}`, is fitted and applied `n`
+//! times in series, which is exact in the line equations because the
+//! sections' propagation functions multiply and their one `Y₀` reflects
+//! nothing between them. The sections run on 16 substeps of each step,
+//! since each hands the next its samples, linear between them. The fit
+//! error is that of the sections' product against the whole line's `Ã`,
+//! and the residue limit applies to the function fitted, that of one
+//! section. The counts tried are 2, 3, 4, 6, 8, 12, 16, 24 and 32; the
+//! first whose fit is accepted and certified passive is used.
+//!
+//! The limit that remains: a line too long or finely stepped for 32
+//! sections is refused as before. With a tangent of 0.02, 250 nH/m and
+//! 100 pF/m, a 25 ps step and a 20 ns run, 3 m simulates and 6 m does
+//! not. A longer run fits over lower frequencies, and the passivity bound
+//! of a line with no conductor loss, nearly lossless at DC, can then
+//! exceed one by roundoff or truncation and refuse it, split or not:
+//! 0.2 m at a 5 ps step simulates over 200 ns and is refused over 1 µs.
+//! A split line costs up to `16n` times the propagation work of one fit
+//! per step, and a refusal comes only after every count has been tried.
 
-use super::fit::{fit, Cx, Fit, DENSITIES};
+use super::fit::{fit, measure, Cx, Fit, DENSITIES};
 use super::RESIDUE_LIMIT;
 use super::{Error, Rlgc, Skin};
 
@@ -110,7 +128,10 @@ pub(super) struct Exact {
 /// The two fits of a line over their band of angular frequencies.
 pub(super) struct Fitted {
     pub admittance: Fit,
+    /// The propagation function of one of `sections` equal sections; its
+    /// error is that of their product against the whole line's.
     pub propagation: Fit,
+    pub sections: usize,
     pub band: (f64, f64),
 }
 
@@ -283,26 +304,54 @@ impl Exact {
         (self.shunt(omega) / self.series(omega)).sqrt()
     }
 
-    /// The propagation function without its transit delay, `e^{−d(γ − jω√(LC))}`, at `ω`.
-    fn propagation(&self, omega: f64) -> Cx {
+    /// The propagation function of one of `sections` equal sections
+    /// without its transit delay, `e^{−(d/n)(γ − jω√(LC))}`, at `ω`.
+    fn propagation(&self, omega: f64, sections: usize) -> Cx {
+        let n = sections as f64;
         let gamma = (self.series(omega) * self.shunt(omega)).sqrt();
-        (-gamma * self.length + Cx::new(0.0, omega * self.delay)).exp()
+        (-gamma * (self.length / n) + Cx::new(0.0, omega * (self.delay / n))).exp()
     }
 
     /// Sample both functions on `support` and measure their errors on the
-    /// run's `band`, keeping the best pole density tried.
-    pub fn fit(&self, band: (f64, f64), support: (f64, f64), tolerance: f64) -> Fitted {
+    /// run's `band`, keeping the best pole density tried. The propagation
+    /// function is fitted for one of `sections` equal sections.
+    pub fn fit(
+        &self,
+        band: (f64, f64),
+        support: (f64, f64),
+        tolerance: f64,
+        sections: usize,
+    ) -> Fitted {
         if self.r == 0.0 && self.g == 0.0 && self.skin.is_none() && self.dielectric.is_none() {
             // The two exact constant functions leave just the passive
             // (possibly interpolated) delay. There are no poles to fit.
             return Fitted {
                 admittance: Fit::constant(self.y_inf),
                 propagation: Fit::constant(1.0),
+                sections: 1,
                 band,
             };
         }
         let mut best: Option<Fitted> = None;
+        let share = 1.0 / sections as f64;
         for density in DENSITIES {
+            let mut propagation = fit(
+                band,
+                support,
+                density,
+                |omega| self.propagation(omega, sections),
+                self.a_inf.powf(share),
+                self.a_dc.powf(share),
+            );
+            if sections > 1 {
+                // The line's error is that of the sections' product.
+                let product = |omega| {
+                    let one = propagation.function.at(omega);
+                    (1..sections).fold(one, |product, _| product * one)
+                };
+                let (peak, error) = measure(band, product, |omega| self.propagation(omega, 1));
+                propagation.error = if error == 0.0 { 0.0 } else { error / peak };
+            }
             let fitted = Fitted {
                 admittance: fit(
                     band,
@@ -312,14 +361,8 @@ impl Exact {
                     self.y_inf,
                     self.y_dc,
                 ),
-                propagation: fit(
-                    band,
-                    support,
-                    density,
-                    |omega| self.propagation(omega),
-                    self.a_inf,
-                    self.a_dc,
-                ),
+                propagation,
+                sections,
                 band,
             };
             let better = best
@@ -389,7 +432,7 @@ mod tests {
         let exact = Exact::new(&line).unwrap();
         assert!((exact.a_inf - 0.904774).abs() < 1e-6, "{}", exact.a_inf);
         let omega = std::f64::consts::TAU * 1e16;
-        assert!((exact.propagation(omega).abs() - exact.a_inf).abs() < 1e-6);
+        assert!((exact.propagation(omega, 1).abs() - exact.a_inf).abs() < 1e-6);
 
         line.loss_tangent = Some(0.02);
         let exact = Exact::new(&line).unwrap();

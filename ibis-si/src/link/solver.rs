@@ -1515,6 +1515,24 @@ impl Delay {
     }
 }
 
+/// The section counts tried, in order, for a line whose single fit is
+/// unreliable. Each section repeats the recursion, so the last bounds the
+/// work a line can ask for.
+const SECTIONS: [usize; 9] = [2, 3, 4, 6, 8, 12, 16, 24, 32];
+/// The intervals per step of a split line's sections. Each section hands
+/// the next its samples, linear between them, so a coarse interval would
+/// smooth the wave once for every section.
+const SUBSTEPS: usize = 16;
+
+/// The samples over which a split line is certified. A bound over a longer
+/// run holds for every shorter one, and a split line's long delay needs
+/// the longer one: an impulse response cut off soon after it arrives
+/// ripples in frequency, which lifts the bound of a nearly lossless mode
+/// past one.
+fn split_horizon(samples: usize) -> usize {
+    samples.saturating_mul(16).min(1 << 16).max(samples)
+}
+
 /// A lossy line by the recursive convolutions of its fitted
 /// characteristic admittance `Y₀` and propagation function `A`, in the
 /// travelling-wave form of the module documentation of [`super::lossy`]:
@@ -1529,6 +1547,12 @@ impl Delay {
 /// interpolated like an ideal line's wave, with `A`. The run starts at
 /// the DC operating point, where both convolutions hold their settled
 /// value.
+///
+/// `A` is one fit, or, where that fit is unreliable, the fit of an equal
+/// section of the line applied that many times in series on substeps of
+/// the step. This is exact in the line equations, where the sections'
+/// propagation functions multiply and their one admittance reflects
+/// nothing between them. The transit delay stays whole.
 struct Lossy {
     ends: [usize; 2],
     /// The conductance each end's node sees: `Y₀`'s constant and the
@@ -1536,24 +1560,28 @@ struct Lossy {
     g: f64,
     /// The recursive convolution of `Y₀`.
     admittance: Vec<Term>,
-    /// That of `A`.
+    /// That of one section of `A`, over `dt / substeps`.
     propagation: Vec<Term>,
+    /// The intervals per step on which `A`'s sections run.
+    substeps: usize,
     /// The value of each fit at DC.
     y_dc: f64,
     a_dc: f64,
-    /// `A` at infinite frequency, the share of the delayed wave that
+    /// A section of `A` at infinite frequency, the share of the delayed wave that
     /// needs no convolution.
     a_direct: f64,
     state: [End; 2],
-    /// Each `A` term's state per end, over the delayed `f`.
+    /// Each `A` term's state per end, section by section.
     waves: Vec<[f64; 2]>,
+    /// Each section's input at the last substep, per end. The first one's
+    /// is the delayed `f`.
+    inputs: Vec<[f64; 2]>,
     /// `A·f` at the previous step's delayed sample, for interpolating a
     /// fractional delay.
     arrived: [f64; 2],
     // Each slot holds both launched currents, indexed by destination.
     history: Vec<[f64; 2]>,
     head: usize,
-    older: [f64; 2],
     fraction: f64,
     /// The DC two-port as a π network, or `None` for a short.
     dc: Option<(f64, f64)>,
@@ -1597,25 +1625,38 @@ impl Lossy {
         if !(band.0 > 0.0 && high.is_finite()) {
             return Err(Error::NonFinite);
         }
-        let candidate = |support| {
-            let fitted = exact.fit(band, support, tolerance);
+        let candidate = |support: (f64, f64), sections: usize| {
+            let (substeps, horizon) = if sections == 1 {
+                (1, samples)
+            } else {
+                (SUBSTEPS, split_horizon(samples))
+            };
+            let fitted = exact.fit(band, support, tolerance, sections);
             fitted.validate(index, tolerance)?;
-            let mut line = Self::from_fit(&exact, &fitted, ends, dt, samples)?;
-            line.check_passivity(index, samples)?;
+            let mut line = Self::from_fit(&exact, &fitted, ends, dt, samples, substeps)?;
+            line.check_passivity(index, horizon)?;
             Ok(line)
         };
-        match candidate(band) {
+        let certified = |sections| match candidate(band, sections) {
             Err(first @ Error::Passivity { .. }) => {
                 // Piecewise-linear reconstruction also sees the fit's tails.
                 // Constrain two extra decades at each end and certify again.
                 // Keep the original diagnostic if neither candidate qualifies.
                 let support = (band.0 / 100.0, high * 100.0);
                 if support.0 > 0.0 && support.1.is_finite() {
-                    candidate(support).or(Err(first))
+                    candidate(support, sections).or(Err(first))
                 } else {
                     Err(first)
                 }
             }
+            result => result,
+        };
+        match certified(1) {
+            // Sections in series follow a delay that one fit cannot.
+            Err(first @ Error::UnreliableFit { .. }) => SECTIONS
+                .into_iter()
+                .find_map(|sections| certified(sections).ok())
+                .ok_or(first),
             result => result,
         }
     }
@@ -1626,9 +1667,10 @@ impl Lossy {
         ends: [usize; 2],
         dt: f64,
         samples: usize,
+        substeps: usize,
     ) -> Result<Self, Error> {
         let (g, admittance) = fitted.admittance.function.terms(dt);
-        let (_, propagation) = fitted.propagation.function.terms(dt);
+        let (_, propagation) = fitted.propagation.function.terms(dt / substeps as f64);
         let y_dc = fitted.admittance.function.at_dc();
         let a_dc = fitted.propagation.function.at_dc();
         if ![g, y_dc, a_dc].iter().all(|x| x.is_finite()) {
@@ -1649,7 +1691,8 @@ impl Lossy {
             j: 0.0,
         };
         let state = [end(), end()];
-        let waves = vec![[0.0; 2]; propagation.len()];
+        let sections = fitted.sections;
+        let waves = vec![[0.0; 2]; sections * propagation.len()];
         let poles = admittance.len();
         Ok(Self {
             ends,
@@ -1660,11 +1703,12 @@ impl Lossy {
             a_dc,
             a_direct: fitted.propagation.function.direct,
             state,
+            substeps,
             waves,
+            inputs: vec![[0.0; 2]; sections],
             arrived: [0.0; 2],
             history: vec![[0.0; 2]; steps as usize],
             head: 0,
-            older: [0.0; 2],
             fraction: steps.fract(),
             dc: exact.dc,
             report: (fitted.band, fitted.error(), poles),
@@ -1708,17 +1752,36 @@ impl Lossy {
 
     fn receive(&mut self) -> Result<[f64; 2], StepFailure> {
         let next = self.history[self.head];
-        // Convolve the delayed f with A, one sample on from the last one;
-        // its constant part passes the delayed sample through unchanged.
+        // Convolve the delayed f with A, one sample on from the last one,
+        // section by section. The delayed f is linear across the step, so
+        // its substeps are exact; each section's constant part passes its
+        // input through unchanged.
+        let older = self.inputs[0];
         let mut arriving = [0.0; 2];
-        for (term, x) in self.propagation.iter().zip(&mut self.waves) {
-            for p in 0..2 {
-                x[p] = term.e * x[p] + term.before * self.older[p] + term.after * next[p];
-                arriving[p] += x[p];
+        for substep in 1..=self.substeps {
+            let share = substep as f64 / self.substeps as f64;
+            arriving = if substep == self.substeps {
+                next
+            } else {
+                [0, 1].map(|p| older[p] + share * (next[p] - older[p]))
+            };
+            let mut waves = self.waves.as_mut_slice();
+            for previous in &mut self.inputs {
+                let (section, rest) = waves.split_at_mut(self.propagation.len());
+                waves = rest;
+                let input = arriving;
+                arriving = [0.0; 2];
+                for (term, x) in self.propagation.iter().zip(section) {
+                    for p in 0..2 {
+                        x[p] = term.e * x[p] + term.before * previous[p] + term.after * input[p];
+                        arriving[p] += x[p];
+                    }
+                }
+                for (value, &launched) in arriving.iter_mut().zip(&input) {
+                    *value += self.a_direct * launched;
+                }
+                *previous = input;
             }
-        }
-        for (value, &launched) in arriving.iter_mut().zip(&next) {
-            *value += self.a_direct * launched;
         }
         let mut currents = [0.0; 2];
         for (p, current) in currents.iter_mut().enumerate() {
@@ -1737,7 +1800,6 @@ impl Lossy {
             end.j = j;
         }
         self.arrived = arriving;
-        self.older = next;
         Ok(currents)
     }
 
@@ -1781,13 +1843,20 @@ impl Lossy {
             end.j = through - into;
             launched[1 - p] = through + into;
         }
-        for (term, x) in self.propagation.iter().zip(&mut self.waves) {
-            *x = [term.settled * launched[0], term.settled * launched[1]];
+        let mut input = launched;
+        let mut waves = self.waves.as_mut_slice();
+        for previous in &mut self.inputs {
+            let (section, rest) = waves.split_at_mut(self.propagation.len());
+            waves = rest;
+            for (term, x) in self.propagation.iter().zip(section) {
+                *x = [term.settled * input[0], term.settled * input[1]];
+            }
+            *previous = input;
+            input = [self.a_dc * input[0], self.a_dc * input[1]];
         }
-        self.arrived = [self.a_dc * launched[0], self.a_dc * launched[1]];
+        self.arrived = input;
         self.history.fill(launched);
         self.head = 0;
-        self.older = launched;
     }
 }
 

@@ -100,12 +100,18 @@
 //! fit needs residues more than [`RESIDUE_LIMIT`] times its function,
 //! which no tolerance covers: such residues cancel on the frequency axis
 //! but not under a step, and the convolution rings.
+//! A dielectric's delay beyond the wavefront's brings a long or finely
+//! stepped line to that limit. Such a line's propagation function is
+//! fitted for an equal section of it and applied once per section, up to
+//! 32; [`Error::UnreliableFit`] remains for a line this cannot follow.
 //!
 //! Before the run, the solver bounds the energy gain of the discrete
 //! two-port, including the convolution weights and fractional delay.
 //! The sum and difference of its port waves must each return at most
 //! the energy supplied, for every excitation from rest over the run.
 //! At a biased operating point this applies to deviations from DC.
+//! A line run in sections is bounded over a longer run, which covers
+//! every shorter one.
 //! If the bound exceeds one, the solver retries with fitting samples
 //! two decades beyond each edge of the band, keeping the same in-band
 //! tolerance. If it cannot certify a fit, [`Error::Passivity`] names the
