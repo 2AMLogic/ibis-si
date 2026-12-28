@@ -3,7 +3,8 @@
 //! [`parse`] reads the structure of an IBIS file and reports source lines.
 //! The [`check`] module validates I-V and V-T tables in an in-memory
 //! buffer [`model`]. The [`buffer`] module derives the switching coefficients
-//! of an edge from its V-T waveforms and replays the edge into a load. The
+//! of an edge from its V-T waveforms, or from its `[Ramp]` when it has none,
+//! and replays the edge into a load. The
 //! [`link`] module simulates lossless transmission lines, driven by Thévenin
 //! sources or by an IBIS buffer playing a single edge or a bit pattern.
 //! Receiver buffers load the link through their packages.

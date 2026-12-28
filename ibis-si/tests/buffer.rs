@@ -13,7 +13,9 @@ use ibis_si::link::{
     Driver, Error as LinkError, Line, Netlist, Node, Package, PatternDriver, Receiver,
     Waveform as LinkWaveform, MAX_BITS,
 };
-use ibis_si::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
+use ibis_si::model::{
+    Corner, Corners, Fixture, IvPoint, Model, ModelType, Waveform, WaveformPoint,
+};
 use ibis_si::pattern::{Polynomial, Prbs};
 
 mod common;
@@ -103,7 +105,10 @@ impl Kind {
         };
         Model {
             name: "synthetic".into(),
-            ecl: matches!(self, Self::Ecl),
+            model_type: match self {
+                Self::PushPull => ModelType::PushPull,
+                Self::Ecl => ModelType::Ecl,
+            },
             voltage_range: Some(Corners::new(3.3, 3.0, 3.6)),
             c_comp: Some(Corners::new(3e-12, 2.5e-12, 3.5e-12)),
             pullup: Some(table(pullup)),
