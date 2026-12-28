@@ -167,11 +167,17 @@
 //!
 //! [`crate::link::Netlist::drive`] puts the same solve on a link node, where
 //! the incoming waves and the node's other elements take the load's place,
-//! and reports the midpoint voltage of each interval directly.
+//! and reports the midpoint voltage of each interval directly. A buffer in
+//! its non-driving state, as a [`crate::link::Receiver`], reads only its
+//! clamp tables and die capacitance: the output tables are not needed, and
+//! as the clamps hold their end current, its node has a solution wherever
+//! its voltage goes.
 
 mod derive;
 mod drive;
 mod junction;
+
+pub(crate) use junction::scan;
 
 use crate::check::curve::Curve;
 use crate::check::{Edge, TableKind};
@@ -432,7 +438,8 @@ pub fn drive(
     drive::drive(model, coefficients, load, step_s, samples)
 }
 
-/// The model's tables in one corner, as pad-voltage curves.
+/// The model's tables in one corner, as pad-voltage curves. A buffer that
+/// is not driving holds the clamp tables alone.
 pub(crate) struct Tables {
     pullup: Option<Curve>,
     pulldown: Option<Curve>,
@@ -485,6 +492,23 @@ impl Tables {
 
     fn outputs(&self) -> impl Iterator<Item = &Curve> {
         [&self.pullup, &self.pulldown].into_iter().flatten()
+    }
+
+    /// The clamp tables and die capacitance of a buffer in its non-driving
+    /// state, in one corner: an input model, or an I/O or three-state buffer
+    /// that is off. Its output tables, if any, are not read. The range is
+    /// unbounded, and outside the clamps they hold their end current.
+    pub(crate) fn clamps(model: &Model, corner: Corner) -> Result<Self, Error> {
+        let mut clamps = Vec::new();
+        for kind in [TableKind::GndClamp, TableKind::PowerClamp] {
+            clamps.extend(table_curve(model, kind, corner)?);
+        }
+        Ok(Self {
+            pullup: None,
+            pulldown: None,
+            clamps,
+            c_comp: die_capacitance(model, corner)?,
+        })
     }
 
     /// The pad voltages every present output table covers.

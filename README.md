@@ -10,14 +10,25 @@ compares V-T waveform endpoints with the DC levels for each fixture.
 The Rust library now simulates lossless transmission lines with Thévenin
 drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
-values across all nodes. Larger requests return an error. From Rust, a
-buffer's derived coefficients can drive one node of a link for a single
-edge, from the link's DC operating point, with the node solved at each step
-against the incoming waves as the replay above solves a load. They can also
-drive it with a bit pattern of up to 1,000,000 bits at a unit interval.
+values across all pins and the dies behind packages. Larger requests
+return an error. From Rust, a buffer's derived coefficients can drive one
+node with a single edge or a pattern of up to 1,000,000 bits at a unit
+interval. The run starts from its DC operating point and solves the
+driven node against the incoming waves at each step.
 Separated transitions play their measured traces from the bit boundary.
 On overlap, the previous trace keeps running through the new edge's delay,
 then the new trace continues from the reached coefficients.
+
+For either stimulus, an input model or an I/O buffer in its non-driving
+state can load another node with its clamp tables and die capacitance.
+Drivers and receivers can both use a package with series resistance and
+inductance between pin and die, and capacitance at the pin.
+[`Component::package`](ibis-si/src/parse/mod.rs) reads those values from
+`[Package]` and `[Pin]` for the selected corner. It returns an error if
+the component names a package model that overrides those values.
+Each receiver reports the die's overshoot beyond each rail, the largest
+clamp current and the times it crosses `Vinl` and `Vinh`. The report
+counts every crossing and lists the first 4,096 per threshold.
 
 The [pattern module](ibis-si/src/pattern.rs) generates pseudo-random bit
 patterns from maximal-length feedback registers of stated polynomials,
@@ -111,10 +122,14 @@ Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
 external `ngspice` run. Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
-corners, and compare a load that was not used in the derivation, and a buffer driving
-a mismatched line from its charged DC state, with `ngspice` decks of the same
-buffer. Driven-link tests also check the DC state each end rests at, a matched
-line's delay, and convergence to the lumped load as a short line vanishes.
+corners, and compare a load that was not used in the derivation, and a buffer
+driving a mismatched line from its charged DC state, with `ngspice` decks of
+the same buffer, behind its package too. Receiver tests check linear clamps
+against resistors, the DC state with dies at both ends, hand-computed
+crossings, and an overdriven line into diode-like clamps and a package at
+the receiver against `ngspice`. Driven-link tests also check the DC state
+at each end, a matched line's delay, and convergence to the lumped load
+as a short line vanishes.
 Pattern tests pin the coefficients at overlapping edges from the samples, and
 compare twenty pseudo-random bits spaced inside the buffer's delay with an
 `ngspice` deck under the same rule. Eye tests compare every sampling phase with

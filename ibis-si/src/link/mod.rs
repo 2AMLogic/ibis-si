@@ -79,7 +79,7 @@
 //!     ],
 //!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
 //! };
-//! let wave = netlist.drive(Driver { node: "tx", model: &model, coefficients: &coefficients, start_s: 1e-9 })?;
+//! let wave = netlist.drive(Driver { node: "tx", model: &model, coefficients: &coefficients, start_s: 1e-9, package: None })?;
 //! // Both ends start at the low state's DC level, 0 V into an open line, and the receiver doubles the first wave 5 ns later.
 //! assert!(wave.volts["tx"][..2].iter().all(|&v| v == 0.0));
 //! assert!(wave.volts["rx"][..12].iter().all(|&v| v == 0.0));
@@ -103,6 +103,104 @@
 //! capacitance as `(2C/Δt)(v − v_previous)`, against the incoming waves and
 //! the node's other elements. The pad voltage must lie inside the output
 //! tables; a sample without one, or with several, fails with its time.
+//!
+//! # IBIS receiver and package
+//!
+//! [`Netlist::simulate_with`] and [`Netlist::drive_pattern_with`] add buffers in their non-driving state, as
+//! [`Receiver`]s, at any nodes but the driver's: an input model, or an I/O
+//! or three-state buffer that is off. A receiver holds the model's clamp
+//! tables and die capacitance in one corner; its output tables are not
+//! read. Outside them the clamps hold their end current, so a receiver's
+//! node has a solution at any voltage, and an overdriven line can drive
+//! it there.
+//!
+//! A [`Package`] goes between a node, which is the pin, and the die where
+//! the buffer sits. The lines and the node's own elements connect at the
+//! pin. The specification gives the lumped package as the die-to-pin
+//! connection of IBIS 7.2 §5 `[Package]` and `[Pin]` and §7.1, drawn in
+//! its figures (§6.1 and §7.3); this module reads it as `r_ohm` and `l_h`
+//! in series from the pin to the die and `c_f` from the pin to ground, the
+//! pin being the "lumped L/C element" at the end of the path in the §7
+//! `[Pin Numbers]` example. The die capacitance stays at the die. The
+//! report gives the pin voltage under the node's name and the die voltage
+//! under the same name in [`Waveform::die_volts`]. A driver takes a
+//! package as well. The V-T waveforms behind the coefficients are taken at
+//! the die pad against the fixture (§6.1), and the fixture's own
+//! `R_dut`, `L_dut` and `C_dut` are refused by [`crate::buffer::derive`],
+//! so the package is no part of the derivation. Which values go into a
+//! [`Package`] is [`crate::parse::Component::package`]'s to say.
+//!
+//! With a package each interval solves the die against the pin: the
+//! tables and die capacitance at the die, the series resistance and
+//! inductance by the same midpoint rule as an inductor at a node, and the
+//! pin's own elements and incoming waves at the pin. The equation is
+//! piecewise linear in the die voltage, and the solve scans it exactly as
+//! it does a driven node's.
+//!
+//! Each receiver's report in [`Waveform::receivers`] reads its die
+//! voltage: the crossings of `vinl` and `vinh`, `None` for a threshold the
+//! model does not state, the largest excursion beyond each rail and the
+//! largest clamp current. The rails are the clamp references of the
+//! corner, `[GND Clamp Reference]` or 0 V and `[POWER Clamp Reference]` or
+//! `[Voltage Range]`. A crossing is interpolated between the two samples
+//! that straddle it; a trace that merely touches a threshold has none. A
+//! ringing run can cross a threshold any number of times, so at most
+//! [`MAX_CROSSINGS`] are listed per threshold, the first in time, with the
+//! total.
+//!
+//! ```
+//! use ibis_si::link::{Line, Netlist, Node, Receiver, Source};
+//! use ibis_si::model::{Corner, Corners, IvPoint, Model};
+//!
+//! // A receiver whose power clamp conducts above the 3.3 V rail through
+//! // 20 ohms, with 2 pF at the die and no package: the die is the pin.
+//! let model = Model {
+//!     voltage_range: Some(Corners::uniform(3.3)),
+//!     power_clamp_reference: Some(Corners::uniform(3.3)),
+//!     c_comp: Some(Corners::uniform(2e-12)),
+//!     power_clamp: Some(
+//!         [-3.3, 0.0, 3.3]
+//!             .iter()
+//!             .map(|&v| IvPoint { voltage: v, current: Corners::uniform((-v).max(0.0) / 20.0) })
+//!             .collect(),
+//!     ),
+//!     ..Model::default()
+//! };
+//! // 3.3 V through 25 ohms launches a 2.2 V wave along the line.
+//! let net = Netlist {
+//!     step_s: 1e-10,
+//!     samples: 40,
+//!     nodes: vec![
+//!         Node { name: "tx".into(), source: Some(Source { volts: 3.3, r_ohm: 25.0, start: 0, stop: None }), ..Node::default() },
+//!         Node { name: "rx".into(), ..Node::default() },
+//!     ],
+//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 1e-9 }],
+//! };
+//! let receiver = Receiver { node: "rx", model: &model, corner: Corner::Typ, package: None, vinl: Some(0.8), vinh: Some(2.0) };
+//! // The clamp draws no current at 0 V, so the run starts from rest.
+//! let wave = net.simulate_with(None, &[receiver])?;
+//! assert!(wave.volts["rx"][..10].iter().all(|&v| v == 0.0));
+//! assert!(wave.volts["rx"][10] > 1.0);
+//! // The die is the pin here, so it has no trace of its own.
+//! assert!(wave.die_volts.is_empty());
+//! let report = &wave.receivers["rx"];
+//! let crossings = report.vinh.as_ref().unwrap();
+//! assert_eq!(crossings.total, crossings.times_s.len());
+//! assert!(crossings.times_s[0].time_s > 1e-9);
+//! assert!(report.overshoot.above_high_rail > 0.0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The run starts in the DC operating point as with a driver, with every
+//! pin at one voltage and each die behind its package at the voltage its
+//! own tables give. Where the clamps draw no current and nothing else
+//! gives a resistive path, that voltage is not unique; as an open end
+//! rests at zero, a link without a driver starts from all zeros whenever
+//! no die draws current at 0 V. Otherwise, and always with a driver, the
+//! operating point is solved, and a link with none, or with several,
+//! fails. A die behind a package resistance whose tables fall faster than
+//! that resistance allows has several die voltages at some pin voltage;
+//! such a link has no single operating point either.
 //!
 //! # Bit patterns
 //!
@@ -187,7 +285,7 @@
 //! let wave = netlist.drive_pattern(PatternDriver {
 //!     node: "tx", model: &model, rising: &rising, falling: &falling, bits: &bits, ui_s: 2e-9,
 //! })?;
-//! let single = netlist.drive(Driver { node: "tx", model: &model, coefficients: &rising, start_s: 2e-9 })?;
+//! let single = netlist.drive(Driver { node: "tx", model: &model, coefficients: &rising, start_s: 2e-9, package: None })?;
 //! assert_eq!(wave.volts["tx"], single.volts["tx"]);
 //! // Closely spaced edges can switch direction before a trace ends.
 //! let bits = [false, true, false, true];
@@ -211,16 +309,21 @@
 
 mod solver;
 
-use solver::Trace;
+use solver::Placed;
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::Coefficients;
-use crate::model::Model;
+use crate::model::{Corner, Model};
 
-/// Maximum number of voltage values in one report, across all nodes.
+/// Maximum number of voltage values in one report, across all pins and
+/// the dies behind packages.
 pub const MAX_SAMPLES: usize = 1_000_000;
+
+/// Maximum number of crossings listed per threshold in a receiver's
+/// report. The report counts all of them.
+pub const MAX_CROSSINGS: usize = 4096;
 
 /// Maximum number of bits in a pattern driving a link.
 pub const MAX_BITS: usize = 1_000_000;
@@ -268,7 +371,7 @@ pub struct Source {
 
 /// An IBIS buffer driving one node: the model's tables under the switching
 /// coefficients of one edge, in the corner the coefficients name. Its die
-/// capacitance and whatever the node already holds connect in parallel.
+/// capacitance sits at the die, behind the package if one is supplied.
 #[derive(Clone, Copy, Debug)]
 pub struct Driver<'a> {
     /// The driven node, by name.
@@ -280,6 +383,59 @@ pub struct Driver<'a> {
     /// for the trace's own reference time. Before it the buffer holds the
     /// edge's start state. Finite and not negative.
     pub start_s: f64,
+    /// The package between the pin and the die. `None`, or one with
+    /// neither series resistance nor inductance, puts the die at the pin.
+    pub package: Option<Package>,
+}
+
+/// The package between a pin and its die, in SI units: series `r_ohm` and
+/// `l_h`, and `c_f` from the pin to ground. All are finite and not
+/// negative; an element that is zero is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub r_ohm: f64,
+    pub l_h: f64,
+    pub c_f: f64,
+}
+
+impl Package {
+    /// Whether the die sits behind a series element and has a voltage of
+    /// its own.
+    fn series(&self) -> bool {
+        self.r_ohm > 0.0 || self.l_h > 0.0
+    }
+
+    fn validate(self) -> Result<(), Error> {
+        let valid = [self.r_ohm, self.l_h, self.c_f]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.0);
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::Invalid(
+                "package values must be finite and nonnegative",
+            ))
+        }
+    }
+}
+
+/// An IBIS buffer in its non-driving state at one node: the model's clamp
+/// tables and die capacitance in one corner, behind a package when it has
+/// one. See the module documentation for the report.
+#[derive(Clone, Copy, Debug)]
+pub struct Receiver<'a> {
+    /// The loaded node, by name.
+    pub node: &'a str,
+    pub model: &'a Model,
+    pub corner: Corner,
+    /// The package between the pin and the die. `None`, or one with
+    /// neither series resistance nor inductance, puts the die at the pin.
+    pub package: Option<Package>,
+    /// `Vinl` of the model. `None` reports no crossings.
+    pub vinl: Option<f64>,
+    /// `Vinh` of the model. `None` reports no crossings.
+    pub vinh: Option<f64>,
 }
 
 /// An IBIS buffer driving one node with a bit pattern: the model's tables
@@ -313,11 +469,105 @@ pub struct Line {
     pub delay_s: f64,
 }
 
-/// One uniformly sampled voltage trace per node in lexical name order.
+/// One uniformly sampled voltage trace per node in lexical name order,
+/// at the pin, with the die voltage behind each package and the report of
+/// each receiver.
 #[derive(Debug, Serialize)]
 pub struct Waveform {
     pub step_s: f64,
     pub volts: BTreeMap<String, Vec<f64>>,
+    /// The die voltage of each node whose buffer sits behind a series
+    /// element, by node name, at the same samples.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub die_volts: BTreeMap<String, Vec<f64>>,
+    /// What each receiver's die saw, by node name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub receivers: BTreeMap<String, ReceiverReport>,
+}
+
+/// What a receiver's die voltage did over the run.
+#[derive(Debug, Serialize)]
+pub struct ReceiverReport {
+    pub overshoot: Overshoot,
+    /// The maximum absolute value of the sum of the ground and power clamp currents.
+    pub clamp_peak_a: f64,
+    /// The crossings of `Vinl`; `None` when the model states none.
+    pub vinl: Option<Crossings>,
+    /// The crossings of `Vinh`; `None` when the model states none.
+    pub vinh: Option<Crossings>,
+}
+
+/// How far the die voltage went beyond each rail, in volts, zero when it
+/// did not.
+#[derive(Debug, Serialize)]
+pub struct Overshoot {
+    pub above_high_rail: f64,
+    pub below_low_rail: f64,
+}
+
+/// The times at which the die voltage crossed one threshold.
+#[derive(Debug, Serialize)]
+pub struct Crossings {
+    pub threshold_v: f64,
+    /// How many crossings the run had.
+    pub total: usize,
+    /// How many are listed, [`MAX_CROSSINGS`].
+    pub limit: usize,
+    /// The first [`MAX_CROSSINGS`] in time.
+    pub times_s: Vec<Crossing>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Crossing {
+    /// Between the samples `k − 1` and `k`, at `(k − ½ + f) · step_s`.
+    pub time_s: f64,
+    /// Whether the die voltage rose through the threshold.
+    pub rising: bool,
+}
+
+impl Overshoot {
+    fn of(trace: &[f64], low: f64, high: f64) -> Self {
+        let peak = trace
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        Self {
+            above_high_rail: (peak.1 - high).max(0.0),
+            below_low_rail: (low - peak.0).max(0.0),
+        }
+    }
+}
+
+impl Crossings {
+    fn of(trace: &[f64], step_s: f64, threshold_v: f64) -> Self {
+        let mut times_s = Vec::new();
+        let mut total = 0;
+        for (k, pair) in trace.windows(2).enumerate() {
+            let (before, after) = (pair[0], pair[1]);
+            let rising = if before < threshold_v && after > threshold_v {
+                true
+            } else if before > threshold_v && after < threshold_v {
+                false
+            } else {
+                continue;
+            };
+            if total < MAX_CROSSINGS {
+                let fraction = (threshold_v - before) / (after - before);
+                times_s.push(Crossing {
+                    time_s: (k as f64 + 0.5) * step_s + fraction * step_s,
+                    rising,
+                });
+            }
+            total += 1;
+        }
+        Self {
+            threshold_v,
+            total,
+            limit: MAX_CROSSINGS,
+            times_s,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -327,20 +577,21 @@ pub enum Error {
     SampleLimit,
     /// More than [`MAX_BITS`] bits in a pattern.
     BitLimit,
-    /// The driver's tables in the coefficients' corner: [`crate::buffer::Error`].
+    /// A buffer's tables in its corner: [`crate::buffer::Error`].
     Buffer(crate::buffer::Error),
-    /// The initial state gives the driver's node no pad voltage inside its
-    /// output tables, or more than one.
+    /// The initial state gives the link no single DC operating point: a
+    /// driver's die has no voltage inside its output tables, or more than
+    /// one, or the dies balance at none or several pin voltages.
     NoOperatingPoint,
-    /// The driver's node has no pad voltage inside its output tables at the
-    /// sample. The sample is the interval starting at `sample · step_s`, and
+    /// A buffer's die has no voltage that balances its node at the sample.
+    /// The sample is the interval starting at `sample · step_s`, and
     /// `time_s` is the midpoint at which the tables were read.
     NoSolution {
         sample: usize,
         time_s: f64,
     },
-    /// The driver's node has more than one pad voltage at the sample, with
-    /// the same meaning for `sample` and `time_s`.
+    /// A buffer's die has several voltages at the sample, with the same
+    /// meaning for `sample` and `time_s`.
     AmbiguousSolution {
         sample: usize,
         time_s: f64,
@@ -363,17 +614,17 @@ impl fmt::Display for Error {
             Self::Invalid(reason) => f.write_str(reason),
             Self::SampleLimit => write!(f, "waveform exceeds {MAX_SAMPLES} voltage samples"),
             Self::BitLimit => write!(f, "a pattern has more than {MAX_BITS} bits"),
-            Self::Buffer(err) => write!(f, "the driver's buffer: {err}"),
-            Self::NoOperatingPoint => f.write_str(
-                "the driver's node has no single pad voltage inside the output tables in the initial state",
-            ),
+            Self::Buffer(err) => write!(f, "a buffer: {err}"),
+            Self::NoOperatingPoint => {
+                f.write_str("the link has no single DC operating point in the initial state")
+            }
             Self::NoSolution { sample, time_s } => write!(
                 f,
-                "the driver's node has no pad voltage inside the output tables at sample {sample}, time {time_s} s"
+                "a buffer's die has no voltage that balances its node at sample {sample}, time {time_s} s"
             ),
             Self::AmbiguousSolution { sample, time_s } => write!(
                 f,
-                "the driver's node has several pad voltages at sample {sample}, time {time_s} s"
+                "a buffer's die has several voltages at sample {sample}, time {time_s} s"
             ),
             Self::NumericalFailure { sample, time_s, reason } => {
                 write!(f, "{reason} at sample {sample}, time {time_s} s")
@@ -398,45 +649,71 @@ impl Netlist {
     /// Validate the link and simulate all requested intervals. Returns
     /// [`Error::SampleLimit`] before allocating histories for an oversized run.
     pub fn simulate(&self) -> Result<Waveform, Error> {
-        self.run(None)
+        self.simulate_with(None, &[])
     }
 
     /// Simulate all requested intervals with the buffer of `driver` at its
     /// node, from the DC operating point of the edge's start state. See the
     /// module documentation for the start time and the failing samples.
     pub fn drive(&self, driver: Driver<'_>) -> Result<Waveform, Error> {
-        let trace = Trace::edge(driver.coefficients, driver.start_s);
-        self.run(Some((driver.node, driver.model, trace)))
+        self.simulate_with(Some(&driver), &[])
     }
 
-    /// Simulate all requested intervals with the buffer of `driver` at its
-    /// node, from the DC operating point of its first bit's state. See the
-    /// module documentation for the rule at each bit boundary.
+    /// Simulate all requested intervals with `driver` at its node and each
+    /// of `receivers` at its own, from the DC operating point. Each
+    /// buffer's package, if any, goes between its pin and its die, and the
+    /// report reads each receiver's die voltage. See the module
+    /// documentation for the receiver, the package and the start state.
+    pub fn simulate_with(
+        &self,
+        driver: Option<&Driver<'_>>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.run(driver.map(Placed::edge).transpose()?, receivers)
+    }
+
+    /// Drive the link from its first bit's DC state, switching at each
+    /// transition according to the rule in the module documentation.
     pub fn drive_pattern(&self, driver: PatternDriver<'_>) -> Result<Waveform, Error> {
-        let trace = Trace::pattern(&driver)?;
-        self.run(Some((driver.node, driver.model, trace)))
+        self.drive_pattern_with(driver, None, &[])
     }
 
-    fn run(&self, driver: Option<(&str, &Model, Trace<'_>)>) -> Result<Waveform, Error> {
-        let mut link = solver::Link::new(self, driver)?;
-        let mut traces: Vec<_> = self
-            .nodes
-            .iter()
-            .map(|_| Vec::with_capacity(self.samples))
-            .collect();
-        for k in 0..self.samples {
-            for (trace, voltage) in traces.iter_mut().zip(link.step(k)?) {
-                trace.push(voltage);
-            }
-        }
+    /// Drive a bit pattern through the driver's package and load the link
+    /// with the given receivers. Each receiver reports its die voltage in
+    /// the same way as [`Self::simulate_with`].
+    pub fn drive_pattern_with(
+        &self,
+        driver: PatternDriver<'_>,
+        package: Option<Package>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.run(Some(Placed::pattern(&driver, package)?), receivers)
+    }
+
+    fn run(
+        &self,
+        driver: Option<Placed<'_, '_>>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        let mut link = solver::Link::new(self, driver, receivers)?;
+        let traces = link.trace(self.samples)?;
+        let receivers = link.reports(self, &traces)?;
+        let names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         Ok(Waveform {
             step_s: self.step_s,
-            volts: self
-                .nodes
+            volts: names
                 .iter()
-                .map(|n| n.name.clone())
-                .zip(traces)
+                .copied()
+                .zip(traces.pins)
+                .map(|(n, t)| (n.to_owned(), t))
                 .collect(),
+            die_volts: traces
+                .dies
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, trace)| Some((names[index].to_owned(), trace?)))
+                .collect(),
+            receivers,
         })
     }
 }

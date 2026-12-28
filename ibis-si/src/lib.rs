@@ -5,7 +5,8 @@
 //! buffer [`model`]. The [`buffer`] module derives the switching coefficients
 //! of an edge from its V-T waveforms and replays the edge into a load. The
 //! [`link`] module simulates lossless transmission lines, driven by Thévenin
-//! sources, by a buffer's derived coefficients or by a bit pattern of them.
+//! sources or by an IBIS buffer playing a single edge or a bit pattern.
+//! Receiver buffers load the link through their packages.
 //! The [`pattern`] module generates pseudo-random bit patterns. The
 //! [`eye`] module computes the worst-case eye of a pulse response.
 
