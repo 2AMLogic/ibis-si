@@ -46,11 +46,43 @@ on the derivation grid. Other replay grids and undetermined intervals affect
 that agreement. Derivation accepts up to 1,000,000 input rows across the
 waveforms it uses, and replay produces up to 1,000,000 samples.
 
-The [eye module](ibis-si/src/eye/mod.rs) computes the worst-case eye of a
-two-level link from one pulse response by peak-distortion analysis: height
-and main cursor at every sampling phase, width at a threshold, and the two
-bit patterns behind the worst case. A report holds at most 4,096 phases and
-10,000 cursors per phase. Larger requests return an error.
+## Measure an eye opening
+
+Use `eye::WaveformRequest` to measure the opening exercised by a particular
+bit pattern, including driver and receiver clamp behaviour. Supply the bits,
+UI, absolute slicer threshold and a uniformly sampled receiver voltage. For a
+link waveform, read the receiver's die trace when present, otherwise its pin
+trace, and set `first_sample_s` to half the simulation step. Bit `k` launches
+at `k * ui_s`. Offset zero samples it half a UI after its launch plus the
+chosen receiver alignment delay.
+
+The [waveform eye](ibis-si/src/eye/measured.rs) discards the requested startup
+bits and any bit whose full phase window extends beyond the record. At every
+phase it reports the lowest one, highest zero and their signed difference.
+It also reports the spread of threshold crossing times relative to the
+aligned boundaries. It accepts up to 1,000,000 bits and 1,000,000 samples.
+
+Use [`eye::Request`](ibis-si/src/eye/mod.rs) to estimate the worst case over
+all bit patterns when shifted copies of one pulse response superpose
+linearly. It also reports the main cursor and the two worst-case bit
+patterns, with up to 10,000 cursors per phase. Both analyses measure width
+over the widest consecutive run of open phases at the slicer threshold,
+and reject grids over 4,096 phases. Statistical BER and jitter models are
+tracked in [issue 46](https://github.com/2AMLogic/ibis-si/issues/46).
+
+In the regression below, a push-pull IBIS output drives 64 PRBS7 bits
+(seed 1, 1.6 ns/UI) through a 90 Ω line into a packaged receiver. Its
+peak clamp current is 9.899 mA. Both analyses use the receiver die voltage,
+the midpoint of the DC levels as the slicer threshold, and the isolated
+pulse's peak as the phase reference. The pattern eye skips eight startup
+bits. Run `cargo test --test buffer clamped_receiver_pattern_eye` to
+reproduce the comparison.
+
+| Receiver eye | Best height (V) | Width (ns) |
+| --- | ---: | ---: |
+| Measured pattern | 1.643187 | 1.000 |
+| Isolated-pulse estimate | 2.744553 | 1.480 |
+| Measured minus estimate | −1.101366 | −0.480 |
 
 ## Inspect an IBIS file
 
@@ -134,7 +166,7 @@ The [request module](ibis-si/src/request.rs) documents every field. In short:
 - The `driver` and each of the `receivers` name their model by a `component` and the `pin` whose model it uses, which also gives the package of that pin in the `corner` named, or by a `model` alone, with no package. A pin or model that is a `[Model Selector]` needs `select` to name the entry: a missing or unknown choice is an error that lists the entries. A driver needs an output, I/O, three-state or open model, a receiver an input, I/O, three-state or open I/O model.
 - The driver plays one `edge` from `start_s`, or a `pattern` at a unit interval `ui_s`: its `bits` in order, written as `0` and `1`, or a `prbs` of `length` bits from a `polynomial` of the [pattern module](ibis-si/src/pattern.rs) and a `seed`.
 - `netlist` is the JSON of the link module: `step_s`, `samples`, `nodes` and `lines`.
-- `waveform_file` writes the complete waveform there, relative to the request as well and as the library serializes it, before anything is printed. Stdout holds no trace, only how many samples and traces the waveform has.
+- `waveform_file` writes the complete waveform there, relative to the request as well and as the library serializes it, before anything is printed. Stdout holds no trace, only how many samples and traces the waveform has. A destination that is the request or one of its `files`, by any path or link, is refused and nothing is written.
 
 Stdout is one JSON object on one line, here spread out:
 
@@ -246,7 +278,7 @@ Stdout is one JSON object on one line, here spread out:
 }
 ```
 
-It gives the derivation method of each edge the driver played, the model, corner and package of each buffer, and each receiver's report. Every file is read and checked as `inspect` does before anything runs: a reader error or a checker finding stops the run with its line number, unless the request sets `ignore_findings`. Warnings are left to `inspect`. Every field the request does not name is refused with its path, so that lossy lines, the statistical eye and equalization can add theirs later without a guess. A request is at most 4 MiB and names at most 64 files and 64 receivers; a pattern has at most 1,000,000 bits and the waveform 1,000,000 voltage values, as the library limits them. A request over a limit fails.
+It gives the derivation method of each edge the driver played, the model, corner and package of each buffer, and each receiver's report. Every file is read and checked as `inspect` does before anything runs: a reader error or a checker finding stops the run with its line number, unless the request sets `ignore_findings`. Warnings are left to `inspect`. A model, selector, component or pin name that the file holds twice is refused as ambiguous. Every field the request does not name, or writes twice, is refused with its path, so that lossy lines, the statistical eye and equalization can add theirs later without a guess. A request is at most 4 MiB and names at most 64 files and 64 receivers; a pattern has at most 1,000,000 bits and the waveform 1,000,000 voltage values, as the library limits them. A request over a limit fails.
 
 | Exit | Meaning |
 | --- | --- |

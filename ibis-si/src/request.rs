@@ -45,8 +45,8 @@
 //!
 //! A reader error or a checker finding in a file stops the run, and the
 //! outcome says so with the line. `ignore_findings` runs despite findings.
-//! Every other failure, a request that does not read, a name the files do
-//! not hold, a limit or a link that refuses, is an [`Error`] naming the
+//! Every other failure, a request that does not read or writes a field twice,
+//! a name the files do not hold or hold twice, a limit or a link that refuses, is an [`Error`] naming the
 //! field or the buffer it is about.
 //!
 //! # The request
@@ -208,7 +208,7 @@ pub fn run(input: &str, base: &Path) -> Result<Outcome, Error> {
             format!("the request exceeds {MAX_REQUEST_BYTES} bytes"),
         ));
     }
-    let value: Value = serde_json::from_str(input).map_err(|error| Error::request("", error))?;
+    let value = document(input)?;
     let request: Request = Request::deserialize(Located {
         value: &value,
         path: String::new(),
@@ -243,6 +243,98 @@ pub fn run(input: &str, base: &Path) -> Result<Outcome, Error> {
     }
     simulate(&request, &sources, &files, base)
         .map(|simulated| Outcome::Simulated(Box::new(simulated)))
+}
+
+/// The JSON document of `input`. A [`Value`] keeps one value per key, so a
+/// field written twice is refused here, before one of them is dropped.
+fn document(input: &str) -> Result<Value, Error> {
+    let mut duplicate = None;
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let value = Unique {
+        path: String::new(),
+        duplicate: &mut duplicate,
+    }
+    .deserialize(&mut deserializer)
+    .and_then(|value| deserializer.end().map(|()| value));
+    value.map_err(|error| match duplicate {
+        Some(path) => Error::request(&path, "duplicate field"),
+        None => Error::request("", error),
+    })
+}
+
+/// Builds the [`Value`] at `path`, and names in `duplicate` the path of a key
+/// an object repeats.
+struct Unique<'a> {
+    path: String,
+    duplicate: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for Unique<'_> {
+    type Value = Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Unique<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(Unique {
+            path: format!("{}[{}]", self.path, items.len()),
+            duplicate: &mut *self.duplicate,
+        })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut entries = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let path = child(&self.path, &key);
+            if entries.contains_key(&key) {
+                *self.duplicate = Some(path);
+                return Err(de::Error::custom("duplicate field"));
+            }
+            let value = map.next_value_seed(Unique {
+                path,
+                duplicate: &mut *self.duplicate,
+            })?;
+            entries.insert(key, value);
+        }
+        Ok(Value::Object(entries))
+    }
 }
 
 /// Read every file once, in the order of the request.
@@ -400,6 +492,7 @@ fn simulate(
         report,
         waveform,
         waveform_file,
+        inputs: request.files.iter().map(|file| base.join(file)).collect(),
     })
 }
 
@@ -412,6 +505,9 @@ pub struct Simulated {
     pub waveform: Waveform,
     /// The request's `waveform_file` against its directory, when it names one.
     pub waveform_file: Option<PathBuf>,
+    /// The `files` of the request against its directory: what a writer of the
+    /// waveform must not replace.
+    pub inputs: Vec<PathBuf>,
 }
 
 /// The outcome of a request: the run, or why a file stopped it.
@@ -782,17 +878,24 @@ impl Buffer<'_> {
             (Some(component), Some(pin), None) => {
                 let component =
                     named(&file.components, component, |c| c.name, "component").map_err(fail)?;
-                let pin = component
+                let mut found = component
                     .pins
                     .iter()
-                    .find(|candidate| candidate.name == pin)
-                    .ok_or_else(|| {
-                        fail(format!(
-                            "component {:?} has no pin {pin:?}{}",
-                            component.name,
-                            known("its pins are", component.pins.iter().map(|pin| pin.name))
-                        ))
-                    })?;
+                    .filter(|candidate| candidate.name == pin);
+                let first = found.next().ok_or_else(|| {
+                    fail(format!(
+                        "component {:?} has no pin {pin:?}{}",
+                        component.name,
+                        known("its pins are", component.pins.iter().map(|pin| pin.name))
+                    ))
+                })?;
+                if found.next().is_some() {
+                    return Err(fail(format!(
+                        "component {:?} has two pins named {pin:?}",
+                        component.name
+                    )));
+                }
+                let pin = first;
                 let package = component
                     .package(pin, self.corner)
                     .map_err(|error| fail(format!("the package of pin {pin:?}: {error}")))?;
@@ -836,8 +939,16 @@ impl Buffer<'_> {
         file: &'f IbisFile<'f>,
         name: &str,
     ) -> Result<&'f ModelSection<'f>, String> {
-        let selector = file.model_selectors.iter().find(|s| s.name == name);
-        let model = file.models.iter().find(|m| m.name == name);
+        let mut selectors = file.model_selectors.iter().filter(|s| s.name == name);
+        let selector = selectors.next();
+        if selectors.next().is_some() {
+            return Err(format!("two model selectors are named {name:?}"));
+        }
+        let mut models = file.models.iter().filter(|m| m.name == name);
+        let model = models.next();
+        if models.next().is_some() {
+            return Err(format!("two models are named {name:?}"));
+        }
         let entries = || {
             listed(
                 selector

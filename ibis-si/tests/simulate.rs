@@ -898,3 +898,85 @@ fn the_readme_example_is_the_committed_request_and_file() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn a_waveform_file_that_is_an_input_is_refused_and_the_input_survives() {
+    let dir = Scratch::new("overwrite");
+    let ibs = dir.write("link.ibs", LINK);
+    let mut names = vec!["link.ibs", "./link.ibs", "request.json", "./request.json"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ibs, dir.0.join("symlink")).unwrap();
+        fs::hard_link(&ibs, dir.0.join("hardlink")).unwrap();
+        names.extend(["symlink", "hardlink"]);
+    }
+    for name in names {
+        let text = build(EDGE, &format!(r#","waveform_file": "{name}""#));
+        let output = dir.run(&text);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let message = stderr(&output);
+        assert!(
+            message.contains("waveform_file: ") && message.contains("would overwrite"),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&ibs).unwrap(), LINK, "{name}");
+        let left = fs::read_to_string(dir.0.join("request.json")).unwrap();
+        assert_eq!(left, text, "{name}");
+    }
+}
+
+#[test]
+fn a_name_the_file_holds_twice_is_ambiguous() {
+    let dir = Scratch::new("ambiguous");
+    let start = LINK.find("[Model] ").unwrap();
+    let end = LINK.find("[End]").unwrap();
+    let twice = format!("{}{}[End]\n", &LINK[..end], &LINK[start..end]);
+    dir.write("link.ibs", &twice);
+    let output = dir.run(&request(EDGE));
+    assert_eq!(output.status.code(), Some(2));
+    let message = stderr(&output);
+    assert!(
+        message.contains(r#"link.ibs: two models are named "PushPull""#),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_field_written_twice_is_an_error_with_its_path() {
+    let dir = Scratch::new("duplicate");
+    dir.write("link.ibs", LINK);
+    let good = request(EDGE);
+    for (from, to, path) in [
+        (
+            r#""driver":"#,
+            r#""driver": {"bogus": 1}, "driver":"#,
+            "driver: duplicate field",
+        ),
+        (
+            r#""step_s":"#,
+            r#""step_s": 1, "step_s":"#,
+            "netlist.step_s: duplicate field",
+        ),
+        (
+            r#"{"name": "rx"}"#,
+            r#"{"name": "tx", "name": "rx"}"#,
+            "netlist.nodes[1].name: duplicate field",
+        ),
+    ] {
+        assert!(good.contains(from), "{from}");
+        let output = dir.run(&good.replacen(from, to, 1));
+        assert_eq!(output.status.code(), Some(2), "{path}");
+        let message = stderr(&output);
+        assert!(message.contains(path), "{message}");
+    }
+}
+
+/// An endless request: only a bounded read gets to the refusal.
+#[cfg(unix)]
+#[test]
+fn a_request_over_the_limit_is_refused_without_reading_it_all() {
+    let output = run(Path::new("/dev/zero"));
+    assert_eq!(output.status.code(), Some(2));
+    let message = stderr(&output);
+    assert!(message.contains("the request exceeds"), "{message}");
+}

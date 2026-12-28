@@ -3,11 +3,12 @@
 //! JSON request.
 
 use ibis_si::parse::{parse, Check, IbisFile};
-use ibis_si::request::{self, Outcome};
+use ibis_si::request::{self, Outcome, MAX_REQUEST_BYTES};
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::io::{self, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Serialize)]
@@ -44,18 +45,46 @@ fn inspect(input: &[u8], mut output: impl Write) -> io::Result<ExitCode> {
 /// one, before anything is printed.
 fn simulate(path: &OsStr, mut output: impl Write) -> io::Result<ExitCode> {
     let path = Path::new(path);
-    let text = std::fs::read_to_string(path).map_err(|error| at("read", path, error))?;
+    let refuse = |message: &dyn std::fmt::Display| {
+        eprintln!("ibis-si: simulate {}: {message}", path.display());
+        Ok(ExitCode::from(2))
+    };
+    // One byte over the limit is enough to know the request is too large.
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take(MAX_REQUEST_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| at("read", path, error))?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return refuse(&format_args!(
+            "the request exceeds {MAX_REQUEST_BYTES} bytes"
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| {
+        at(
+            "read",
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, error),
+        )
+    })?;
     let base = path.parent().filter(|base| !base.as_os_str().is_empty());
     let outcome = match request::run(&text, base.unwrap_or(Path::new(""))) {
         Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("ibis-si: simulate {}: {error}", path.display());
-            return Ok(ExitCode::from(2));
-        }
+        Err(error) => return refuse(&error),
     };
     let code = match &outcome {
         Outcome::Simulated(simulated) => {
             if let Some(file) = &simulated.waveform_file {
+                let mut inputs = simulated.inputs.iter().map(PathBuf::as_path).chain([path]);
+                if let Some(input) = inputs.find(|input| same_file(file, input)) {
+                    return refuse(&format_args!(
+                        "waveform_file: {} would overwrite the input {}",
+                        file.display(),
+                        input.display()
+                    ));
+                }
                 let bytes = serde_json::to_vec(&simulated.waveform)?;
                 std::fs::write(file, bytes).map_err(|error| at("write", file, error))?;
             }
@@ -70,6 +99,26 @@ fn simulate(path: &OsStr, mut output: impl Write) -> io::Result<ExitCode> {
     writeln!(output)?;
     output.flush()?;
     Ok(code)
+}
+
+/// Whether two paths name one existing file, whatever their spelling: a
+/// symbolic or a hard link counts.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Whether two paths resolve to one existing file. Hard links are not seen.
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// An I/O error with the file it is about.
