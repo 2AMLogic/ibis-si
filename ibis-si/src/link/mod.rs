@@ -489,8 +489,7 @@ pub struct Waveform {
 #[derive(Debug, Serialize)]
 pub struct ReceiverReport {
     pub overshoot: Overshoot,
-    /// The largest current into either clamp table over the run, by
-    /// magnitude.
+    /// The maximum absolute value of the sum of the ground and power clamp currents.
     pub clamp_peak_a: f64,
     /// The crossings of `Vinl`; `None` when the model states none.
     pub vinl: Option<Crossings>,

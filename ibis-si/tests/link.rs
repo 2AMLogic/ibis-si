@@ -624,7 +624,6 @@ fn receiver_report_matches_hand_computed_values() {
     let mut net = single_line(50.0, node("rx"));
     net.nodes[0].source.as_mut().unwrap().stop = Some(5);
     let model = bare(0.5);
-    let Receiver { vinl, vinh, .. } = receiver("rx", &model, None);
     let wave = net
         .simulate_with(
             None,
@@ -635,29 +634,24 @@ fn receiver_report_matches_hand_computed_values() {
             }],
         )
         .unwrap();
-    assert!(vinl.is_none() && vinh.is_none());
     let report = &wave.receivers["rx"];
-    let times = |c: &ibis_si::link::Crossings| {
-        c.times_s
-            .iter()
-            .map(|x| (x.time_s, x.rising))
-            .collect::<Vec<_>>()
-    };
-    let (low, high) = (report.vinl.as_ref().unwrap(), report.vinh.as_ref().unwrap());
-    assert_eq!(low.threshold_v, 0.4);
-    assert_eq!(low.total, 2);
-    assert_eq!(low.limit, MAX_CROSSINGS);
-    for (actual, expected) in times(low).iter().zip([(0.99e-9, true), (1.51e-9, false)]) {
-        assert!(
-            actual.0 - expected.0 < 1e-15 && actual.1 == expected.1,
-            "{actual:?}"
-        );
-    }
-    for (actual, expected) in times(high).iter().zip([(1.01e-9, true), (1.49e-9, false)]) {
-        assert!(
-            actual.0 - expected.0 < 1e-15 && actual.1 == expected.1,
-            "{actual:?}"
-        );
+    for (crossings, threshold, expected) in [
+        (&report.vinl, 0.4, [(0.99e-9, true), (1.51e-9, false)]),
+        (&report.vinh, 0.6, [(1.01e-9, true), (1.49e-9, false)]),
+    ] {
+        let crossings = crossings.as_ref().unwrap();
+        assert_eq!(crossings.threshold_v, threshold);
+        assert_eq!(crossings.total, expected.len());
+        assert_eq!(crossings.times_s.len(), expected.len());
+        assert_eq!(crossings.limit, MAX_CROSSINGS);
+        for (actual, (time_s, rising)) in crossings.times_s.iter().zip(expected) {
+            assert_eq!(actual.rising, rising);
+            assert!(
+                (actual.time_s - time_s).abs() < 1e-15,
+                "{threshold} V crossing at {} s, expected {time_s} s",
+                actual.time_s
+            );
+        }
     }
     assert_eq!(report.overshoot.above_high_rail, 0.5);
     assert_eq!(report.overshoot.below_low_rail, 0.0);
@@ -672,8 +666,8 @@ fn receiver_report_matches_hand_computed_values() {
 
 #[test]
 fn crossings_are_bounded_and_counted() {
-    // An ideal source and an open end bounce a wave forever: the receiver
-    // crosses 1 V twice every four samples, more than the list holds.
+    // Reflections between the ideal source and the open end take the receiver
+    // between 0 V and 2 V. Both thresholds are crossed twice every four samples.
     let mut net = single_line(0.0, node("rx"));
     net.step_s = 1e-10;
     net.samples = 20_000;
@@ -683,16 +677,15 @@ fn crossings_are_bounded_and_counted() {
         .simulate_with(
             None,
             &[Receiver {
-                vinl: Some(1.0),
-                vinh: Some(1.0),
+                vinl: Some(0.5),
+                vinh: Some(1.5),
                 ..receiver("rx", &model, None)
             }],
         )
         .unwrap();
-    for name in ["vinl", "vinh"] {
-        let crossings = wave.receivers["rx"].vinl.as_ref().unwrap();
-        let _ = name;
-        assert!(crossings.total > MAX_CROSSINGS, "{}", crossings.total);
+    let report = &wave.receivers["rx"];
+    for crossings in [report.vinl.as_ref().unwrap(), report.vinh.as_ref().unwrap()] {
+        assert_eq!(crossings.total, net.samples / 2);
         assert_eq!(crossings.times_s.len(), MAX_CROSSINGS);
         assert_eq!(crossings.limit, MAX_CROSSINGS);
         let times = &crossings.times_s;
@@ -1010,11 +1003,6 @@ fn receiver_from_a_file_runs_with_its_own_package_and_thresholds() {
     let wave = net.simulate_with(None, &[receiver]).unwrap();
     assert_eq!(wave.die_volts["rx"].len(), net.samples);
     let report = &wave.receivers["rx"];
-    // This model's clamps conduct on the wrong side of each rail: 10 ohms
-    // to ground above 0 V and 10 ohms to the supply below it. The die draws
-    // 55 mA at 0 V, so the link rests where the source's 25 ohms return it,
-    // at 1.375 V, with the die 55 µV above the pin across the package
-    // resistance. The edge then stays between 1.2 V and 1.7 V, under Vinh.
     // The clamps draw nothing at 0 V, so the run starts from rest and the
     // receiver sees nothing until the wave the 25 ohm source launches, 2.2 V
     // at the transmitter, reaches it at 1 ns. The ground clamp then loads
@@ -1037,7 +1025,8 @@ fn receiver_from_a_file_runs_with_its_own_package_and_thresholds() {
             .all(|c| (1e-9..4e-9).contains(&c.time_s)));
     }
     assert!(report.clamp_peak_a > 0.05);
-    assert!(report.overshoot.above_high_rail >= 0.0 && report.overshoot.below_low_rail >= 0.0);
+    assert_eq!(report.overshoot.above_high_rail, 0.0);
+    assert_eq!(report.overshoot.below_low_rail, 0.0);
     // The same run gives the same bytes.
     let a = serde_json::to_vec(&wave).unwrap();
     let b = serde_json::to_vec(&net.simulate_with(None, &[receiver]).unwrap()).unwrap();

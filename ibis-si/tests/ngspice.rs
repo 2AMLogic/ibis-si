@@ -271,10 +271,6 @@ Ccomp rx 0 2p
     let lowest = wave.volts["rx"].iter().cloned().fold(0.0, f64::min);
     assert!((-2.0..-0.5).contains(&lowest), "{lowest}");
     assert!(wave.receivers["rx"].clamp_peak_a > 0.1);
-    // The clamp did its work: the pin never approached the open end's −6.7 V.
-    let lowest = wave.volts["rx"].iter().cloned().fold(0.0, f64::min);
-    assert!((-2.0..-0.5).contains(&lowest), "{lowest}");
-    assert!(wave.receivers["rx"].clamp_peak_a > 0.1);
 }
 
 #[test]
