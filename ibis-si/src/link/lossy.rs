@@ -1,0 +1,283 @@
+//! The frequency-domain model of a lossy line, and the fits of its
+//! characteristic admittance and propagation function.
+//!
+//! A line of `length_m` has a series impedance and a shunt admittance per
+//! metre,
+//!
+//! ```text
+//! Z(jω) = R + jωL + ΔR₁·(1 + j)·√(ω/ω₁)
+//! Y(jω) = G + jωC·ε*(ω)
+//! ```
+//!
+//! with `γ = √(ZY)` and `Z₀ = √(Z/Y)`. The skin term is the surface
+//! impedance of a good conductor, `(1 + j)/(σδ)` with the depth
+//! `δ ∝ ω^{−1/2}`: its resistance grows as `√f` and its internal
+//! inductance, the matching reactance that keeps it causal, falls as
+//! `1/√f`. A resistance alone would not be causal. The dielectric is
+//! the causal wideband model of A. R. Djordjevic, R. M. Hilal Sarwar and
+//! V. G. Janković, “Wideband frequency-domain characterization of FR-4
+//! and time-domain causality”, IEEE Trans. Electromagnetic Compatibility
+//! 43(4), 2001, pp. 662–667: a distribution of Debye relaxations uniform
+//! in the logarithm of frequency between `f_l` and `f_h`, whose
+//! permittivity is
+//!
+//! ```text
+//! ε*(f) = ε_∞·(1 + k·ln((f_h + jf)/(f_l + jf)))
+//! ```
+//!
+//! so that its loss tangent is nearly constant across that band while
+//! its permittivity falls logarithmically; `k` is chosen for the stated
+//! tangent at the band's centre. `c_f_per_m` is the capacitance at
+//! `ε_∞`, which sets the delay `d·√(LC)` of the wavefront. Both loss
+//! terms vanish at DC.
+//!
+//! # Fits and their band
+//!
+//! The travelling-wave form of the line, as in J. R. Marti, “Accurate
+//! modelling of frequency-dependent transmission lines in electromagnetic
+//! transient studies”, IEEE Trans. Power Apparatus and Systems 101(1),
+//! 1982, pp. 147–157, relates each end to the other through the
+//! characteristic admittance `Y₀ = 1/Z₀` and the propagation function
+//! `A = e^{−γd}`. The transit delay `T` leaves `A` as `e^{−jωT}·Ã`, and
+//! `Y₀` and `Ã` are bounded functions with known limits at DC and at
+//! infinite frequency; they are what gets fitted. The fit is made over
+//! the frequencies a run can resolve, from `1/(10·samples·step_s)` to
+//! the Nyquist frequency `1/(2·step_s)`.
+
+use super::fit::{fit, Cx, Fit, DENSITIES, RESIDUE_LIMIT};
+use super::{Error, Rlgc, Skin};
+
+/// The band in hertz over which the dielectric has its loss tangent.
+const DIELECTRIC_BAND_HZ: (f64, f64) = (1e3, 1e12);
+
+/// The line's parameters, with the limits of its two functions.
+pub(super) struct Exact {
+    length: f64,
+    r: f64,
+    l: f64,
+    g: f64,
+    c: f64,
+    /// The skin effect's `(ΔR₁, ω₁)`.
+    skin: Option<(f64, f64)>,
+    /// The dielectric's `k` and the band's edges in hertz.
+    dielectric: Option<(f64, f64, f64)>,
+    /// The transit time `d·√(LC)` of the wavefront.
+    pub delay: f64,
+    /// `Y₀` at infinite frequency, `√(C/L)`.
+    y_inf: f64,
+    /// `Ã` at infinite frequency.
+    a_inf: f64,
+    /// `Y₀` at DC, `√(G/R)`.
+    y_dc: f64,
+    /// `Ã` at DC, `e^{−d√(RG)}`.
+    a_dc: f64,
+    /// The DC two-port as a π network: the series admittance and the
+    /// shunt admittance at each end. `None` for a short.
+    pub dc: Option<(f64, f64)>,
+}
+
+/// The two fits of a line over their band of angular frequencies.
+pub(super) struct Fitted {
+    pub admittance: Fit,
+    pub propagation: Fit,
+    pub band: (f64, f64),
+}
+
+impl Fitted {
+    /// The larger of the two functions' errors.
+    pub fn error(&self) -> f64 {
+        self.admittance.error.max(self.propagation.error)
+    }
+
+    /// The first of the two functions whose residues are too large to
+    /// convolve reliably, with their size.
+    pub fn unreliable(&self) -> Option<(&'static str, f64)> {
+        [
+            ("characteristic admittance", &self.admittance),
+            ("propagation function", &self.propagation),
+        ]
+        .into_iter()
+        .find(|(_, fit)| fit.residues > RESIDUE_LIMIT)
+        .map(|(name, fit)| (name, fit.residues))
+    }
+}
+
+impl Exact {
+    pub fn new(rlgc: &Rlgc) -> Result<Self, Error> {
+        let Rlgc {
+            length_m: length,
+            r_ohm_per_m: r,
+            l_h_per_m: l,
+            g_s_per_m: g,
+            c_f_per_m: c,
+            skin,
+            loss_tangent,
+            fit_tolerance: _,
+        } = *rlgc;
+        let finite = [length, r, l, g, c].into_iter().all(|x| x.is_finite());
+        if !finite || length <= 0.0 || l <= 0.0 || c <= 0.0 || r < 0.0 || g < 0.0 {
+            return Err(Error::Invalid(
+                "a lossy line needs a positive length, inductance and capacitance per metre, and a nonnegative resistance and conductance",
+            ));
+        }
+        let skin = skin
+            .map(|skin: Skin| {
+                if !(skin.r_ohm_per_m.is_finite()
+                    && skin.r_ohm_per_m > 0.0
+                    && skin.f_hz.is_finite()
+                    && skin.f_hz > 0.0)
+                {
+                    return Err(Error::Invalid(
+                        "the skin effect needs a positive r_ohm_per_m and f_hz",
+                    ));
+                }
+                Ok((skin.r_ohm_per_m, 2.0 * std::f64::consts::PI * skin.f_hz))
+            })
+            .transpose()?;
+        let dielectric = loss_tangent
+            .map(|tangent| {
+                if !(tangent.is_finite() && tangent > 0.0 && tangent < 1.0) {
+                    return Err(Error::Invalid("loss_tangent must be positive and below 1"));
+                }
+                let (low, high) = DIELECTRIC_BAND_HZ;
+                let k = 2.0 * tangent / (std::f64::consts::PI - tangent);
+                Ok((k, low, high))
+            })
+            .transpose()?;
+        if g > 0.0 && r == 0.0 {
+            return Err(Error::Invalid(
+                "a line with shunt conductance needs series resistance: its characteristic admittance has no bounded fit at DC",
+            ));
+        }
+        let delay = length * (l * c).sqrt();
+        let (y_dc, a_dc, dc) = Self::at_dc(length, r, g, (c / l).sqrt());
+        // The high-frequency attenuation per metre, R/2·√(C/L) + G/2·√(L/C), is that of a line whose loss does not grow with frequency.
+        let a_inf = if skin.is_some() || dielectric.is_some() {
+            0.0
+        } else {
+            let alpha = r / 2.0 * (c / l).sqrt() + g / 2.0 * (l / c).sqrt();
+            (-alpha * length).exp()
+        };
+        Ok(Self {
+            length,
+            r,
+            l,
+            g,
+            c,
+            skin,
+            dielectric,
+            delay,
+            y_inf: (c / l).sqrt(),
+            a_inf,
+            y_dc,
+            a_dc,
+            dc,
+        })
+    }
+
+    /// `Y₀` and `Ã` at DC, and the π network of the line there. Without
+    /// series resistance `√(G/R)` has no limit; the line is then a short
+    /// with `G` zero by construction, and `Y₀` stays at `y_inf`.
+    fn at_dc(length: f64, r: f64, g: f64, y_inf: f64) -> (f64, f64, Option<(f64, f64)>) {
+        let x = length * (r * g).sqrt();
+        let a_dc = (-x).exp();
+        if r == 0.0 {
+            return (y_inf, a_dc, None);
+        }
+        let y_dc = (g / r).sqrt();
+        // √(G/R)·csch(x) = (1/Rd)·(x/sinh x) and √(G/R)·tanh(x/2) = (Gd/2)·(tanh(x/2)/(x/2)).
+        let (ratio_s, ratio_p) = if x < 1e-3 {
+            (
+                1.0 - x * x / 6.0 + 7.0 * x.powi(4) / 360.0,
+                1.0 - x * x / 12.0 + x.powi(4) / 120.0,
+            )
+        } else {
+            (x / x.sinh(), (x / 2.0).tanh() / (x / 2.0))
+        };
+        (
+            y_dc,
+            a_dc,
+            Some((ratio_s / (r * length), g * length / 2.0 * ratio_p)),
+        )
+    }
+
+    /// The series impedance per metre at `ω`.
+    fn series(&self, omega: f64) -> Cx {
+        let mut z = Cx::new(self.r, omega * self.l);
+        if let Some((dr, w1)) = self.skin {
+            let k = dr * (omega / w1).sqrt();
+            z.re += k;
+            z.im += k;
+        }
+        z
+    }
+
+    /// The shunt admittance per metre at `ω`.
+    fn shunt(&self, omega: f64) -> Cx {
+        let mut y = Cx::new(self.g, omega * self.c);
+        if let Some((k, low, high)) = self.dielectric {
+            let f = omega / (2.0 * std::f64::consts::PI);
+            // ln((f_h + jf)/(f_l + jf)) = ln|f_h + jf| − ln|f_l + jf| + j·(atan(f/f_l) − atan(f/f_h)).
+            let a = ((high * high + f * f) / (low * low + f * f)).sqrt().ln();
+            let b = (f / low).atan() - (f / high).atan();
+            y.re += omega * self.c * k * b;
+            y.im *= 1.0 + k * a;
+        }
+        y
+    }
+
+    /// The characteristic admittance `√(Y/Z)` at `ω`.
+    fn admittance(&self, omega: f64) -> Cx {
+        (self.shunt(omega) / self.series(omega)).sqrt()
+    }
+
+    /// The propagation function without its transit delay, `e^{−d(γ − jω√(LC))}`, at `ω`.
+    fn propagation(&self, omega: f64) -> Cx {
+        let gamma = (self.series(omega) * self.shunt(omega)).sqrt();
+        (-gamma * self.length + Cx::new(0.0, omega * self.delay)).exp()
+    }
+
+    /// Fit both functions over the band a run of `samples` steps of `dt`
+    /// resolves, from `1/(10·samples·dt)` to the Nyquist frequency
+    /// `1/(2·dt)`: at each pole density in turn until both are within
+    /// `tolerance`, keeping the better fit otherwise. The error is the
+    /// larger of the two.
+    pub fn fit(&self, dt: f64, samples: usize, tolerance: f64) -> Fitted {
+        let low = 2.0 * std::f64::consts::PI / (10.0 * samples as f64 * dt);
+        let high = std::f64::consts::PI / dt;
+        let band = (low, high);
+        let mut best: Option<Fitted> = None;
+        for density in DENSITIES {
+            let fitted = Fitted {
+                admittance: fit(
+                    band,
+                    density,
+                    |omega| self.admittance(omega),
+                    self.y_inf,
+                    self.y_dc,
+                ),
+                propagation: fit(
+                    band,
+                    density,
+                    |omega| self.propagation(omega),
+                    self.a_inf,
+                    self.a_dc,
+                ),
+                band,
+            };
+            let better = best
+                .as_ref()
+                .is_none_or(|previous| fitted.error() < previous.error());
+            if better {
+                best = Some(fitted);
+            }
+            if best
+                .as_ref()
+                .is_some_and(|fitted| fitted.error() <= tolerance)
+            {
+                break;
+            }
+        }
+        best.expect("a density is tried")
+    }
+}

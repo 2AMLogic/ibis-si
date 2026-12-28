@@ -152,7 +152,7 @@ fn solve(system: System, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64
     // 1 / eps can supply the measured current.
     let scaled = |current: f64, measured: f64| {
         (current.abs() > eps * measured.abs())
-            .then(|| measured / current)
+            .then_some(measured / current)
             .filter(|k| k.is_finite())
     };
     let c = &currents[0];

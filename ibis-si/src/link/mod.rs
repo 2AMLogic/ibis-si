@@ -1,4 +1,5 @@
-//! Fixed-step transients for a chain of lossless lines with at most one stub.
+//! Fixed-step transients for a chain of transmission lines, ideal or
+//! lossy, with at most one stub.
 //!
 //! The JSON fields use SI units. All elements at a node connect in parallel
 //! to ground. Omit loads for an open end, or set `r_ohm` to zero for a short.
@@ -34,6 +35,80 @@
 //! analysis of lossless transmission lines”, Proc. IEEE (1967), and H. W.
 //! Dommel, “Digital computer solution of electromagnetic transients in single-
 //! and multiphase networks”, IEEE Trans. Power Apparatus and Systems (1969).
+//!
+//! # Lossy lines
+//!
+//! A [`Line`] is ideal, by `z_ohm` and `delay_s`, or lossy, by [`Rlgc`]:
+//! its series resistance and inductance and its shunt conductance and
+//! capacitance per metre, and its length, with an optional skin effect
+//! and dielectric loss tangent. The skin effect adds
+//! `r_ohm_per_m·(1 + j)·√(f/f_hz)` to the series impedance per metre, so
+//! that its resistance grows as `√f` and the internal inductance that
+//! keeps it causal falls as `1/√f`; a resistance alone would not be
+//! causal. The loss tangent is nearly constant from 1 kHz to 1 THz with
+//! the logarithmically falling permittivity that the Kramers–Kronig
+//! relations give it, by the model of Djordjevic et al., IEEE Trans.
+//! Electromagnetic Compatibility 43(4), 2001. The module documentation of
+//! the line's frequency-domain model has the equations. The capacitance
+//! `c_f_per_m` is the high-frequency one, and the wavefront takes
+//! `length_m·√(l_h_per_m·c_f_per_m)` to arrive, at least one step;
+//! `l_h_per_m` is positive, so a line without inductance, an RC line,
+//! is approximated by a small one. Shunt conductance needs series
+//! resistance.
+//!
+//! ```
+//! use ibis_si::link::simulate_json;
+//!
+//! let link = r#"{
+//!   "step_s": 1e-11, "samples": 2000,
+//!   "nodes": [
+//!     {"name":"tx", "source":{"volts":1.0, "r_ohm":50}},
+//!     {"name":"rx", "r_ohm":50}
+//!   ],
+//!   "lines": [{"from":"tx", "to":"rx", "rlgc":{
+//!     "length_m":0.1, "r_ohm_per_m":100, "l_h_per_m":2.5e-7, "c_f_per_m":1e-10}}]
+//! }"#;
+//! let wave: serde_json::Value = serde_json::from_slice(&simulate_json(link)?).unwrap();
+//! // Both ends settle by Ohm's law, 1 V through 50 ohms, the line's 10 ohms and 50 ohms.
+//! assert!((wave["volts"]["rx"][1999].as_f64().unwrap() - 5.0 / 11.0).abs() < 1e-7);
+//! // With skin effect and a loss tangent the approach to that state is slower, as 1/√t.
+//! // The report names the band of the fit and its error, relative to each function's peak.
+//! let fit = &wave["lines"][0];
+//! assert!((fit["f_lo_hz"].as_f64().unwrap() / 5e6 - 1.0).abs() < 1e-9);
+//! assert!(fit["error"].as_f64().unwrap() < 1e-3);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A lossy line is simulated in the travelling-wave form of Marti, IEEE
+//! Trans. Power Apparatus and Systems 101(1), 1982: each end's current
+//! is its voltage through the characteristic admittance less the other
+//! end's launched wave through the propagation function, both functions
+//! of frequency. The transit delay is taken out of the propagation
+//! function and handled as an ideal line's, and each function is fitted
+//! by a rational function of real poles, whose convolutions run by the
+//! recursion of Semlyen and Dabuleanu, IEEE Trans. Power Apparatus and
+//! Systems 94(2), 1975, exact for a signal held linear between samples.
+//! The fit is made over the frequencies the run resolves, from a tenth
+//! of its reciprocal to its Nyquist frequency, and holds each function's
+//! value at DC and its limit at infinite frequency exactly, so that the
+//! line settles where its DC two-port says and its wavefront has the
+//! right amplitude. The report gives the band and the larger of the two
+//! functions' largest errors over it, each relative to that function's
+//! peak. A line whose fit exceeds `fit_tolerance`, 1e-3 unless stated,
+//! is refused with the error, and produces no waveform; so is one whose
+//! fit needs residues more than [`RESIDUE_LIMIT`] times its function,
+//! which no tolerance covers: such residues cancel on the frequency axis
+//! but not under a step, and the convolution rings. The fits are causal
+//! but passivity is not enforced: the energy a line absorbs through its
+//! ports is not checked to stay nonnegative, although it does to
+//! rounding in the tests.
+//!
+//! At DC an ideal line is a short and a lossy one is a resistive
+//! two-port, so a driven link with a lossy line does not share one pin
+//! voltage. Its operating point is solved over all pins at once from the
+//! lines' DC two-ports and the buffers' tables, by a piecewise-linear
+//! search; one operating point is found, and a link with several is not
+//! told apart, unlike a link of ideal lines.
 //!
 //! # IBIS driver
 //!
@@ -77,7 +152,7 @@
 //!         Node { name: "tx".into(), ..Node::default() },
 //!         Node { name: "rx".into(), ..Node::default() },
 //!     ],
-//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
+//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(5e-9), rlgc: None }],
 //! };
 //! let wave = netlist.drive(Driver { node: "tx", model: &model, coefficients: &coefficients, start_s: 1e-9, package: None })?;
 //! // Both ends start at the low state's DC level, 0 V into an open line, and the receiver doubles the first wave 5 ns later.
@@ -174,7 +249,7 @@
 //!         Node { name: "tx".into(), source: Some(Source { volts: 3.3, r_ohm: 25.0, start: 0, stop: None }), ..Node::default() },
 //!         Node { name: "rx".into(), ..Node::default() },
 //!     ],
-//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 1e-9 }],
+//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(1e-9), rlgc: None }],
 //! };
 //! let receiver = Receiver { node: "rx", model: &model, corner: Corner::Typ, package: None, vinl: Some(0.8), vinh: Some(2.0) };
 //! // The clamp draws no current at 0 V, so the run starts from rest.
@@ -276,7 +351,7 @@
 //! # let netlist = Netlist {
 //! #     step_s: 5e-10, samples: 16,
 //! #     nodes: vec![Node { name: "tx".into(), ..Node::default() }, Node { name: "rx".into(), ..Node::default() }],
-//! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
+//! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(5e-9), rlgc: None }],
 //! # };
 //! let rising = derive(&model, Corner::Typ, Edge::Rising)?;
 //! let falling = derive(&model, Corner::Typ, Edge::Falling)?;
@@ -307,6 +382,8 @@
 //! [`Coefficients::start_s`]: crate::buffer::Coefficients::start_s
 //! [`Coefficients::end_s`]: crate::buffer::Coefficients::end_s
 
+mod fit;
+mod lossy;
 mod solver;
 
 use solver::Placed;
@@ -457,17 +534,79 @@ pub struct PatternDriver<'a> {
     pub ui_s: f64,
 }
 
-/// Bidirectional line between two named nodes.
+/// Bidirectional line between two named nodes: an ideal line by its
+/// characteristic impedance and delay, or a lossy one by its per-length
+/// parameters. A line gives one or the other, not both.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Line {
     pub from: String,
     pub to: String,
-    /// Positive characteristic impedance in ohms.
-    pub z_ohm: f64,
-    /// One-way transit time, at least one step.
-    pub delay_s: f64,
+    /// Positive characteristic impedance in ohms of an ideal line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_ohm: Option<f64>,
+    /// One-way transit time of an ideal line, at least one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_s: Option<f64>,
+    /// The per-length parameters and length of a lossy line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlgc: Option<Rlgc>,
 }
+
+/// A lossy line by its per-length parameters, in SI units, and its
+/// length. Its transit delay is `length_m·√(l_h_per_m·c_f_per_m)`, at
+/// least one step, and its characteristic impedance at high frequency is
+/// `√(l_h_per_m/c_f_per_m)`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rlgc {
+    /// Length in metres: finite and positive.
+    pub length_m: f64,
+    /// Series resistance per metre in ohms at DC: finite and nonnegative.
+    /// Zero when absent.
+    #[serde(default)]
+    pub r_ohm_per_m: f64,
+    /// Series inductance per metre in henries: finite and positive.
+    pub l_h_per_m: f64,
+    /// Shunt conductance per metre in siemens: finite and nonnegative,
+    /// and nonzero only with `r_ohm_per_m`. Zero when absent.
+    #[serde(default)]
+    pub g_s_per_m: f64,
+    /// Shunt capacitance per metre in farads: finite and positive.
+    pub c_f_per_m: f64,
+    /// The skin effect. Absent for a resistance that stays at its DC value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<Skin>,
+    /// The dielectric's loss tangent, nearly constant from 1 kHz to
+    /// 1 THz. Absent for a lossless dielectric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_tangent: Option<f64>,
+    /// The largest fit error accepted, relative to each fitted function's
+    /// peak magnitude over the band: finite and positive. The default is
+    /// [`DEFAULT_FIT_TOLERANCE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_tolerance: Option<f64>,
+}
+
+/// The skin effect. The series impedance per metre gains
+/// `r_ohm_per_m·(1 + j)·√(f/f_hz)`, so the resistance grows with the
+/// square root of frequency and the internal inductance as its inverse.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skin {
+    /// The added resistance per metre in ohms at `f_hz`: finite and positive.
+    pub r_ohm_per_m: f64,
+    /// The reference frequency in hertz: finite and positive.
+    pub f_hz: f64,
+}
+
+/// The largest fit error a lossy line accepts when it states none.
+pub const DEFAULT_FIT_TOLERANCE: f64 = 1e-3;
+
+/// The largest sum of residues a fit may have, relative to its
+/// function's peak, before its line is refused as unreliable whatever
+/// the tolerance.
+pub const RESIDUE_LIMIT: f64 = 1e2;
 
 /// One uniformly sampled voltage trace per node in lexical name order,
 /// at the pin, with the die voltage behind each package and the report of
@@ -483,6 +622,27 @@ pub struct Waveform {
     /// What each receiver's die saw, by node name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub receivers: BTreeMap<String, ReceiverReport>,
+    /// The fit of each lossy line, in netlist order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<LineFit>,
+}
+
+/// The fits of one lossy line, reported with the waveform.
+#[derive(Clone, Debug, Serialize)]
+pub struct LineFit {
+    /// The line's ends, by node name.
+    pub from: String,
+    pub to: String,
+    /// The lowest and the highest frequency in hertz over which the
+    /// characteristic admittance and the propagation function were
+    /// fitted and their error measured.
+    pub f_lo_hz: f64,
+    pub f_hi_hz: f64,
+    /// The larger of the two functions' largest errors over that band,
+    /// each relative to that function's largest magnitude there.
+    pub error: f64,
+    /// The poles of each fitted function.
+    pub poles: usize,
 }
 
 /// What a receiver's die voltage did over the run.
@@ -621,6 +781,22 @@ pub enum Error {
         time_s: f64,
         reason: &'static str,
     },
+    /// The fit of a lossy line misses its tolerance: the line's index in
+    /// the netlist, which of its two functions, the error and the tolerance.
+    Fit {
+        line: usize,
+        function: &'static str,
+        error: f64,
+        tolerance: f64,
+    },
+    /// A lossy line's fit needs residues too large to convolve
+    /// reliably: the line's index in the netlist, which of its two
+    /// functions, and the residues' size relative to the function.
+    UnreliableFit {
+        line: usize,
+        function: &'static str,
+        residues: f64,
+    },
     /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
@@ -647,6 +823,23 @@ impl fmt::Display for Error {
             Self::NumericalFailure { sample, time_s, reason } => {
                 write!(f, "{reason} at sample {sample}, time {time_s} s")
             }
+            Self::Fit {
+                line,
+                function,
+                error,
+                tolerance,
+            } => write!(
+                f,
+                "the fit of line {line}'s {function} misses its tolerance: error {error:.3e} against {tolerance:.3e} over the run's frequency band"
+            ),
+            Self::UnreliableFit {
+                line,
+                function,
+                residues,
+            } => write!(
+                f,
+                "the fit of line {line}'s {function} needs residues {residues:.1e} times its own size, too large to convolve reliably: shorten the line, or raise step_s"
+            ),
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }
     }
@@ -716,6 +909,7 @@ impl Netlist {
         let mut link = solver::Link::new(self, driver, receivers)?;
         let traces = link.trace(self.samples)?;
         let receivers = link.reports(self, &traces)?;
+        let lines = link.fits(self);
         let names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         Ok(Waveform {
             step_s: self.step_s,
@@ -732,6 +926,7 @@ impl Netlist {
                 .filter_map(|(index, trace)| Some((names[index].to_owned(), trace?)))
                 .collect(),
             receivers,
+            lines,
         })
     }
 }

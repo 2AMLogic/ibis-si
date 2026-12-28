@@ -17,8 +17,9 @@ fn line(from: &str, to: &str, z_ohm: f64, delay_s: f64) -> Line {
     Line {
         from: from.into(),
         to: to.into(),
-        z_ohm,
-        delay_s,
+        z_ohm: Some(z_ohm),
+        delay_s: Some(delay_s),
+        rlgc: None,
     }
 }
 
@@ -194,7 +195,7 @@ fn fractional_delay_half_height_arrival_error() {
     ] {
         let mut net = single_line(50.0, node("rx"));
         net.step_s = step;
-        net.lines[0].delay_s = delay;
+        net.lines[0].delay_s = Some(delay);
         let w = net.simulate().unwrap();
         check(&w, "rx", first - 1, 0.0, 1e-12);
         check(&w, "rx", first, level, 1e-12);
@@ -296,7 +297,7 @@ fn deterministic_json_pulse_on_a_one_step_line() {
 fn sample_budget_is_inclusive_and_never_truncates() {
     let mut net = single_line(50.0, node("rx"));
     net.samples = MAX_SAMPLES / 2;
-    net.lines[0].delay_s = 1e100; // Neither allocation nor indexing depends on an unbounded delay.
+    net.lines[0].delay_s = Some(1e100); // Neither allocation nor indexing depends on an unbounded delay.
     let wave = net.simulate().unwrap();
     assert_eq!(wave.volts["tx"].len() + wave.volts["rx"].len(), MAX_SAMPLES);
     assert!(wave.volts["rx"].iter().all(|&v| v == 0.0));
@@ -328,10 +329,10 @@ fn malformed_or_nonphysical_input_returns_errors() {
     reject(|n| n.lines[0].from = "missing".into());
     reject(|n| n.lines[0].to = "tx".into());
     reject(|n| n.nodes[1].name = "tx".into());
-    reject(|n| n.lines[0].delay_s = n.step_s * 0.99);
-    reject(|n| n.lines[0].delay_s = f64::INFINITY);
-    reject(|n| n.lines[0].z_ohm = 0.0);
-    reject(|n| n.lines[0].z_ohm = f64::NAN);
+    reject(|n| n.lines[0].delay_s = Some(n.step_s * 0.99));
+    reject(|n| n.lines[0].delay_s = Some(f64::INFINITY));
+    reject(|n| n.lines[0].z_ohm = Some(0.0));
+    reject(|n| n.lines[0].z_ohm = Some(f64::NAN));
     reject(|n| n.nodes[1].c_f = Some(-1.0));
     reject(|n| n.nodes[1].l_h = Some(0.0));
     reject(|n| n.nodes[1].r_ohm = Some(-50.0));
@@ -671,7 +672,7 @@ fn crossings_are_bounded_and_counted() {
     let mut net = single_line(0.0, node("rx"));
     net.step_s = 1e-10;
     net.samples = 20_000;
-    net.lines[0].delay_s = 1e-10;
+    net.lines[0].delay_s = Some(1e-10);
     let model = bare(3.3);
     let wave = net
         .simulate_with(

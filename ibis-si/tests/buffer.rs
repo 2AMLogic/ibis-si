@@ -1099,8 +1099,9 @@ fn link_net(step: f64, samples: usize, delay_s: f64, rx: Node) -> Netlist {
         lines: vec![Line {
             from: "tx".into(),
             to: "rx".into(),
-            z_ohm: 50.0,
-            delay_s,
+            z_ohm: Some(50.0),
+            delay_s: Some(delay_s),
+            rlgc: None,
         }],
     }
 }
@@ -1321,8 +1322,9 @@ fn driven_links_start_from_their_dc_operating_point() {
     let segment = |from: &str, to: &str| Line {
         from: from.into(),
         to: to.into(),
-        z_ohm: 50.0,
-        delay_s: delay,
+        z_ohm: Some(50.0),
+        delay_s: Some(delay),
+        rlgc: None,
     };
     let single = driven(
         &link_net(STEP, samples, 2.0 * delay, load()),
@@ -1900,7 +1902,7 @@ fn packaged_pattern_matches_the_single_edge_at_both_dies() {
     let crossings = wave.receivers["rx"].vinl.as_ref().unwrap();
     assert_eq!(crossings.total, 1);
     assert!(!crossings.times_s[0].rising);
-    assert!(crossings.times_s[0].time_s > ui_s + net.lines[0].delay_s);
+    assert!(crossings.times_s[0].time_s > ui_s + net.lines[0].delay_s.unwrap());
 }
 
 #[test]
@@ -2436,7 +2438,7 @@ fn clamped_receiver_pattern_eye_compared_with_its_isolated_pulse() {
     let ui_s = steps_per_ui as f64 * STEP;
     let simulate = |bits: &[bool], samples| {
         let mut link = link_net(STEP, samples, 1.5e-9, node("rx"));
-        link.lines[0].z_ohm = 90.;
+        link.lines[0].z_ohm = Some(90.);
         link.drive_pattern_with(
             PatternDriver {
                 node: "tx",
