@@ -27,7 +27,8 @@
 //! timing offsets are rounded to the nearest 1/32 of a timing standard
 //! deviation and clipped at ±10 standard deviations. Each cell receives
 //! its Gaussian probability, including both exterior tails in the end
-//! cells. Inside this range the time error is at most σt/64. Outside
+//! cells. The cell probabilities sum to one at the precision of the
+//! budget comparison below. Inside this range the time error is at most σt/64. Outside
 //! it the total probability is below 1.6e-23. Steep edges or threshold
 //! crossings inside a cell can affect BER. The bounded offsets are
 //! applied directly. Additive, independent Gaussian voltage noise is
@@ -53,11 +54,14 @@
 //! mass within a relative 2^-80 of the target counts as equal to it. This
 //! is above the accumulated rounding error and far below the spacing of
 //! `f64` targets (for targets above about 1e-250). With Gaussian noise we
-//! first subtract the target from the mass of the levels at or below the
-//! threshold, then add the noise tails of the levels above it and subtract
-//! those of the levels below. A small tail is therefore never rounded away
-//! against a much larger mass. If the mass equals the target, the two tail
-//! sums are compared by their logarithms, which do not underflow. The
+//! first subtract the target from the mass of the levels below the threshold
+//! plus half the mass of any level on it, which is that level's exact
+//! contribution. Then we add the noise tails of the levels above and
+//! subtract those of the levels below. Equal masses at equal distances on
+//! the two sides cancel and are left out. A small tail is therefore not
+//! rounded away against a much larger mass. If the mass equals the target,
+//! the two tail sums are compared by their logarithms, which do not
+//! underflow. The
 //! bathtub reports each probability as a direct lower-tail sum in `f64`, so
 //! with noise it can round to the target on a phase that is not open.
 //!
@@ -185,25 +189,29 @@ impl Options<'_> {
         Ok(())
     }
 
-    fn timing(&self) -> Vec<(f64, f64)> {
+    /// Sampling offsets and their probabilities.
+    fn timing(&self) -> Vec<(f64, Mass)> {
         let mut offsets = Vec::new();
-        let mut add = |t, mass| {
+        let mut add = |t, mass: Mass| {
             if self.deterministic_jitter_s == 0.0 {
                 offsets.push((t, mass));
             } else {
-                offsets.push((t - self.deterministic_jitter_s, mass * 0.5));
-                offsets.push((t + self.deterministic_jitter_s, mass * 0.5));
+                offsets.push((t - self.deterministic_jitter_s, mass.scale(0.5)));
+                offsets.push((t + self.deterministic_jitter_s, mass.scale(0.5)));
             }
         };
         if self.random_jitter_sigma_s == 0.0 {
-            add(0.0, 1.0);
+            add(0.0, Mass::new(1.0, 0.0));
         } else {
             // Subtract survival probabilities on the positive side to retain
             // small cell masses in both tails even where the CDF rounds to 1.
+            // Each difference is kept exactly, so the side cells telescope
+            // and the centre cell completes a total of one.
             const PER_SIGMA: i32 = 32;
             const LAST: i32 = 10 * PER_SIGMA;
             let unit = 1.0 / f64::from(PER_SIGMA);
-            add(0.0, libm::erf(0.5 * unit * FRAC_1_SQRT_2));
+            let sides = 2.0 * normal_tail(0.5 * unit);
+            add(0.0, Mass::new(1.0, 0.0).add(Mass::new(-sides, 0.0)));
             for k in 1..=LAST {
                 let z = f64::from(k) * unit;
                 let left = normal_tail(z - unit * 0.5);
@@ -213,8 +221,9 @@ impl Options<'_> {
                     normal_tail(z + unit * 0.5)
                 };
                 let t = self.random_jitter_sigma_s * z;
-                add(-t, left - right);
-                add(t, left - right);
+                let cell = Mass::new(left, 0.0).add(Mass::new(-right, 0.0));
+                add(-t, cell);
+                add(t, cell);
             }
         }
         offsets
@@ -257,6 +266,11 @@ impl Mass {
         let error = self.hi.mul_add(factor, -product);
         Mass::new(product, self.lo.mul_add(factor, error))
     }
+
+    fn times(self, other: Mass) -> Self {
+        let product = self.scale(other.hi);
+        Mass::new(product.hi, self.hi.mul_add(other.lo, product.lo))
+    }
 }
 
 /// PMF of inward distance from either worst level, in whole voltage bins.
@@ -291,7 +305,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn mix(&mut self, edge: f64, pmf: &[Mass], weight: f64, step: f64) -> Result<(), Error> {
+    fn mix(&mut self, edge: f64, pmf: &[Mass], weight: Mass, step: f64) -> Result<(), Error> {
         let origin = *self.origin.get_or_insert(edge);
         let shift = ((edge - origin) / step).round();
         // Leave enough exact integer range for every index of the PMF.
@@ -300,7 +314,7 @@ impl Histogram {
         }
         for (i, &p) in pmf.iter().enumerate().filter(|(_, p)| p.hi > 0.0) {
             let bin = self.bins.entry(shift as i64 + i as i64).or_default();
-            *bin = bin.add(p.scale(weight));
+            *bin = bin.add(p.times(weight));
         }
         if self.bins.len() > MAX_VOLTAGE_BINS {
             return Err(Invalid(
@@ -344,17 +358,18 @@ struct Rail {
 }
 
 impl Rail {
-    /// Splits the atoms into those at or below `threshold` and those above.
-    fn split(&self, threshold: f64) -> (&[Atom], &[Atom]) {
-        self.atoms
-            .split_at(self.atoms.partition_point(|a| a.level <= threshold))
+    /// Mass of the first `count` atoms.
+    fn cumulative(&self, count: usize) -> Mass {
+        self.atoms[..count]
+            .last()
+            .map_or(Mass::default(), |a| a.cumulative)
     }
 
     /// Probability of a voltage at or below `threshold`.
     fn cdf(&self, threshold: f64, sigma: f64) -> f64 {
         let sum = if sigma == 0.0 {
-            let (below, _) = self.split(threshold);
-            below.last().map_or(0.0, |a| a.cumulative.hi)
+            let end = self.atoms.partition_point(|a| a.level <= threshold);
+            self.cumulative(end).hi
         } else {
             self.atoms
                 .iter()
@@ -367,8 +382,14 @@ impl Rail {
     /// Whether [`Self::cdf`] is at most `target`, decided without adding
     /// small noise tails to a much larger mass.
     fn meets(&self, threshold: f64, sigma: f64, target: f64) -> bool {
-        let (below, above) = self.split(threshold);
-        let mass = below.last().map_or(Mass::default(), |a| a.cumulative);
+        let start = self.atoms.partition_point(|a| a.level < threshold);
+        let end = self.atoms.partition_point(|a| a.level <= threshold);
+        let mass = if sigma == 0.0 {
+            self.cumulative(end)
+        } else {
+            // A level on the threshold counts exactly half its mass.
+            self.cumulative(start).add(self.cumulative(end)).scale(0.5)
+        };
         let mut excess = mass.add(Mass::new(-target, 0.0)).hi;
         if excess.abs() <= target * TIE {
             excess = 0.0;
@@ -378,6 +399,15 @@ impl Rail {
         }
         // Distance to each level in noise standard deviations.
         let z = |a: &Atom| (a.level - threshold).abs() / sigma;
+        let (below, above) = (&self.atoms[..start], &self.atoms[end..]);
+        // The nearest pairs that cancel exactly would only hide smaller terms.
+        let pairs = below
+            .iter()
+            .rev()
+            .zip(above)
+            .take_while(|&(b, a)| b.mass == a.mass && z(b) == z(a))
+            .count();
+        let (below, above) = (&below[..below.len() - pairs], &above[pairs..]);
         if excess != 0.0 {
             let tails =
                 |atoms: &[Atom]| -> f64 { atoms.iter().map(|a| a.mass * normal_tail(z(a))).sum() };
@@ -514,7 +544,7 @@ impl Request<'_> {
         pulse: &Pulse<'_>,
         time: f64,
         options: &Options<'_>,
-        timing: &[(f64, f64)],
+        timing: &[(f64, Mass)],
     ) -> Result<(Rail, Rail, f64), Error> {
         let step = options.bin_width_v;
         let swing = self.high_v - self.low_v;

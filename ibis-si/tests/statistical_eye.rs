@@ -528,3 +528,68 @@ fn gaussian_contour_resolves_tails_against_the_worst_pattern_mass() {
     }
     assert!((balanced_distance(1.0 / 4096.0) - 0.007798441744).abs() < 1e-12);
 }
+
+#[test]
+fn timing_jitter_on_a_flat_pulse_does_not_change_the_eye() {
+    // Five samples per cursor and at most 10/64 sample of jitter: the three
+    // central phases see the same voltages with and without it.
+    let samples: Vec<f64> = binary_side_cursors(155.0 / 256.0)
+        .iter()
+        .flat_map(|&t| [t; 5])
+        .collect();
+    let mut r = pulse(&samples, 5.0);
+    r.threshold_v = 0.615234375;
+    let rates = [0.5f64.powi(40)];
+    let mut opt = options(&rates);
+    opt.bin_width_v = 1.0 / 256.0;
+    opt.noise_sigma_v = 1.0 / 4096.0;
+    let still = r.statistical(&opt).unwrap();
+    opt.random_jitter_sigma_s = 1.0 / 64.0;
+    let jittered = r.statistical(&opt).unwrap();
+    let centre = still.bathtub.len() / 2;
+    for i in centre - 1..=centre + 1 {
+        let (a, b) = (still.eyes[0].contour[i], jittered.eyes[0].contour[i]);
+        assert!((a.zero_v - b.zero_v).abs() < 1e-12, "{a:?} {b:?}");
+        assert!((a.one_v - b.one_v).abs() < 1e-12, "{a:?} {b:?}");
+        assert!(b.one_v < b.zero_v);
+    }
+    assert_eq!(jittered.eyes[0].width.open, None);
+}
+
+#[test]
+fn a_small_noise_tail_still_closes_a_threshold_on_a_voltage_level() {
+    // Zeros are 0 or 0.5 V with equal mass and the threshold is 0.5 V. The
+    // error is 0.25 + 0.5 Q(10): over a budget of 0.25 by the far level.
+    let mut r = pulse(&[0.5, 0.5, 0.5, 1.0, 1.0, 1.0], 3.0);
+    let mut opt = options(&[0.25]);
+    opt.bin_width_v = 1.0 / 32.0;
+    opt.noise_sigma_v = 0.05;
+    let width = r.statistical(&opt).unwrap().eyes[0].width;
+    assert_eq!((width.open, width.width_s), (None, 0.0));
+
+    // Zero levels 0, 1/4, 1 and 5/4 V. Halfway between the first two, their
+    // tails cancel and the two far levels put the error over 0.25.
+    let samples: Vec<f64> = [0.25, 2.0, 1.0].iter().flat_map(|&t| [t; 3]).collect();
+    r = pulse(&samples, 3.0);
+    r.threshold_v = 0.125;
+    opt.noise_sigma_v = 1.0 / 16.0;
+    let width = r.statistical(&opt).unwrap().eyes[0].width;
+    assert_eq!((width.open, width.width_s), (None, 0.0));
+}
+
+#[test]
+fn half_the_mass_of_a_level_on_the_threshold_can_equal_the_budget() {
+    // 39 side cursors: the zero rail tops out at 39/64 V with mass 2^-39.
+    // Half of it is the budget, so the lower levels' noise tails exceed it.
+    let mut taps = vec![1.0 / 64.0; 40];
+    taps[20] = 1.0;
+    let samples: Vec<f64> = taps.iter().flat_map(|&t| [t; 3]).collect();
+    let mut r = pulse(&samples, 3.0);
+    r.threshold_v = 39.0 / 64.0;
+    let rates = [0.5f64.powi(40)];
+    let mut opt = options(&rates);
+    opt.bin_width_v = 1.0 / 64.0;
+    opt.noise_sigma_v = 1.0 / 640.0;
+    let width = r.statistical(&opt).unwrap().eyes[0].width;
+    assert_eq!((width.open, width.width_s), (None, 0.0));
+}
