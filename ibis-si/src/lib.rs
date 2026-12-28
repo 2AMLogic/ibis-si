@@ -8,9 +8,10 @@
 //! sources or by an IBIS buffer playing a single edge or a bit pattern.
 //! Receiver buffers load the link through their packages.
 //! The [`pattern`] module generates pseudo-random bit patterns. The
-//! [`eye`] module computes the worst-case eye of a pulse response, and the
-//! [`equalize`] module applies transmit and receive equalization to one and
-//! searches settings for the best eye.
+//! [`eye`] module measures the eye of a bit pattern or estimates the worst case
+//! from a pulse response, and the [`equalize`] module applies transmit and
+//! receive equalization to a pulse response and searches settings for the best
+//! eye.
 
 pub mod buffer;
 pub mod check;

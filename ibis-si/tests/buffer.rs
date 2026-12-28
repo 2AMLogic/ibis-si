@@ -2405,3 +2405,105 @@ fn ngspice_agrees_on_a_fast_pattern_into_a_mismatched_line() {
     }
     assert!(worst < 1e-4, "{worst:e} V");
 }
+
+#[test]
+fn clamped_receiver_pattern_eye_compared_with_its_isolated_pulse() {
+    use ibis_si::eye::{Request, WaveformRequest};
+    use ibis_si::parse::parse;
+
+    let corner = Corner::Typ;
+    let driver = linear_ramp_buffer();
+    let rising = derive(&driver, corner, Edge::Rising).unwrap();
+    let falling = derive(&driver, corner, Edge::Falling).unwrap();
+    let file = parse(include_bytes!("fixtures/tables.ibs")).unwrap();
+    let component = &file.components[0];
+    let input = file.models[0].model();
+    let receiver = Receiver {
+        node: "rx",
+        model: &input,
+        corner,
+        package: Some(component.package(&component.pins[0], corner).unwrap()),
+        vinl: file.models[0].vinl,
+        vinh: file.models[0].vinh,
+    };
+
+    let steps_per_ui = 320;
+    let ui_s = steps_per_ui as f64 * STEP;
+    let simulate = |bits: &[bool], samples| {
+        let mut link = link_net(STEP, samples, 1.5e-9, node("rx"));
+        link.lines[0].z_ohm = 90.;
+        link.drive_pattern_with(
+            PatternDriver {
+                node: "tx",
+                model: &driver,
+                rising: &rising,
+                falling: &falling,
+                bits,
+                ui_s,
+            },
+            None,
+            &[receiver],
+        )
+        .unwrap()
+    };
+
+    // One high UI from low DC, followed by enough zeros to settle.
+    let isolated = simulate(&[false, true, false], 36 * steps_per_ui);
+    let rx = &isolated.die_volts["rx"];
+    let low_v = rx[0];
+    let high_v = simulate(&[true], 1).die_volts["rx"][0];
+    assert!((rx.last().unwrap() - low_v).abs() < 1e-9);
+    let pulse: Vec<_> = rx[steps_per_ui..]
+        .iter()
+        .map(|v| (v - low_v) / (high_v - low_v))
+        .collect();
+    let threshold_v = (low_v + high_v) / 2.;
+    let worst = Request {
+        samples: &pulse,
+        step_s: STEP,
+        ui_s,
+        low_v,
+        high_v,
+        threshold_v,
+    }
+    .analyse()
+    .unwrap();
+
+    let bits: Vec<_> = Prbs::new(Polynomial::Prbs7, 1).unwrap().take(64).collect();
+    let pattern = simulate(&bits, (bits.len() + 4) * steps_per_ui);
+    let clamp_a = pattern.receivers["rx"].clamp_peak_a;
+    assert!((clamp_a - 0.009898588).abs() < 1e-8, "{clamp_a} A");
+    // Pulse element zero is the first receiver midpoint after launch.
+    // Translate the pulse's zero-based peak index back to receiver time.
+    let measured = WaveformRequest {
+        samples: &pattern.die_volts["rx"],
+        bits: &bits,
+        ui_s,
+        step_s: STEP,
+        first_sample_s: STEP / 2.,
+        alignment_delay_s: worst.peak_time_s + STEP / 2. - ui_s / 2.,
+        skip_bits: 8,
+        threshold_v,
+    }
+    .analyse()
+    .unwrap();
+    assert_eq!(measured.ones + measured.zeros, bits.len() - 8);
+    let pattern_height = measured.phases[measured.best].height_v;
+    let pulse_height = worst.phases[worst.best].height_v;
+    let pattern_width = measured.width.width_s;
+    let pulse_width = worst.width.width_s;
+    // Widths are integer sample spacings. The last row is pattern minus pulse.
+    for (height, width, expected_v, steps) in [
+        (pattern_height, pattern_width, 1.643187382, 200.0),
+        (pulse_height, pulse_width, 2.744553290, 296.0),
+        (
+            pattern_height - pulse_height,
+            pattern_width - pulse_width,
+            -1.101365907,
+            -96.0,
+        ),
+    ] {
+        assert!((height - expected_v).abs() < 1e-8, "{height} V");
+        assert!((width - steps * STEP).abs() < 1e-18, "{width} s");
+    }
+}

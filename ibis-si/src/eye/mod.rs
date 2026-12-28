@@ -1,7 +1,7 @@
-//! Worst-case eye of a two-level link from one pulse response, by
-//! peak-distortion analysis.
+//! Eye openings of a two-level link. [`WaveformRequest`] folds a recorded
+//! pattern. [`Request`] estimates the worst case by pulse superposition.
 //!
-//! Implemented from B. Casper, M. Haycock and R. Mooney, "An accurate and
+//! The pulse analysis is implemented from B. Casper, M. Haycock and R. Mooney, "An accurate and
 //! efficient analysis method for multi-Gb/s chip-to-chip signaling schemes",
 //! IEEE Symposium on VLSI Circuits, 2002.
 //!
@@ -80,18 +80,23 @@
 //!
 //! # Bounds
 //!
-//! A report reads at most [`MAX_PHASES`] phases and [`MAX_CURSORS`] cursors
+//! A pulse report reads at most [`MAX_PHASES`] phases and [`MAX_CURSORS`] cursors
 //! at each. Exceeding either is [`Error::PhaseLimit`] or
 //! [`Error::CursorLimit`], never a truncated result, so a pattern has at
 //! most `MAX_CURSORS` bits. The same input gives the same report.
 
-use std::fmt;
+mod measured;
+pub use measured::{CrossingSpread, MeasuredPhase, MeasuredReport, WaveformRequest};
+
+use std::{fmt, ops::RangeInclusive};
 
 use serde::Serialize;
 
+use crate::link::{MAX_BITS, MAX_SAMPLES};
+
 use Error::Invalid;
 
-/// Most sampling phases in one [`Report`].
+/// Most sampling phases in one pulse or waveform eye report.
 pub const MAX_PHASES: usize = 4096;
 
 /// Most cursors read at one sampling phase, and so the most bits in a
@@ -154,7 +159,7 @@ pub struct Width {
     /// Time from the first to the last open phase of the reported run. Zero
     /// when fewer than two phases are open.
     pub width_s: f64,
-    /// [`Phase::offset_s`] of the first and last open phase of that run.
+    /// Offsets of the first and last open phase of that run.
     /// `None` when no phase is open.
     pub open: Option<(f64, f64)>,
 }
@@ -171,6 +176,8 @@ pub enum Error {
     Invalid(&'static str),
     PhaseLimit,
     CursorLimit,
+    SampleLimit,
+    BitLimit,
 }
 
 impl fmt::Display for Error {
@@ -178,6 +185,8 @@ impl fmt::Display for Error {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
             Self::PhaseLimit => write!(f, "more than {MAX_PHASES} sampling phases"),
+            Self::SampleLimit => write!(f, "more than {MAX_SAMPLES} waveform samples"),
+            Self::BitLimit => write!(f, "more than {MAX_BITS} pattern bits"),
             Self::CursorLimit => {
                 write!(f, "a sampling phase reads more than {MAX_CURSORS} cursors")
             }
@@ -197,17 +206,10 @@ struct Pulse<'a> {
 impl Pulse<'_> {
     /// Linear between samples; zero outside the record.
     fn at(&self, t: f64) -> f64 {
-        let n = self.samples.len();
         if t.is_nan() || t < 0.0 || t > self.t_max {
             return 0.0;
         }
-        let pos = t / self.step_s;
-        let i = pos.floor() as usize;
-        if i + 1 >= n {
-            return self.samples[n - 1];
-        }
-        let fraction = pos - i as f64;
-        self.samples[i] * (1.0 - fraction) + self.samples[i + 1] * fraction
+        interpolate(self.samples, t / self.step_s)
     }
 
     /// Index of the main-cursor sample.
@@ -224,26 +226,6 @@ impl Pulse<'_> {
             .take_while(|&&s| s == peak)
             .count();
         first + run / 2
-    }
-
-    /// Number of sample steps `a` that reach half a unit interval.
-    fn reach(&self, ui_s: f64) -> Result<usize, Error> {
-        let half = ui_s / 2.0;
-        let estimate = (half / self.step_s).ceil();
-        if !estimate.is_finite() || estimate > (MAX_PHASES / 2) as f64 {
-            return Err(Error::PhaseLimit);
-        }
-        let mut a = estimate as usize;
-        while a > 0 && (a - 1) as f64 * self.step_s >= half {
-            a -= 1;
-        }
-        while a as f64 * self.step_s < half {
-            a += 1;
-        }
-        if 2 * a + 1 > MAX_PHASES {
-            return Err(Error::PhaseLimit);
-        }
-        Ok(a)
     }
 
     /// Calls `read` with every cursor index `k` and its value at `phase`.
@@ -282,10 +264,11 @@ impl Request<'_> {
         };
 
         let main = pulse.main_sample();
-        let reach = pulse.reach(self.ui_s)?;
+        let grid = phase_grid(self.ui_s, self.step_s)?;
+        let first = *grid.start();
         let (step, swing) = (pulse.step_s, self.high_v - self.low_v);
-        let mut phases = Vec::with_capacity(2 * reach + 1);
-        for j in -(reach as i64)..=(reach as i64) {
+        let mut phases = Vec::with_capacity(grid.clone().count());
+        for j in grid {
             let time = (main as i64 + j) as f64 * step;
             if !time.is_finite() {
                 return Err(Invalid("the phase window must have finite times"));
@@ -318,45 +301,14 @@ impl Request<'_> {
             });
         }
 
-        let best = phases
-            .iter()
-            .enumerate()
-            .max_by(|(i, a), (j, b)| {
-                a.height_v
-                    .total_cmp(&b.height_v)
-                    .then_with(|| b.offset_s.abs().total_cmp(&a.offset_s.abs()))
-                    .then_with(|| j.cmp(i))
-            })
-            .map_or(0, |(i, _)| i);
+        let (best, width) = opening(&phases, step, self.threshold_v, |p| MeasuredPhase {
+            offset_s: p.offset_s,
+            worst_one_v: p.worst_one_v,
+            worst_zero_v: p.worst_zero_v,
+            height_v: p.height_v,
+        });
 
-        let is_open =
-            |p: &Phase| p.worst_one_v > self.threshold_v && self.threshold_v > p.worst_zero_v;
-        let mut widest: Option<(usize, usize)> = None;
-        let mut start: Option<usize> = None;
-        for (i, p) in phases.iter().enumerate() {
-            if is_open(p) {
-                start.get_or_insert(i);
-            } else if let Some(s) = start.take() {
-                widest = wider(widest, (s, i - 1));
-            }
-        }
-        if let Some(s) = start {
-            widest = wider(widest, (s, phases.len() - 1));
-        }
-        let width = match widest {
-            Some((s, e)) => Width {
-                threshold_v: self.threshold_v,
-                width_s: (e - s) as f64 * step,
-                open: Some((phases[s].offset_s, phases[e].offset_s)),
-            },
-            None => Width {
-                threshold_v: self.threshold_v,
-                width_s: 0.0,
-                open: None,
-            },
-        };
-
-        let best_time = (main as i64 + best as i64 - reach as i64) as f64 * step;
+        let best_time = (main as i64 + best as i64 + first) as f64 * step;
         let mut one_bits = Vec::new();
         let mut zero_bits = Vec::new();
         pulse.cursors(best_time, self.ui_s, |k, p| {
@@ -401,21 +353,13 @@ impl Request<'_> {
         if self.samples.iter().any(|s| !s.is_finite()) {
             return Err(Invalid("pulse samples must be finite"));
         }
-        if !self.step_s.is_finite() || self.step_s <= 0.0 {
-            return Err(Invalid("step_s must be finite and positive"));
-        }
-        if !self.ui_s.is_finite() || self.ui_s <= 0.0 {
-            return Err(Invalid("ui_s must be finite and positive"));
-        }
+        validate_timing(self.ui_s, self.step_s, self.threshold_v)?;
         let swing = self.high_v - self.low_v;
         if !self.low_v.is_finite()
             || !self.high_v.is_finite()
             || !(swing.is_finite() && swing > 0.0)
         {
             return Err(Invalid("expected finite levels with high_v above low_v"));
-        }
-        if !self.threshold_v.is_finite() {
-            return Err(Invalid("threshold_v must be finite"));
         }
         let pulse = Pulse {
             samples: self.samples,
@@ -427,6 +371,96 @@ impl Request<'_> {
         }
         Ok(pulse)
     }
+}
+
+fn validate_timing(ui_s: f64, step_s: f64, threshold_v: f64) -> Result<(), Error> {
+    if !step_s.is_finite() || step_s <= 0.0 {
+        return Err(Invalid("step_s must be finite and positive"));
+    }
+    if !ui_s.is_finite() || ui_s <= 0.0 {
+        return Err(Invalid("ui_s must be finite and positive"));
+    }
+    if !threshold_v.is_finite() {
+        return Err(Invalid("threshold_v must be finite"));
+    }
+    Ok(())
+}
+
+/// Linear interpolation at an in-record position in sample units.
+fn interpolate(samples: &[f64], pos: f64) -> f64 {
+    let i = pos.floor() as usize;
+    if i + 1 >= samples.len() {
+        return samples[samples.len() - 1];
+    }
+    let fraction = pos - i as f64;
+    samples[i] * (1.0 - fraction) + samples[i + 1] * fraction
+}
+
+/// Phase indices on either side of the reference, just reaching half a UI.
+fn phase_grid(ui_s: f64, step_s: f64) -> Result<RangeInclusive<i64>, Error> {
+    let half = ui_s / 2.0;
+    let estimate = (half / step_s).ceil();
+    if !estimate.is_finite() || estimate > (MAX_PHASES / 2) as f64 {
+        return Err(Error::PhaseLimit);
+    }
+    let mut a = estimate as usize;
+    while a > 0 && (a - 1) as f64 * step_s >= half {
+        a -= 1;
+    }
+    while a as f64 * step_s < half {
+        a += 1;
+    }
+    if 2 * a + 1 > MAX_PHASES {
+        return Err(Error::PhaseLimit);
+    }
+    Ok(-(a as i64)..=a as i64)
+}
+
+/// Both analyses rank the same voltage envelopes and measure width on the grid.
+fn opening<T>(
+    phases: &[T],
+    step: f64,
+    threshold_v: f64,
+    levels: impl Fn(&T) -> MeasuredPhase,
+) -> (usize, Width) {
+    let best = phases
+        .iter()
+        .map(&levels)
+        .enumerate()
+        .max_by(|(i, a), (j, b)| {
+            a.height_v
+                .total_cmp(&b.height_v)
+                .then_with(|| b.offset_s.abs().total_cmp(&a.offset_s.abs()))
+                .then_with(|| j.cmp(i))
+        })
+        .map_or(0, |(i, _)| i);
+
+    let mut widest: Option<(usize, usize)> = None;
+    let mut start: Option<usize> = None;
+    for (i, p) in phases.iter().map(&levels).enumerate() {
+        if p.worst_one_v > threshold_v && threshold_v > p.worst_zero_v {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            widest = wider(widest, (s, i - 1));
+        }
+    }
+    if let Some(s) = start {
+        widest = wider(widest, (s, phases.len() - 1));
+    }
+    let width = match widest {
+        Some((s, e)) => Width {
+            threshold_v,
+            width_s: (e - s) as f64 * step,
+            open: Some((levels(&phases[s]).offset_s, levels(&phases[e]).offset_s)),
+        },
+        None => Width {
+            threshold_v,
+            width_s: 0.0,
+            open: None,
+        },
+    };
+
+    (best, width)
 }
 
 /// The longer of two runs of phases, the first on a tie.
