@@ -10,7 +10,10 @@ compares V-T waveform endpoints with the DC levels for each fixture.
 The Rust library now simulates lossless transmission lines with Thévenin
 drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
-values across all nodes. Larger requests return an error.
+values across all nodes. Larger requests return an error. From Rust, a
+buffer's derived coefficients can drive one node of a link for a single
+edge, from the link's DC operating point, with the node solved at each step
+against the incoming waves as the replay above solves a load.
 
 The [buffer module](ibis-si/src/buffer/mod.rs) is the behavioural buffer: it
 solves the pull-up and pull-down switching coefficients of an edge from its
@@ -99,8 +102,10 @@ Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
 external `ngspice` run. Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
-corners, and compare a load that was not used in the derivation with an
-`ngspice` deck of the same buffer. Eye tests compare every sampling phase with
+corners, and compare a load that was not used in the derivation, and a buffer driving
+a mismatched line from its charged DC state, with `ngspice` decks of the same
+buffer. Driven-link tests also check the DC state each end rests at, a matched
+line's delay, and convergence to the lumped load as a short line vanishes. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
 values. Reader tests use synthetic files, and a differential test runs the
 IBIS Open Forum's `ibischk` on all of them and on small edits of
