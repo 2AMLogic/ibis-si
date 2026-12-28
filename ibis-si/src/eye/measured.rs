@@ -119,19 +119,21 @@ impl WaveformRequest<'_> {
             return Err(Invalid("expected a non-empty trace of finite voltages"));
         }
         validate_timing(self.ui_s, self.step_s, self.threshold_v)?;
-        // Work relative to the first sample throughout.
-        let delay = self.alignment_delay_s - self.first_sample_s;
-        let last = (self.samples.len() - 1) as f64 * self.step_s;
-        if !delay.is_finite() || !last.is_finite() {
+        // Use sample coordinates from the start of the trace for coverage,
+        // interpolation and crossing selection.
+        let delay = sample_units(self.alignment_delay_s - self.first_sample_s, self.step_s);
+        let last = (self.samples.len() - 1) as f64;
+        if !delay.is_finite() || !(last * self.step_s).is_finite() {
             return Err(Invalid("waveform timing must be finite"));
         }
         let grid = phase_grid(self.ui_s, self.step_s)?;
-        let reach = *grid.end() as f64 * self.step_s;
-        let boundary = |k: usize| k as f64 * self.ui_s + delay;
-        let centre = |k| boundary(k) + self.ui_s / 2.0;
-        if !(centre(0) - reach).is_finite()
-            || !(centre(self.bits.len().saturating_sub(1)) + reach).is_finite()
-        {
+        let ui = sample_units(self.ui_s, self.step_s);
+        let reach = *grid.end() as f64;
+        let boundary = |k: usize| (k as f64).mul_add(ui, delay);
+        let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
+        let first_phase = centre(0) - reach;
+        let last_phase = centre(self.bits.len().saturating_sub(1)) + reach;
+        if !(first_phase * self.step_s).is_finite() || !(last_phase * self.step_s).is_finite() {
             return Err(Invalid("the phase window must have finite times"));
         }
 
@@ -154,10 +156,10 @@ impl WaveformRequest<'_> {
 
         let mut phases = Vec::with_capacity(grid.clone().count());
         for j in grid {
-            let offset_s = j as f64 * self.step_s;
+            let offset = j as f64;
             let (mut worst_one_v, mut worst_zero_v) = (f64::INFINITY, f64::NEG_INFINITY);
             for k in first_bit..=last_bit {
-                let v = interpolate(self.samples, (centre(k) + offset_s) / self.step_s);
+                let v = interpolate(self.samples, centre(k) + offset);
                 if self.bits[k] {
                     worst_one_v = worst_one_v.min(v);
                 } else {
@@ -169,7 +171,7 @@ impl WaveformRequest<'_> {
                 return Err(Invalid("the waveform eye height overflows"));
             }
             phases.push(MeasuredPhase {
-                offset_s,
+                offset_s: offset * self.step_s,
                 worst_one_v,
                 worst_zero_v,
                 height_v,
@@ -180,7 +182,7 @@ impl WaveformRequest<'_> {
             .filter(|&k| self.bits[k] != self.bits[k - 1])
             .filter_map(|k| {
                 self.first_crossing(centre(k - 1), centre(k), self.bits[k])
-                    .map(|t| t - boundary(k))
+                    .map(|position| (position - boundary(k)) * self.step_s)
             });
         Ok(MeasuredReport {
             first_bit,
@@ -193,24 +195,34 @@ impl WaveformRequest<'_> {
         })
     }
 
+    /// First crossing in a half-open interval of sample positions.
     fn first_crossing(&self, start: f64, end: f64, rising: bool) -> Option<f64> {
-        let first = (start / self.step_s).floor() as usize;
-        let last = ((end / self.step_s).ceil() as usize).min(self.samples.len() - 1);
+        let first = start.floor() as usize;
+        let last = end.ceil() as usize;
         for i in first..last {
-            let Some(edge) = Crossing::between(
-                self.samples[i],
-                self.samples[i + 1],
-                self.threshold_v,
-                i as f64 * self.step_s,
-                self.step_s,
-            ) else {
+            let Some((fraction, edge_rising)) =
+                Crossing::fraction_between(self.samples[i], self.samples[i + 1], self.threshold_v)
+            else {
                 continue;
             };
-            if edge.rising == rising && (start..end).contains(&edge.time_s) {
-                return Some(edge.time_s);
+            let sample = i as f64;
+            if edge_rising == rising && (start - sample..end - sample).contains(&fraction) {
+                return Some(sample + fraction);
             }
         }
         None
+    }
+}
+
+fn sample_units(time_s: f64, step_s: f64) -> f64 {
+    let position = time_s / step_s;
+    let half_step = (position * 2.0).round() / 2.0;
+    // Recover whole and half steps when multiplying them by the step produced
+    // the supplied timestamp. Division can otherwise put them one ULP off.
+    if half_step * step_s == time_s {
+        half_step
+    } else {
+        position
     }
 }
 

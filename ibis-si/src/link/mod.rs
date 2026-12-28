@@ -540,14 +540,12 @@ impl Overshoot {
 }
 
 impl Crossing {
-    /// A strict crossing between consecutive samples, timed from the first.
-    pub(crate) fn between(
+    /// A strict crossing's fraction of a sample interval and whether it rises.
+    pub(crate) fn fraction_between(
         before: f64,
         after: f64,
         threshold_v: f64,
-        start_s: f64,
-        step_s: f64,
-    ) -> Option<Self> {
+    ) -> Option<(f64, bool)> {
         let rising = before < threshold_v && threshold_v < after;
         let falling = after < threshold_v && threshold_v < before;
         if !(rising || falling) {
@@ -559,10 +557,7 @@ impl Crossing {
         } else {
             (threshold_v / 2.0 - before / 2.0) / (after / 2.0 - before / 2.0)
         };
-        Some(Self {
-            time_s: start_s + fraction * step_s,
-            rising,
-        })
+        Some((fraction, rising))
     }
 }
 
@@ -571,13 +566,16 @@ impl Crossings {
         let mut times_s = Vec::new();
         let mut total = 0;
         for (k, pair) in trace.windows(2).enumerate() {
-            let start_s = (k as f64 + 0.5) * step_s;
-            let Some(crossing) = Crossing::between(pair[0], pair[1], threshold_v, start_s, step_s)
+            let Some((fraction, rising)) =
+                Crossing::fraction_between(pair[0], pair[1], threshold_v)
             else {
                 continue;
             };
             if total < MAX_CROSSINGS {
-                times_s.push(crossing);
+                times_s.push(Crossing {
+                    time_s: (k as f64 + 0.5) * step_s + fraction * step_s,
+                    rising,
+                });
             }
             total += 1;
         }

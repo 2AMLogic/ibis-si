@@ -93,6 +93,65 @@ fn fractional_ui_reads_between_recorded_samples() {
 }
 
 #[test]
+fn retains_a_bit_ending_at_the_last_sample_at_either_time_scale() {
+    let bits = [false, false, false, true];
+    // At 3 ps, a UI of six steps rounds slightly above six when divided back.
+    for (step, steps_per_ui) in [(1.0, 2), (10e-12, 2), (1.0, 6), (3e-12, 6)] {
+        let mut samples = vec![0.; bits.len() * steps_per_ui + 1];
+        samples[3 * steps_per_ui + 1..].fill(1.);
+        let r = WaveformRequest {
+            first_sample_s: 0.0,
+            alignment_delay_s: 0.0,
+            step_s: step,
+            ui_s: steps_per_ui as f64 * step,
+            ..request(&samples, &bits)
+        };
+        let eye = r.analyse().unwrap();
+        assert_eq!((eye.first_bit, eye.ones, eye.zeros), (0, 1, 3));
+        assert_eq!(eye.phases.len(), steps_per_ui + 1);
+        assert_eq!(eye.phases.last().unwrap().worst_one_v, 1.0);
+    }
+}
+
+#[test]
+fn a_sample_on_the_threshold_stays_closed_at_either_time_scale() {
+    let mut r = request(&[0., 0., 0.5, 1., 1.], &[false, true]);
+    r.first_sample_s = 0.0;
+    r.alignment_delay_s = 0.0;
+    for step in [1.0, 10e-12] {
+        r.step_s = step;
+        r.ui_s = 2.0 * step;
+        let eye = r.analyse().unwrap();
+        assert_eq!(eye.phases[0].worst_one_v, 0.5);
+        assert_eq!((eye.width.open, eye.width.width_s), (Some((0.0, 0.0)), 0.0));
+    }
+}
+
+#[test]
+fn crossing_window_stays_half_open_at_either_time_scale() {
+    let mut r = request(&[0., 0., 0., 0., 1., 1.], &[false, true]);
+    r.first_sample_s = 0.0;
+    for step in [1.0, 100e-12] {
+        r.step_s = step;
+        r.ui_s = 2.0 * step;
+        r.alignment_delay_s = 0.5 * step;
+        // This rise is at the second bit's centre and belongs outside the window.
+        assert_eq!(r.analyse().unwrap().crossings, None);
+
+        // The first bit's centre is the included end of the same window.
+        let left = WaveformRequest {
+            samples: &[0., 0., 1., 1., 1., 1.],
+            ..r
+        };
+        let edge = left.analyse().unwrap().crossings.unwrap();
+        assert_eq!(
+            (edge.count, edge.earliest_s, edge.latest_s),
+            (1, -step, -step)
+        );
+    }
+}
+
+#[test]
 fn crossing_spread_counts_one_directional_crossing_per_transition() {
     let mut samples = [0.; 25];
     // A wrong-direction fall at 4.5, a rise at 5.5, then a fall and
