@@ -165,12 +165,7 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 file.metadata.push(section);
             }
             "component" => {
-                section.require_argument(diagnostics);
-                if let Err(reason) =
-                    within_limit(argument, NAME_LENGTH, "name exceeds 40 characters")
-                {
-                    diagnostics.push(error(reason));
-                }
+                section.require_name(diagnostics);
                 let mut component = Component {
                     line,
                     name: argument,
@@ -198,12 +193,7 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 let component = &mut file.components[index];
                 let result = match name.as_str() {
                     "manufacturer" => {
-                        section.require_argument(diagnostics);
-                        if let Err(reason) =
-                            within_limit(argument, NAME_LENGTH, "name exceeds 40 characters")
-                        {
-                            diagnostics.push(error(reason));
-                        }
+                        section.require_name(diagnostics);
                         section.reject_rows(diagnostics);
                         assign(&mut component.manufacturer, argument)
                     }
@@ -237,12 +227,7 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 file.model_selectors.push(section.selector(diagnostics));
             }
             "model" => {
-                section.require_argument(diagnostics);
-                if let Err(reason) =
-                    within_limit(argument, NAME_LENGTH, "name exceeds 40 characters")
-                {
-                    diagnostics.push(error(reason));
-                }
+                section.require_name(diagnostics);
                 let mut model = ModelSection {
                     line,
                     name: argument,
@@ -356,11 +341,7 @@ impl<'a> Section<'a> {
     }
 
     fn selector(&self, diagnostics: &mut Diagnostics<'a>) -> ModelSelector<'a> {
-        self.require_argument(diagnostics);
-        if let Err(reason) = within_limit(self.argument, NAME_LENGTH, "name exceeds 40 characters")
-        {
-            diagnostics.push(Diagnostic::error(self.line, self.keyword, reason));
-        }
+        self.require_name(diagnostics);
         self.require_rows(diagnostics);
         let mut entries = Vec::new();
         for row in &self.rows {
@@ -404,6 +385,14 @@ impl<'a> Section<'a> {
                 self.keyword,
                 "missing keyword argument",
             ));
+        }
+    }
+
+    fn require_name(&self, diagnostics: &mut Diagnostics<'a>) {
+        self.require_argument(diagnostics);
+        if let Err(reason) = within_limit(self.argument, NAME_LENGTH, "name exceeds 40 characters")
+        {
+            diagnostics.push(Diagnostic::error(self.line, self.keyword, reason));
         }
     }
 
