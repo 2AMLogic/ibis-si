@@ -24,14 +24,16 @@ fn scratch(name: &str, input: &str) -> Output {
 
 #[test]
 fn deterministic_report_and_exit_status() {
-    // Fixture, exit status, line of the first component, diagnostics, findings.
-    for (name, status, line, count, findings) in [
-        ("board", 0, 8, 0, 0),
-        ("linear", 0, 5, 0, 0),
-        ("tables", 0, 5, 0, 0),
-        ("non-monotonic", 1, 5, 0, 2),
-        ("vendor-extension", 1, 5, 4, 3),
-        ("broken", 1, 4, 7, 0),
+    // Fixture, exit status, line of the first component, diagnostics,
+    // findings, violations.
+    for (name, status, line, count, findings, violations) in [
+        ("board", 0, 8, 0, 0, 0),
+        ("linear", 0, 5, 0, 0, 0),
+        ("tables", 0, 5, 0, 0, 0),
+        ("non-monotonic", 1, 5, 0, 2, 0),
+        ("vendor-extension", 1, 5, 4, 3, 0),
+        // [Ramp] on its Output model.
+        ("broken", 1, 4, 7, 0, 1),
     ] {
         let path = Path::new("tests/fixtures").join(format!("{name}.ibs"));
         let first = inspect(&path);
@@ -43,6 +45,7 @@ fn deterministic_report_and_exit_status() {
         assert_eq!(report["components"]["items"][0]["line"], line, "{name}");
         assert_eq!(report["diagnostics"]["total"], count, "{name}");
         assert_eq!(report["check"]["findings"]["total"], findings, "{name}");
+        assert_eq!(report["violations"]["total"], violations, "{name}");
     }
 }
 
@@ -71,6 +74,195 @@ fn a_finding_names_its_line_and_skips_do_not_fail_the_file() {
             "subject": {"table": "pullup"}, "reason": "column_not_available"
         })
     );
+}
+
+/// `linear.ibs` with each `(from, to)` edit applied.
+fn edited(edits: &[(&str, &str)]) -> String {
+    let mut text = include_str!("fixtures/linear.ibs").to_owned();
+    for (from, to) in edits {
+        assert!(text.contains(from), "{from:?} is not in linear.ibs");
+        text = text.replacen(from, to, 1);
+    }
+    text
+}
+
+/// The one-based line of `linear.ibs` that starts with `start`.
+fn line_of(text: &str, start: &str) -> usize {
+    text.lines()
+        .position(|line| line.starts_with(start))
+        .unwrap()
+        + 1
+}
+
+const RAMP: &str = "[Ramp]\n| variable  typ    min  max\ndV/dt_r     2.0/1n  NA   NA\n\
+                    dV/dt_f     2.0/1n  NA   NA\nR_load = 50\n";
+const PACKAGE: &str = "[Package]\nR_pkg 1m NA NA\nL_pkg 1n NA NA\nC_pkg 1p NA NA\n";
+
+/// The `(line, kind, item, owner)` of each violation of `text`, and whether
+/// `inspect` fails on them alone.
+fn violations(name: &str, text: &str) -> Vec<(u64, String, String, Option<String>)> {
+    let output = scratch(name, text);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["diagnostics"]["total"], 0, "{name}");
+    assert_eq!(report["check"]["findings"]["total"], 0, "{name}");
+    let items = report["violations"]["items"].as_array().unwrap();
+    let status = i32::from(!items.is_empty());
+    assert_eq!(output.status.code(), Some(status), "{name}");
+    assert_eq!(report["ok"], status == 0, "{name}");
+    items
+        .iter()
+        .map(|item| {
+            let text = |key: &str| item[key].as_str().map(str::to_owned);
+            (
+                item["line"].as_u64().unwrap(),
+                text("kind").unwrap(),
+                text("item").unwrap(),
+                text("owner"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn each_missing_item_names_the_line_that_should_hold_it() {
+    let component = Some(("[Component]", "Driver"));
+    let model = Some(("[Model]", "Linear"));
+    for (item, edit, owner) in [
+        ("[File Name]", "[File Name] linear.ibs\n", None),
+        ("[File Rev]", "[File Rev] 1.0\n", None),
+        ("[Manufacturer]", "[Manufacturer] Example Lab\n", component),
+        ("[Package]", PACKAGE, component),
+        ("R_pkg", "R_pkg 1m NA NA\n", component),
+        ("L_pkg", "L_pkg 1n NA NA\n", component),
+        ("C_pkg", "C_pkg 1p NA NA\n", component),
+        (
+            "[Pin]",
+            "[Pin] signal_name model_name\nA OUT Linear\n",
+            component,
+        ),
+        ("Model_type", "Model_type I/O\n", model),
+        ("C_comp", "C_comp 1p NA NA\n", model),
+        ("[Ramp]", RAMP, model),
+    ] {
+        let text = edited(&[(edit, "")]);
+        let line = owner.map_or(1, |(keyword, _)| line_of(&text, keyword));
+        let expected = (
+            line as u64,
+            "missing".to_owned(),
+            item.to_owned(),
+            owner.map(|(_, name)| name.to_owned()),
+        );
+        assert_eq!(violations("missing", &text), [expected], "{item}");
+    }
+}
+
+#[test]
+fn an_unknown_model_names_its_row_and_model_names_match_by_case() {
+    for model in ["Nope", "linear"] {
+        let text = edited(&[("A OUT Linear", &format!("A OUT {model}"))]);
+        let expected = (
+            line_of(&text, "A OUT") as u64,
+            "unknown_model".to_owned(),
+            model.to_owned(),
+            Some("Driver".to_owned()),
+        );
+        assert_eq!(violations("pin", &text), [expected]);
+    }
+    let text = edited(&[
+        ("A OUT Linear", "A OUT Pick"),
+        (
+            "[Model] Linear",
+            "[Model Selector] Pick\nLinear Known\nNope Unknown\n[Model] Linear",
+        ),
+    ]);
+    let expected = (
+        line_of(&text, "Nope") as u64,
+        "unknown_model".to_owned(),
+        "Nope".to_owned(),
+        Some("Pick".to_owned()),
+    );
+    assert_eq!(violations("selector", &text), [expected]);
+}
+
+#[test]
+fn reserved_pins_and_a_split_c_comp_are_accepted() {
+    let rows = "A OUT Linear\nB VDD POWER\nC VDD power\nD VSS Gnd\nE NC nc\n\
+                F X CircuitCall\n";
+    let text = edited(&[("A OUT Linear\n", rows)]);
+    assert_eq!(violations("reserved", &text), []);
+    for split in ["pullup", "pulldown", "power_clamp", "gnd_clamp"] {
+        let text = edited(&[("C_comp 1p", &format!("C_comp_{split} 1p"))]);
+        assert_eq!(violations("split", &text), [], "{split}");
+    }
+}
+
+#[test]
+fn a_ramp_is_required_of_output_capable_model_types_only() {
+    let types = [
+        ("Input", false),
+        ("Input_ECL", false),
+        ("Input_diff", false),
+        ("Terminator", false),
+        ("Series", false),
+        ("Series_switch", false),
+        ("Output", true),
+        ("I/O", true),
+        ("3-state", true),
+        ("Open_drain", true),
+        ("I/O_open_drain", true),
+        ("Open_sink", true),
+        ("I/O_open_sink", true),
+        ("Open_source", true),
+        ("I/O_open_source", true),
+        ("Output_ECL", true),
+        ("I/O_ECL", true),
+        ("3-state_ECL", true),
+        ("Output_diff", true),
+        ("I/O_diff", true),
+        ("3-state_diff", true),
+    ];
+    for (kind, required) in types {
+        let text = edited(&[
+            (RAMP, ""),
+            ("Model_type I/O", &format!("Model_type {kind}")),
+        ]);
+        let file = parse(text.as_bytes()).unwrap();
+        let items: Vec<_> = file.violations.iter().map(|v| v.item).collect();
+        let expected: &[&str] = if required { &["[Ramp]"] } else { &[] };
+        assert_eq!(items, expected, "{kind}");
+    }
+}
+
+#[test]
+fn a_malformed_item_is_an_error_and_not_also_missing() {
+    let text = edited(&[
+        ("R_pkg 1m", "R_pkg NA"),
+        ("Model_type I/O", "Model_type Foo"),
+        ("C_comp 1p", "C_comp NA"),
+        ("dV/dt_f     2.0/1n  NA   NA\n", ""),
+    ]);
+    let error = parse(text.as_bytes()).unwrap_err();
+    assert_eq!(error.partial.violations, []);
+    let text = edited(&[("signal_name model_name", "signal model")]);
+    assert_eq!(parse(text.as_bytes()).unwrap_err().partial.violations, []);
+}
+
+#[test]
+fn violations_are_capped_with_a_total() {
+    let mut text = edited(&[("A OUT Linear\n", "")]);
+    let rows: String = (0..MAX_ITEMS + 3)
+        .map(|i| format!("{i} S Nope\n"))
+        .collect();
+    text = text.replace(
+        "[Pin] signal_name model_name\n",
+        &format!("[Pin] signal_name model_name\n{rows}"),
+    );
+    let output = scratch("many", &text);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let list = &report["violations"];
+    assert_eq!(list["total"], MAX_ITEMS + 3);
+    assert_eq!(list["limit"], MAX_ITEMS);
+    assert_eq!(list["items"].as_array().unwrap().len(), MAX_ITEMS);
 }
 
 #[test]

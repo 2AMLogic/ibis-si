@@ -1,4 +1,4 @@
-//! Differential comparison of the structural reader with the IBIS Open Forum's
+//! Differential comparison of the reader and checker with the IBIS Open Forum's
 //! ibischk, run as an external black-box program. `IBISCHK` names the program;
 //! `docs/ibischk.md` lists the intended disagreements.
 
@@ -770,6 +770,33 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "file-rev-missing",
+        &[("[File Rev] 1.0\n", "")],
+    ),
+    (
+        "package-missing",
+        &[("[Package]\nR_pkg 1m NA NA\nL_pkg 1n NA NA\nC_pkg 1p NA NA\n", "")],
+    ),
+    (
+        "pin-model-case",
+        &[("A OUT Linear", "A OUT linear")],
+    ),
+    (
+        "pin-model-reserved",
+        &[("A OUT Linear\n", "A OUT Linear\nB VDD power\nC NC NC\nD GND Gnd\nE CC CIRCUITCALL\n")],
+    ),
+    (
+        "c-comp-one-split",
+        &[("C_comp 1p NA NA", "C_comp_pullup 1p NA NA")],
+    ),
+    (
+        "ramp-missing-input",
+        &[
+            ("Model_type I/O", "Model_type Input"),
+            ("[Ramp]\n| variable  typ    min  max\ndV/dt_r     2.0/1n  NA   NA\ndV/dt_f     2.0/1n  NA   NA\nR_load = 50\n", ""),
+        ],
+    ),
+    (
         "ramp-argument",
         &[("[Ramp]\n", "[Ramp] stuff\n")],
     ),
@@ -936,21 +963,30 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-fn reader(bytes: &[u8]) -> Outcome {
-    match parse(bytes) {
-        Ok(_) => Outcome {
-            accepted: true,
-            line: None,
-        },
-        Err(error) => Outcome {
-            accepted: false,
-            line: error
+/// The verdict of `inspect`: the reader's first error, or else the first
+/// line among its violations and the checker's findings. A reader error wins
+/// because it stops the file from being read at all.
+fn ours(bytes: &[u8]) -> Outcome {
+    let (error, file) = match parse(bytes) {
+        Ok(file) => (None, file),
+        Err(error) => {
+            let line = error
                 .partial
                 .diagnostics
                 .iter()
                 .find(|d| d.severity == Severity::Error)
-                .map(|d| d.line),
-        },
+                .map(|d| d.line);
+            (line, *error.partial)
+        }
+    };
+    let line = error.or_else(|| {
+        let violation = file.violations.first().map(|v| v.line);
+        let finding = file.check().findings.items.first().map(|f| f.line);
+        violation.into_iter().chain(finding).min()
+    });
+    Outcome {
+        accepted: line.is_none(),
+        line,
     }
 }
 
@@ -1022,11 +1058,11 @@ fn listed() -> Vec<(String, String, String, String)> {
 }
 
 #[test]
-fn reader_agrees_with_ibischk_except_as_listed() {
+fn inspect_agrees_with_ibischk_except_as_listed() {
     let Some(program) = std::env::var_os("IBISCHK") else {
         writeln!(
             io::stderr().lock(),
-            "SKIP reader_agrees_with_ibischk_except_as_listed (IBISCHK unset; set it to the ibischk program, see docs/ibischk.md)"
+            "SKIP inspect_agrees_with_ibischk_except_as_listed (IBISCHK unset; set it to the ibischk program, see docs/ibischk.md)"
         )
         .unwrap();
         return;
@@ -1041,7 +1077,7 @@ fn reader_agrees_with_ibischk_except_as_listed() {
     for case in &cases {
         let (version, reference) = ibischk(&program, &case.path);
         banner = version;
-        let ours = reader(&case.bytes);
+        let ours = ours(&case.bytes);
         if ours.agrees_with(reference) {
             if ours.accepted {
                 both_accept += 1;

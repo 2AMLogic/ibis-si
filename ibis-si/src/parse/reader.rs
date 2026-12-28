@@ -3,6 +3,7 @@
 //! tables).
 
 use super::lexer::{number, optional, optional_number};
+use super::require::{self, Stated, C_COMP, PACKAGE};
 use super::{
     Component, Corners, Diagnostic, FixtureSection, IbisFile, IvRow, IvSection, Located,
     ModelSection, ModelSelector, Package, Pin, RampSection, Row, Section, Selection, Severity,
@@ -117,6 +118,9 @@ fn retained<'a>(section: &Section<'a>) -> Diagnostic<'a> {
 
 pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     let mut owner = Owner::File;
+    // What each entry of `file.components` and `file.models` states.
+    let mut components: Vec<Stated> = Vec::new();
+    let mut models: Vec<Stated> = Vec::new();
     let diagnostics = &mut file.diagnostics;
     let mut sections = sections
         .into_iter()
@@ -184,6 +188,7 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 });
                 owner = Owner::Component(file.components.len());
                 file.components.push(component);
+                components.push(Stated::new());
             }
             "manufacturer" | "package" | "pin" => {
                 let Owner::Component(index) = owner else {
@@ -191,6 +196,15 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     continue;
                 };
                 let component = &mut file.components[index];
+                let stated = &mut components[index];
+                stated.insert(match name.as_str() {
+                    "manufacturer" => "[Manufacturer]",
+                    "package" => "[Package]",
+                    _ => "[Pin]",
+                });
+                if name == "package" {
+                    stated.extend(PACKAGE.into_iter().filter(|p| given(&section, p)));
+                }
                 let result = match name.as_str() {
                     "manufacturer" => {
                         section.require_name(diagnostics);
@@ -234,6 +248,14 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     ..ModelSection::default()
                 };
                 section.parameters(diagnostics, |p| model.set(p));
+                let mut stated = Stated::new();
+                if given(&section, "Model_type") {
+                    stated.insert("Model_type");
+                }
+                if C_COMP.iter().any(|name| given(&section, name)) {
+                    stated.insert("C_comp");
+                }
+                models.push(stated);
                 owner = Owner::Model(file.models.len());
                 file.models.push(model);
             }
@@ -290,6 +312,9 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     }
                     continue;
                 }
+                if name == "ramp" {
+                    models[index].insert("[Ramp]");
+                }
                 match name.as_str() {
                     "ramp" if model.ramp.is_some() => {
                         let message = format!("duplicate [{keyword}]");
@@ -324,6 +349,7 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
             }
         }
     }
+    file.violations = require::violations(file, &components, &models);
 }
 
 impl<'a> Section<'a> {
