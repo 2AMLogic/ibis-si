@@ -45,11 +45,43 @@ on the derivation grid. Other replay grids and undetermined intervals affect
 that agreement. Derivation accepts up to 1,000,000 input rows across the
 waveforms it uses, and replay produces up to 1,000,000 samples.
 
-The [eye module](ibis-si/src/eye/mod.rs) computes the worst-case eye of a
-two-level link from one pulse response by peak-distortion analysis: height
-and main cursor at every sampling phase, width at a threshold, and the two
-bit patterns behind the worst case. A report holds at most 4,096 phases and
-10,000 cursors per phase. Larger requests return an error.
+## Measure an eye opening
+
+Use `eye::WaveformRequest` to measure the opening exercised by a particular
+bit pattern, including driver and receiver clamp behaviour. Supply the bits,
+UI, absolute slicer threshold and a uniformly sampled receiver voltage. For a
+link waveform, read the receiver's die trace when present, otherwise its pin
+trace, and set `first_sample_s` to half the simulation step. Bit `k` launches
+at `k * ui_s`. Offset zero samples it half a UI after its launch plus the
+chosen receiver alignment delay.
+
+The [waveform eye](ibis-si/src/eye/measured.rs) discards the requested startup
+bits and any bit whose full phase window extends beyond the record. At every
+phase it reports the lowest one, highest zero and their signed difference.
+It also reports the spread of threshold crossing times relative to the
+aligned boundaries. It accepts up to 1,000,000 bits and 1,000,000 samples.
+
+Use [`eye::Request`](ibis-si/src/eye/mod.rs) to estimate the worst case over
+all bit patterns when shifted copies of one pulse response superpose
+linearly. It also reports the main cursor and the two worst-case bit
+patterns, with up to 10,000 cursors per phase. Both analyses measure width
+over the widest consecutive run of open phases at the slicer threshold,
+and reject grids over 4,096 phases. Statistical BER and jitter models are
+tracked in [issue 46](https://github.com/2AMLogic/ibis-si/issues/46).
+
+In the regression below, a push-pull IBIS output drives 64 PRBS7 bits
+(seed 1, 1.6 ns/UI) through a 90 Ω line into a packaged receiver. Its
+peak clamp current is 9.899 mA. Both analyses use the receiver die voltage,
+the midpoint of the DC levels as the slicer threshold, and the isolated
+pulse's peak as the phase reference. The pattern eye skips eight startup
+bits. Run `cargo test --test buffer clamped_receiver_pattern_eye` to
+reproduce the comparison.
+
+| Receiver eye | Best height (V) | Width (ns) |
+| --- | ---: | ---: |
+| Measured pattern | 1.643187 | 1.000 |
+| Isolated-pulse estimate | 2.744553 | 1.480 |
+| Measured minus estimate | −1.101366 | −0.480 |
 
 ## Inspect an IBIS file
 
