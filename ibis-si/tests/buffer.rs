@@ -1,5 +1,5 @@
-//! Behavioural buffer against closed-form coefficients, its own fixtures and
-//! an `ngspice` deck.
+//! Behavioural buffer against closed-form coefficients, its own fixtures,
+//! an `ngspice` deck and a transmission line.
 //!
 //! The synthetic buffer has linear tables, so its current into the output
 //! tables is `a(t) - b(t) · v`. Each source waveform is the C² smoothstep
@@ -9,6 +9,7 @@
 
 use ibis_si::buffer::{derive, drive, Coefficients, Error, Load, Method, Missing, MAX_SAMPLES};
 use ibis_si::check::{check_model, Edge, TableKind};
+use ibis_si::link::{Driver, Error as LinkError, Line, Netlist, Node, Waveform as LinkWaveform};
 use ibis_si::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
 use std::{
     io::{self, Write},
@@ -1057,8 +1058,431 @@ fn replay_refuses_what_it_cannot_solve() {
     );
 }
 
+// The buffer on a link. The link reports each interval's midpoint voltage,
+// at `(k + 1/2) · step_s` into the run: the time at which `drive` reads the
+// coefficients and tables for its sample `k + 1`, whose midpoint voltage is
+// the mean of its two endpoints.
+
+fn node(name: &str) -> Node {
+    Node {
+        name: name.into(),
+        ..Node::default()
+    }
+}
+
+/// A link of `tx` and `rx` on one 50 ohm line of `delay_s`.
+fn link_net(step: f64, samples: usize, delay_s: f64, rx: Node) -> Netlist {
+    Netlist {
+        step_s: step,
+        samples,
+        nodes: vec![node("tx"), rx],
+        lines: vec![Line {
+            from: "tx".into(),
+            to: "rx".into(),
+            z_ohm: 50.0,
+            delay_s,
+        }],
+    }
+}
+
+fn driven(
+    net: &Netlist,
+    model: &Model,
+    k: &Coefficients,
+    start_s: f64,
+) -> Result<LinkWaveform, LinkError> {
+    net.drive(Driver {
+        node: "tx",
+        model,
+        coefficients: k,
+        start_s,
+    })
+}
+
+/// The voltage at each step's midpoint, which is what the link reports.
+fn midpoints(volts: &[f64]) -> Vec<f64> {
+    volts.windows(2).map(|w| w[0].midpoint(w[1])).collect()
+}
+
+/// The largest distance between two traces.
+fn gap(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+}
+
+/// The push-pull buffer's DC level when its start state drives a load of
+/// `g` siemens to ground: `Ku · (v − vcc) / R_UP + Kd · v / R_DOWN + g · v = 0`.
+fn dc_level(k: &Coefficients, corner: Corner, g: f64) -> f64 {
+    let (ku, kd) = k.start_state();
+    (ku * vcc(corner) / R_UP) / (ku / R_UP + kd / R_DOWN + g)
+}
+
 #[test]
-fn ngspice_agrees_on_a_load_never_used_in_the_derivation() {
+fn driven_node_is_the_lumped_replay_into_the_same_load() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    // The buffer and its load alone: a link of one node, with 75 ohms to
+    // ground, and the same with 1 pF beside the die capacitance.
+    for (r_ohm, c_f) in [(75.0, None), (75.0, Some(1e-12))] {
+        let net = Netlist {
+            step_s: STEP,
+            samples: (END / STEP) as usize,
+            nodes: vec![Node {
+                r_ohm: Some(r_ohm),
+                c_f,
+                ..node("tx")
+            }],
+            lines: vec![],
+        };
+        let load = Load {
+            volts: 0.0,
+            r_ohm,
+            c_f,
+        };
+        for edge in [Edge::Rising, Edge::Falling] {
+            for corner in Corner::ALL {
+                let k = derive(&model, corner, edge).unwrap();
+                let wave = driven(&net, &model, &k, 0.0).unwrap();
+                let replay = drive(&model, &k, load, STEP, net.samples + 1).unwrap();
+                let error = gap(&wave.volts["tx"], &midpoints(&replay.volts));
+                assert!(error < 1e-6, "{edge:?} {corner:?} {c_f:?}: {error:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn driven_link_rests_until_the_edge_reaches_each_end() {
+    // An open receiver on a line the buffer mismatches draws no DC current,
+    // so the link rests at the start state's open-circuit level: ground for
+    // a rising edge, the supply for a falling one.
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let (delay, start, samples) = (1e-9, 2e-9, 1200);
+    let net = link_net(STEP, samples, delay, node("rx"));
+    // The trace begins at `start`; the coefficients first move when B's
+    // waveform does, 0.8 ns in, and that wave lands at the receiver a delay later.
+    let (begins, moves, lands) = (
+        (start / STEP) as usize,
+        ((start + B.t0) / STEP) as usize,
+        ((start + B.t0 + delay) / STEP) as usize,
+    );
+    for edge in [Edge::Rising, Edge::Falling] {
+        for corner in Corner::ALL {
+            let k = derive(&model, corner, edge).unwrap();
+            let wave = driven(&net, &model, &k, start).unwrap();
+            let (tx, rx) = (&wave.volts["tx"], &wave.volts["rx"]);
+            let dc = match edge {
+                Edge::Rising => 0.0,
+                Edge::Falling => vcc(corner),
+            };
+            assert!(tx[..begins].iter().all(|&v| v == dc), "{edge:?} {corner:?}");
+            assert!(tx[..moves].iter().all(|&v| (v - dc).abs() < 1e-12));
+            assert!(rx[..lands].iter().all(|&v| (v - dc).abs() < 1e-9));
+            assert!((tx[samples - 1] - dc).abs() > 0.5);
+            assert!((rx[samples - 1] - dc).abs() > 0.5);
+            // Beginning at `start` only shifts the whole run in time.
+            let plain = driven(&net, &model, &k, 0.0).unwrap();
+            for name in ["tx", "rx"] {
+                let error = gap(&wave.volts[name][begins..], &plain.volts[name]);
+                assert!(error < 1e-9, "{edge:?} {corner:?} {name}: {error:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn matched_line_delays_the_edge_and_reflects_nothing() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    // The line is a short at DC, so the transmitter starts at its level into
+    // 50 ohms, with the line carrying that current, and then sees 50 ohms to
+    // ground for every change: the same as a 50 ohm resistor alone.
+    let (delay, samples) = (1e-9, 5 * 200);
+    let steps = (delay / STEP) as usize;
+    let net = link_net(
+        STEP,
+        samples,
+        delay,
+        Node {
+            r_ohm: Some(50.0),
+            ..node("rx")
+        },
+    );
+    let alone = Netlist {
+        step_s: STEP,
+        samples,
+        nodes: vec![Node {
+            r_ohm: Some(50.0),
+            ..node("tx")
+        }],
+        lines: vec![],
+    };
+    for edge in [Edge::Rising, Edge::Falling] {
+        let k = derive(&model, Corner::Typ, edge).unwrap();
+        let wave = driven(&net, &model, &k, 0.0).unwrap();
+        let (tx, rx) = (&wave.volts["tx"], &wave.volts["rx"]);
+        let dc = dc_level(&k, Corner::Typ, 1.0 / 50.0);
+        assert!((rx[0] - dc).abs() < 1e-9);
+        assert!(rx[..steps].iter().all(|&v| (v - dc).abs() < 1e-9));
+        // The receiver's change is the transmitter's, one delay later.
+        for i in steps..samples {
+            assert!((rx[i] - tx[i - steps]).abs() < 1e-6, "{edge:?} sample {i}");
+        }
+        // Through 2.5 round trips the transmitter sees nothing return.
+        let lone = driven(&alone, &model, &k, 0.0).unwrap();
+        let error = gap(tx, &lone.volts["tx"]);
+        assert!(error < 1e-6, "{edge:?}: {error:e}");
+    }
+}
+
+#[test]
+fn short_mismatched_line_converges_to_the_lumped_load() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let k = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    // 150 ohms on a 50 ohm line: the transmitter sees the line's impedance
+    // until each reflection returns, so it lags the lumped load by a time of
+    // the order of the delay. The step follows the delay down.
+    let mut errors = Vec::new();
+    for delay in [4e-12, 2e-12, 1e-12, 0.5e-12] {
+        let net = link_net(
+            delay,
+            (END / delay) as usize,
+            delay,
+            Node {
+                r_ohm: Some(150.0),
+                ..node("rx")
+            },
+        );
+        let wave = driven(&net, &model, &k, 0.0).unwrap();
+        let replay = drive(
+            &model,
+            &k,
+            Load {
+                volts: 0.0,
+                r_ohm: 150.0,
+                c_f: None,
+            },
+            delay,
+            net.samples + 1,
+        )
+        .unwrap();
+        let lumped = midpoints(&replay.volts);
+        // The receiver shows the lumped voltage one delay later.
+        errors.push((
+            gap(&wave.volts["tx"], &lumped),
+            gap(&wave.volts["rx"][1..], &lumped[..net.samples - 1]),
+        ));
+    }
+    for pair in errors.windows(2) {
+        assert!(pair[0].0 > pair[1].0 && pair[0].1 > pair[1].1, "{errors:?}");
+    }
+    // 7.5e-4 V and 3.3e-4 V measured at the half-picosecond delay.
+    assert!(errors[3].0 <= 1e-3 && errors[3].1 <= 1e-3, "{errors:?}");
+}
+
+#[test]
+fn driven_links_start_from_their_dc_operating_point() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let k = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    // Two lines in series are one line of twice the delay, whichever way the
+    // netlist lists the nodes and lines, and every node rests at the level
+    // of the 150 ohm load, each line carrying its current.
+    let (samples, delay) = (1000, 1e-9);
+    let load = || Node {
+        r_ohm: Some(150.0),
+        ..node("rx")
+    };
+    let segment = |from: &str, to: &str| Line {
+        from: from.into(),
+        to: to.into(),
+        z_ohm: 50.0,
+        delay_s: delay,
+    };
+    let single = driven(
+        &link_net(STEP, samples, 2.0 * delay, load()),
+        &model,
+        &k,
+        0.0,
+    )
+    .unwrap();
+    for reversed in [false, true] {
+        let (mut names, mut lines) = (
+            vec![node("tx"), node("tap"), load()],
+            vec![segment("tx", "tap"), segment("tap", "rx")],
+        );
+        if reversed {
+            names.swap(0, 2);
+            lines.swap(0, 1);
+        }
+        let cascade = Netlist {
+            step_s: STEP,
+            samples,
+            nodes: names,
+            lines,
+        };
+        let wave = driven(&cascade, &model, &k, 0.0).unwrap();
+        let dc = dc_level(&k, Corner::Typ, 1.0 / 150.0);
+        assert!((wave.volts["rx"][0] - dc).abs() < 1e-9);
+        assert!((wave.volts["tap"][0] - dc).abs() < 1e-9);
+        for name in ["tx", "rx"] {
+            let error = gap(&wave.volts[name], &single.volts[name]);
+            assert!(error < 1e-9, "{name}: {error:e}");
+        }
+    }
+    // An inductor at the receiver is a short at DC: it takes the buffer's
+    // current, every node starts at zero, and the link rests there.
+    let net = link_net(
+        STEP,
+        samples,
+        delay,
+        Node {
+            l_h: Some(50e-9),
+            ..node("rx")
+        },
+    );
+    let wave = driven(&net, &model, &k, 0.0).unwrap();
+    for name in ["tx", "rx"] {
+        assert!(
+            wave.volts[name][..80].iter().all(|&v| v.abs() < 1e-9),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn driven_links_refuse_what_they_cannot_solve() {
+    let kind = Kind::PushPull;
+    let mut model = kind.model(&[A], STEP);
+    // A pull-up that stops 2.0 V above ground at the pad: the fixture's edge
+    // to 1.8 V still derives, but the open-circuit high state does not.
+    model.pullup = Some(
+        [1.3, 1.8, 3.6, 7.2]
+            .iter()
+            .map(|&v| IvPoint {
+                voltage: v,
+                current: Corners::uniform(-v / R_UP),
+            })
+            .collect(),
+    );
+    let (step, samples) = (1e-11, 400);
+    let net = link_net(step, samples, 1e-9, node("rx"));
+    // Rising into the open line, the pad climbs past 2.0 V once the first
+    // reflection returns: the sample is named with its midpoint time.
+    let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    match driven(&net, &model, &k, 0.0) {
+        Err(LinkError::NoSolution { sample, time_s }) => {
+            assert_eq!(time_s, (sample as f64 + 0.5) * step);
+            assert!((200..samples).contains(&sample), "{sample}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The falling edge starts in that high state.
+    let k = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    assert!(matches!(
+        driven(&net, &model, &k, 0.0),
+        Err(LinkError::NoOperatingPoint)
+    ));
+
+    let full = kind.model(&[A, B], STEP);
+    let k = derive(&full, Corner::Typ, Edge::Rising).unwrap();
+    let mut uncompensated = full.clone();
+    uncompensated.c_comp = None;
+    let reject = |net: Netlist, model: &Model, name: &str, start_s: f64, expected: &str| {
+        let error = net
+            .drive(Driver {
+                node: name,
+                model,
+                coefficients: &k,
+                start_s,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    };
+    reject(
+        link_net(STEP, 10, 1e-9, node("rx")),
+        &full,
+        "pad",
+        0.0,
+        "unknown driver node",
+    );
+    for start_s in [-1.0, f64::NAN] {
+        reject(
+            link_net(STEP, 10, 1e-9, node("rx")),
+            &full,
+            "tx",
+            start_s,
+            "start_s must be finite",
+        );
+    }
+    reject(
+        link_net(
+            STEP,
+            10,
+            1e-9,
+            Node {
+                r_ohm: Some(0.0),
+                ..node("rx")
+            },
+        ),
+        &full,
+        "rx",
+        0.0,
+        "short or an ideal source",
+    );
+    let mut ideal = link_net(STEP, 10, 1e-9, node("rx"));
+    ideal.nodes[1].source = Some(ibis_si::link::Source {
+        volts: 1.0,
+        r_ohm: 0.0,
+        start: 0,
+        stop: None,
+    });
+    reject(ideal, &full, "rx", 0.0, "short or an ideal source");
+    reject(
+        link_net(STEP, 10, 1e-9, node("rx")),
+        &uncompensated,
+        "tx",
+        0.0,
+        "die capacitance is NA or absent",
+    );
+    // An inductor here and a short there are two shorts at DC, and the
+    // current between them would be undetermined.
+    let mut clamped = link_net(
+        STEP,
+        10,
+        1e-9,
+        Node {
+            r_ohm: Some(0.0),
+            ..node("rx")
+        },
+    );
+    clamped.nodes[0].l_h = Some(50e-9);
+    reject(
+        clamped,
+        &full,
+        "tx",
+        0.0,
+        "at most one short, ideal source or inductor",
+    );
+    // Without a buffer a lone node is still not a link.
+    let lone = Netlist {
+        step_s: STEP,
+        samples: 10,
+        nodes: vec![node("tx")],
+        lines: vec![],
+    };
+    assert!(lone.simulate().is_err());
+    assert!(driven(&lone, &full, &k, 0.0).is_ok());
+}
+
+/// Run `deck` in ngspice and return its output, or `None` after a named
+/// skip when the program is missing outside CI.
+fn ngspice(deck: &str, test: &str) -> Option<String> {
     let mut child = match Command::new("ngspice")
         .args(["-n", "-b"])
         .env("LC_ALL", "C")
@@ -1070,26 +1494,48 @@ fn ngspice_agrees_on_a_load_never_used_in_the_derivation() {
         Ok(child) => child,
         Err(err) if err.kind() == io::ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
             // Write directly so libtest shows the skip even without --nocapture.
-            writeln!(
-                io::stderr().lock(),
-                "SKIP ngspice_agrees_on_a_load_never_used_in_the_derivation (ngspice missing)"
-            )
-            .unwrap();
-            return;
+            writeln!(io::stderr().lock(), "SKIP {test} (ngspice missing)").unwrap();
+            return None;
         }
         Err(err) => panic!("could not run ngspice: {err}"),
     };
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(deck.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ngspice failed: {stderr}\n{stdout}"
+    );
+    Some(stdout)
+}
 
-    // The same synthetic push-pull buffer into 75 ohms to 1.5 V with 10 pF at
-    // the pad, which is neither fixture.
-    let (kind, corner, edge) = (Kind::PushPull, Corner::Typ, Edge::Rising);
-    let load = Load {
-        volts: 1.5,
-        r_ohm: 75.0,
-        c_f: Some(10e-12),
-    };
+/// The value of the `.measure` named `key` in ngspice's output.
+fn measured(stdout: &str, key: &str) -> f64 {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .unwrap_or_else(|| panic!("missing {key}: {stdout}"))
+        .1
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The synthetic push-pull buffer in `corner` on `edge` as an ngspice
+/// behavioural source: the parameters, each fixture's closed-form edge as
+/// functions, and `aa` and `bb` with `I_tables(v, t) = aa(t) − bb(t)·v` from
+/// the two continuous-time equations. The die capacitance is `ccomp`.
+fn buffer_deck(corner: Corner, edge: Edge) -> String {
+    let kind = Kind::PushPull;
     let p = |name: &str, value: f64| format!(".param {name}={value:e}\n");
-    let mut deck = String::from("Synthetic buffer into a new load\n");
+    let mut deck = String::new();
     for (name, value) in [
         ("vcc", vcc(corner)),
         ("rup", R_UP),
@@ -1111,21 +1557,41 @@ fn ngspice_agrees_on_a_load_never_used_in_the_derivation() {
             deck.push_str(&p(&format!("{key}{name}"), value));
         }
     }
-    // Each fixture's closed-form edge: the smoothstep, clamped by two ramps.
+    // Each fixture's edge: the smoothstep, clamped by two ramps, from `l`
+    // to `h` or back, and the current the output tables must carry.
+    let (from, to) = match edge {
+        Edge::Rising => ("l", "h"),
+        Edge::Falling => ("h", "l"),
+    };
     for name in ["a", "b"] {
         deck.push_str(&format!(
             ".func x{name}(t) {{ uramp((t-s{name})/w{name}) - uramp((t-s{name}-w{name})/w{name}) }}\n\
              .func f{name}(t) {{ x{name}(t)*x{name}(t)*x{name}(t)*(10 - 15*x{name}(t) + 6*x{name}(t)*x{name}(t)) }}\n\
              .func d{name}(t) {{ 30*x{name}(t)*x{name}(t)*(1-x{name}(t))*(1-x{name}(t))/w{name} }}\n\
-             .func w{name}(t) {{ l{name} + (h{name} - l{name})*f{name}(t) }}\n\
-             .func i{name}(t) {{ (v{name} - w{name}(t))/r{name} - (ccomp + c{name})*(h{name} - l{name})*d{name}(t) }}\n"
+             .func w{name}(t) {{ {from}{name} + ({to}{name} - {from}{name})*f{name}(t) }}\n\
+             .func i{name}(t) {{ (v{name} - w{name}(t))/r{name} - (ccomp + c{name})*({to}{name} - {from}{name})*d{name}(t) }}\n"
         ));
     }
-    // I_tables(v, t) = a(t) - b(t) v from the two continuous-time equations.
     deck.push_str(
         ".func bb(t) { (ia(t) - ib(t))/(wb(t) - wa(t)) }\n\
-         .func aa(t) { ia(t) + bb(t)*wa(t) }\n\
-         Bbuf pad 0 I = aa(time) - bb(time)*v(pad)\n\
+         .func aa(t) { ia(t) + bb(t)*wa(t) }\n",
+    );
+    deck
+}
+
+#[test]
+fn ngspice_agrees_on_a_load_never_used_in_the_derivation() {
+    // The same synthetic push-pull buffer into 75 ohms to 1.5 V with 10 pF at
+    // the pad, which is neither fixture.
+    let (kind, corner, edge) = (Kind::PushPull, Corner::Typ, Edge::Rising);
+    let load = Load {
+        volts: 1.5,
+        r_ohm: 75.0,
+        c_f: Some(10e-12),
+    };
+    let mut deck = buffer_deck(corner, edge);
+    deck.push_str(
+        "Bbuf pad 0 I = aa(time) - bb(time)*v(pad)\n\
          Ccomp pad 0 {ccomp}\n\
          Cload pad 0 10p\n\
          Rload pad n1 75\n\
@@ -1142,19 +1608,12 @@ fn ngspice_agrees_on_a_load_never_used_in_the_derivation() {
         ));
     }
     deck.push_str(".end\n");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(deck.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "ngspice failed: {stderr}\n{stdout}"
-    );
+    let Some(stdout) = ngspice(
+        &deck,
+        "ngspice_agrees_on_a_load_never_used_in_the_derivation",
+    ) else {
+        return;
+    };
 
     let model = kind.model(&[A, B], STEP);
     let k = derive(&model, corner, edge).unwrap();
@@ -1165,21 +1624,74 @@ fn ngspice_agrees_on_a_load_never_used_in_the_derivation() {
         let wave = drive(&model, &k, load, step, (END / step) as usize + 1).unwrap();
         let every = (1e-10 / step) as usize;
         for i in 1..=points {
-            let key = format!("v{i}");
-            let reference: f64 = stdout
-                .lines()
-                .filter_map(|line| line.split_once('='))
-                .find(|(name, _)| name.trim() == key)
-                .unwrap_or_else(|| panic!("missing {key}: {stderr}\n{stdout}"))
-                .1
-                .trim()
-                .parse()
-                .unwrap();
+            let reference = measured(&stdout, &format!("v{i}"));
             let sample = wave.volts[i * every];
             assert!(
                 (sample - reference).abs() < tolerance,
                 "{step:e} s: {sample} V vs {reference} V"
             );
+        }
+    }
+}
+
+#[test]
+fn ngspice_agrees_on_a_buffer_driving_a_mismatched_line() {
+    // The buffer drives a 50 ohm, 1 ns line into 150 ohms. The edge is still
+    // running when the first reflection comes back at 2 ns, and both ends
+    // start from the charged line's DC state.
+    let (kind, corner) = (Kind::PushPull, Corner::Typ);
+    let model = kind.model(&[A, B], STEP);
+    let net = link_net(
+        STEP,
+        (END / STEP) as usize,
+        1e-9,
+        Node {
+            r_ohm: Some(150.0),
+            ..node("rx")
+        },
+    );
+    for edge in [Edge::Rising, Edge::Falling] {
+        let mut deck = buffer_deck(corner, edge);
+        deck.push_str(
+            "Bbuf tx 0 I = aa(time) - bb(time)*v(tx)\n\
+             Ccomp tx 0 {ccomp}\n\
+             Tlink tx 0 rx 0 Z0=50 TD=1n\n\
+             Rload rx 0 150\n\
+             .options reltol=1e-7 abstol=1e-15 vntol=1e-10\n\
+             .tran 0.25p 4n 0 0.25p\n",
+        );
+        // Every 0.1 ns at the link's sample midpoints, through 3.9 ns. The
+        // measured worst disagreement is 2.4e-5 V over both edges and ends.
+        let points = ((END - 1e-10) / 1e-10) as usize + 1;
+        for i in 0..points {
+            let time = i as f64 * 1e-10 + 0.5 * STEP;
+            for name in ["tx", "rx"] {
+                deck.push_str(&format!(
+                    ".measure tran {name}{i} find v({name}) at={time:e}\n"
+                ));
+            }
+        }
+        deck.push_str(".end\n");
+        let Some(stdout) = ngspice(
+            &deck,
+            "ngspice_agrees_on_a_buffer_driving_a_mismatched_line",
+        ) else {
+            return;
+        };
+
+        let k = derive(&model, corner, edge).unwrap();
+        let wave = driven(&net, &model, &k, 0.0).unwrap();
+        let every = (1e-10 / STEP) as usize;
+        for i in 0..points {
+            for name in ["tx", "rx"] {
+                let reference = measured(&stdout, &format!("{name}{i}"));
+                let sample = wave.volts[name][i * every];
+                assert!(
+                    (sample - reference).abs() < 1e-4,
+                    "{edge:?} {name} at {} s: {sample} V vs {reference} V",
+                    i as f64 * 1e-10 + 0.5 * STEP
+                );
+            }
         }
     }
 }

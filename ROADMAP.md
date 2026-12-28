@@ -10,10 +10,10 @@ the live queue is the issue tracker.
 
 The CLI inspects IBIS file structure and reports line-numbered diagnostics.
 The library checks in-memory buffer tables, derives the switching
-coefficients of an edge from its V-T waveforms and replays the edge into a
-load, and simulates lossless links with linear sources and loads. CI runs
-the licence gate, formatting, Clippy and tests including the ngspice and
-ibischk comparisons.
+coefficients of an edge from its V-T waveforms, replays the edge into a
+load or through a lossless link from its DC operating point, and simulates
+lossless links with linear sources and loads. CI runs the licence gate,
+formatting, Clippy and tests including the ngspice and ibischk comparisons.
 
 ## Now
 
@@ -21,8 +21,6 @@ ibischk comparisons.
 
 ## Next
 
-2. Behavioural buffer model: couple the derived switching coefficients to
-   the link solver.
 3. Transient link simulation.
 
 ## Later

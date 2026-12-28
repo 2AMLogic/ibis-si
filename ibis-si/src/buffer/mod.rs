@@ -164,9 +164,14 @@
 //! Results are deterministic: the same model and corner give the same
 //! coefficients and waveform. A derivation or a run above [`MAX_SAMPLES`]
 //! samples returns [`Error::SampleLimit`] before allocating waveform storage.
+//!
+//! [`crate::link::Netlist::drive`] puts the same solve on a link node, where
+//! the incoming waves and the node's other elements take the load's place,
+//! and reports the midpoint voltage of each interval directly.
 
 mod derive;
 mod drive;
+mod junction;
 
 use crate::check::curve::Curve;
 use crate::check::{Edge, TableKind};
@@ -421,28 +426,39 @@ pub fn drive(
 }
 
 /// The model's tables in one corner, as pad-voltage curves.
-struct Tables {
+pub(crate) struct Tables {
     pullup: Option<Curve>,
     pulldown: Option<Curve>,
     clamps: Vec<Curve>,
-    c_comp: f64,
+    pub(crate) c_comp: f64,
 }
 
 /// The buffer current into the tables at one pad voltage.
-struct Currents {
+pub(crate) struct Currents {
     pullup: Option<f64>,
     pulldown: Option<f64>,
     clamps: f64,
 }
 
 /// Why a pad voltage has no currents.
-enum Outside {
+pub(crate) enum Outside {
     Table,
     NonFinite,
 }
 
+/// Why a node the tables drive has no pad voltage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// No pad voltage inside the output tables balances the node.
+    NoSolution,
+    /// More than one does.
+    Ambiguous,
+    /// A table current or a residual is not finite.
+    NonFinite,
+}
+
 impl Tables {
-    fn new(model: &Model, corner: Corner) -> Result<Self, Error> {
+    pub(crate) fn new(model: &Model, corner: Corner) -> Result<Self, Error> {
         let pullup = table_curve(model, TableKind::Pullup, corner)?;
         let pulldown = table_curve(model, TableKind::Pulldown, corner)?;
         if pullup.is_none() && pulldown.is_none() {
@@ -465,7 +481,7 @@ impl Tables {
     }
 
     /// The pad voltages every present output table covers.
-    fn range(&self) -> (f64, f64) {
+    pub(crate) fn range(&self) -> (f64, f64) {
         let low = self
             .outputs()
             .map(|c| c.first().0)
@@ -478,7 +494,7 @@ impl Tables {
     }
 
     /// Every distinct table point strictly inside the common range.
-    fn grid(&self, low: f64, high: f64) -> Vec<f64> {
+    pub(crate) fn grid(&self, low: f64, high: f64) -> Vec<f64> {
         let mut grid: Vec<f64> = self
             .outputs()
             .chain(self.clamps.iter())
@@ -491,7 +507,7 @@ impl Tables {
     }
 
     /// The currents at pad voltage `v`, which every present output table covers.
-    fn at(&self, v: f64) -> Result<Currents, Outside> {
+    pub(crate) fn at(&self, v: f64) -> Result<Currents, Outside> {
         if self
             .outputs()
             .any(|c| !(c.first().0..=c.last().0).contains(&v))
