@@ -64,18 +64,6 @@ const IV_ROWS: std::ops::RangeInclusive<usize> = 2..=100;
 const WAVEFORM_ROWS: std::ops::RangeInclusive<usize> = 2..=1000;
 /// §6.1: the waveforms of one edge in a `[Model]`.
 const WAVEFORMS: usize = 100;
-/// §6.1: the sub-parameters of a waveform, each written `name = value`.
-const FIXTURE: [&str; 9] = [
-    "R_fixture",
-    "V_fixture",
-    "V_fixture_min",
-    "V_fixture_max",
-    "R_dut",
-    "C_dut",
-    "L_dut",
-    "C_fixture",
-    "L_fixture",
-];
 
 fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
     if slot.is_some() {
@@ -668,7 +656,8 @@ fn given(section: &Section, name: &str) -> bool {
         .any(|row| section.parameter(row).name == name)
 }
 
-/// The fixture sub-parameters of a waveform while it is read.
+/// The fixture sub-parameters of a waveform while it is read (§6.1), each
+/// written `name = value`.
 #[derive(Default)]
 struct FixtureValues {
     r_fixture: Option<Located<f64>>,
@@ -682,34 +671,52 @@ struct FixtureValues {
     l_fixture: Option<Located<Option<f64>>>,
 }
 
+/// A fixture field and the rule its value follows: `R_fixture` and
+/// `V_fixture` are numbers, the others may also be `NA`.
+enum Slot<'a> {
+    Required(&'a mut Option<Located<f64>>),
+    Optional(&'a mut Option<Located<Option<f64>>>),
+}
+
 impl FixtureValues {
-    fn set(&mut self, p: Parameter) -> Result<(), &'static str> {
+    /// The field of the fixture parameter `name`; `None` for any other name.
+    fn field(&mut self, name: &str) -> Option<Slot<'_>> {
+        Some(match name {
+            "R_fixture" => Slot::Required(&mut self.r_fixture),
+            "V_fixture" => Slot::Required(&mut self.v_fixture),
+            "V_fixture_min" => Slot::Optional(&mut self.v_fixture_min),
+            "V_fixture_max" => Slot::Optional(&mut self.v_fixture_max),
+            "R_dut" => Slot::Optional(&mut self.r_dut),
+            "C_dut" => Slot::Optional(&mut self.c_dut),
+            "L_dut" => Slot::Optional(&mut self.l_dut),
+            "C_fixture" => Slot::Optional(&mut self.c_fixture),
+            "L_fixture" => Slot::Optional(&mut self.l_fixture),
+            _ => return None,
+        })
+    }
+}
+
+impl Slot<'_> {
+    /// Stores the value of the `name = value` row `p` in the field. A value
+    /// that fails its rule leaves the field as it was.
+    fn store(self, p: Parameter) -> Result<(), &'static str> {
+        let value = p.assigned()?;
         let line = p.line;
-        let optional =
-            |p: Parameter| optional_number(p.assigned()?).map(|value| Located { line, value });
-        match p.name {
-            "R_fixture" => assign(
-                &mut self.r_fixture,
+        match self {
+            Slot::Required(slot) => assign(
+                slot,
                 Located {
                     line,
-                    value: number(p.assigned()?)?,
+                    value: number(value)?,
                 },
             ),
-            "V_fixture" => assign(
-                &mut self.v_fixture,
+            Slot::Optional(slot) => assign(
+                slot,
                 Located {
                     line,
-                    value: number(p.assigned()?)?,
+                    value: optional_number(value)?,
                 },
             ),
-            "V_fixture_min" => assign(&mut self.v_fixture_min, optional(p)?),
-            "V_fixture_max" => assign(&mut self.v_fixture_max, optional(p)?),
-            "R_dut" => assign(&mut self.r_dut, optional(p)?),
-            "C_dut" => assign(&mut self.c_dut, optional(p)?),
-            "L_dut" => assign(&mut self.l_dut, optional(p)?),
-            "C_fixture" => assign(&mut self.c_fixture, optional(p)?),
-            "L_fixture" => assign(&mut self.l_fixture, optional(p)?),
-            _ => Err("unknown waveform parameter"),
         }
     }
 }
@@ -730,11 +737,11 @@ fn waveform<'a>(
     let mut data_rows = 0;
     for row in &section.rows {
         let p = section.parameter(row);
-        if FIXTURE.contains(&p.name) {
+        if let Some(slot) = fixture.field(p.name) {
             if data_rows > 0 {
                 let message = "sub-parameter after the first data row";
                 diagnostics.push(Diagnostic::error(row.line, keyword, message));
-            } else if let Err(reason) = fixture.set(p) {
+            } else if let Err(reason) = slot.store(p) {
                 let message = format!("{}: {reason}", p.name);
                 diagnostics.push(Diagnostic::error(row.line, keyword, message));
             }

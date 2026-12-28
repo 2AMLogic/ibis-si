@@ -1041,6 +1041,49 @@ fn na_is_absent_in_any_column_and_an_endpoint_is_left_to_the_checker() {
 }
 
 #[test]
+fn an_na_fixture_value_is_a_declaration_and_an_invalid_one_is_not() {
+    // A declared NA is absent, and a second declaration of it is a duplicate.
+    let text = format!(
+        "{MODEL}[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n\
+         V_fixture_min = NA\nV_fixture_min = 1\n0 0 NA NA\n1n 1 NA NA\n[End]\n"
+    );
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    assert_eq!(
+        diagnostic_details(&file),
+        [(
+            10,
+            "Rising Waveform",
+            "V_fixture_min: duplicate declaration"
+        )]
+    );
+    let rising = &file.models[0].rising[0];
+    assert_eq!((rising.line, rising.points.len()), (6, 2));
+    assert_eq!(rising.fixture.v_fixture_min, None);
+
+    // A value that fails to parse is not a declaration; a later valid one is stored.
+    let text = format!(
+        "{MODEL}[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n\
+         V_fixture_min = foo\nV_fixture_min = 1\n0 0 NA NA\n1n 1 NA NA\n[End]\n"
+    );
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    assert_eq!(
+        diagnostic_details(&file),
+        [(
+            9,
+            "Rising Waveform",
+            "V_fixture_min: expected a finite number"
+        )]
+    );
+    assert_eq!(
+        file.models[0].rising[0].fixture.v_fixture_min,
+        Some(Located {
+            line: 10,
+            value: 1.0
+        })
+    );
+}
+
+#[test]
 fn na_is_case_insensitive_in_every_numeric_column() {
     let text = format!(
         "{}[End]\n",
