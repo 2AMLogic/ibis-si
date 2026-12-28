@@ -6,7 +6,8 @@
 //! of an edge from its V-T waveforms and replays the edge into a load. The
 //! [`eye`] module computes the worst-case eye of a pulse response. The
 //! [`link`] module simulates lossless transmission lines, driven by Thévenin
-//! sources or by a buffer's derived coefficients.
+//! sources or by a buffer's derived coefficients, and loaded by buffers in
+//! their non-driving state behind their packages.
 
 pub mod buffer;
 pub mod check;

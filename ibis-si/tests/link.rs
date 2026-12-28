@@ -1,4 +1,10 @@
-use ibis_si::link::{simulate_json, Error, Line, Netlist, Node, Source, Waveform, MAX_SAMPLES};
+use ibis_si::buffer::{Error as BufferError, Missing};
+use ibis_si::link::{
+    simulate_json, Error, Line, Netlist, Node, Package, Receiver, Source, Waveform, MAX_CROSSINGS,
+    MAX_SAMPLES,
+};
+use ibis_si::model::{Corner, Corners, IvPoint, Model};
+use ibis_si::parse::{parse, PackageError};
 
 fn node(name: &str) -> Node {
     Node {
@@ -302,4 +308,687 @@ fn malformed_or_nonphysical_input_returns_errors() {
             n.lines.push(line("tx", name, 50.0, 1e-9));
         }
     });
+}
+
+// A buffer in its non-driving state at a node, with its package.
+
+/// A table of `(pad voltage, current)` rows with one current in every
+/// corner.
+fn table(points: &[(f64, f64)]) -> Vec<IvPoint> {
+    points
+        .iter()
+        .map(|&(v, i)| IvPoint {
+            voltage: v,
+            current: Corners::uniform(i),
+        })
+        .collect()
+}
+
+/// A receiver that holds nothing: no clamps, no die capacitance, with the
+/// given rails.
+fn bare(voltage_range: f64) -> Model {
+    Model {
+        voltage_range: Some(Corners::uniform(voltage_range)),
+        c_comp: Some(Corners::uniform(0.0)),
+        ..Model::default()
+    }
+}
+
+/// A receiver whose ground clamp is a resistor of `r_ohm` to ground over
+/// the rails, with `c_f` at the die and a power clamp that conducts
+/// nothing.
+fn resistive(r_ohm: f64, c_f: f64) -> Model {
+    let conductance = 1.0 / r_ohm;
+    Model {
+        voltage_range: Some(Corners::uniform(3.3)),
+        c_comp: Some(Corners::uniform(c_f)),
+        // Supply-relative, as [POWER Clamp] is.
+        power_clamp: Some(table(&[(-3.6, 0.0), (0.0, 0.0)])),
+        gnd_clamp: Some(table(&[
+            (-3.3, -3.3 * conductance),
+            (0.0, 0.0),
+            (3.3, 3.3 * conductance),
+        ])),
+        ..Model::default()
+    }
+}
+
+fn receiver<'a>(node: &'a str, model: &'a Model, package: Option<Package>) -> Receiver<'a> {
+    Receiver {
+        node,
+        model,
+        corner: Corner::Typ,
+        package,
+        vinl: None,
+        vinh: None,
+    }
+}
+
+/// The largest distance between two traces.
+fn gap(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn receiver_without_tables_is_an_open_end() {
+    // No clamps, no capacitance and no package: the receiver loads nothing,
+    // and the samples are those of the plain netlist.
+    let net = single_line(50.0, node("rx"));
+    let open = net.simulate().unwrap();
+    let model = bare(3.3);
+    let mut wave = None;
+    for package in [None, Some(Package::default())] {
+        wave = Some(
+            net.simulate_with(None, &[receiver("rx", &model, package)])
+                .unwrap(),
+        );
+        assert_eq!(wave.as_ref().unwrap().volts, open.volts);
+        assert!(wave.as_ref().unwrap().die_volts.is_empty());
+    }
+    let wave = wave.unwrap();
+    let report = &wave.receivers["rx"];
+    assert_eq!(report.overshoot.above_high_rail, 0.0);
+    assert_eq!(report.overshoot.below_low_rail, 0.0);
+    assert_eq!(report.clamp_peak_a, 0.0);
+    assert!(report.vinl.is_none() && report.vinh.is_none());
+    // The plain netlist's report gains no key for them.
+    let json = serde_json::to_value(&open).unwrap();
+    assert!(json.get("die_volts").is_none() && json.get("receivers").is_none());
+    // A die capacitance alone is a capacitor at the pin, within rounding of
+    // the two ways of adding the conductances.
+    let with_capacitor = single_line(50.0, node("rx"));
+    let model = Model {
+        c_comp: Some(Corners::uniform(2e-12)),
+        ..bare(3.3)
+    };
+    let wave = with_capacitor
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap();
+    let plain = single_line(
+        50.0,
+        Node {
+            c_f: Some(2e-12),
+            ..node("rx")
+        },
+    )
+    .simulate()
+    .unwrap();
+    for name in ["tx", "rx"] {
+        let error = gap(&wave.volts[name], &plain.volts[name]);
+        assert!(error < 1e-12, "{name}: {error:e}");
+    }
+}
+
+#[test]
+fn linear_clamps_are_resistors_through_their_package() {
+    // A linear ground clamp is a resistor at the die. Without a package it
+    // is a resistor at the pin; behind a series resistance the pin sees the
+    // two in series and the die takes its share of the pin voltage.
+    let net = single_line(25.0, node("rx"));
+    let model = resistive(150.0, 2e-12);
+    let expected = single_line(
+        25.0,
+        Node {
+            r_ohm: Some(150.0),
+            c_f: Some(2e-12),
+            ..node("rx")
+        },
+    )
+    .simulate()
+    .unwrap();
+    let wave = net
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap();
+    for name in ["tx", "rx"] {
+        let error = gap(&wave.volts[name], &expected.volts[name]);
+        assert!(error < 1e-9, "{name}: {error:e}");
+    }
+    assert!(wave.die_volts.is_empty());
+
+    // Behind a series resistance with no capacitance anywhere, the pin
+    // sees the two resistances in series and the die takes its share.
+    let package = Some(Package {
+        r_ohm: 50.0,
+        l_h: 0.0,
+        c_f: 0.0,
+    });
+    let model = resistive(150.0, 0.0);
+    let wave = net
+        .simulate_with(None, &[receiver("rx", &model, package)])
+        .unwrap();
+    let expected = single_line(
+        25.0,
+        Node {
+            r_ohm: Some(200.0),
+            ..node("rx")
+        },
+    )
+    .simulate()
+    .unwrap();
+    let (pin, die) = (&wave.volts["rx"], &wave.die_volts["rx"]);
+    assert_eq!(die.len(), net.samples);
+    for k in 0..net.samples {
+        assert!((pin[k] - expected.volts["rx"][k]).abs() < 1e-9, "{k}");
+        assert!((die[k] - pin[k] * 150.0 / 200.0).abs() < 1e-9, "{k}");
+        assert!(
+            (wave.volts["tx"][k] - expected.volts["tx"][k]).abs() < 1e-9,
+            "{k}"
+        );
+    }
+}
+
+#[test]
+fn link_rests_where_its_clamps_draw_nothing_more() {
+    // No driver. Two ends hold tables and the source's resistance is the
+    // only path to ground: the clamps draw 1 mA and 2 mA at any voltage,
+    // so every pin sits where the 50 ohms return 3 mA, at −0.15 V. The
+    // receiver behind 10 ohms has its die 20 mV lower, where its clamp
+    // draws its 2 mA through them. Nothing moves, so the run shows the
+    // operating point throughout.
+    let (mut net, mut model) = (single_line(50.0, node("rx")), bare(3.3));
+    net.nodes[0].source.as_mut().unwrap().volts = 0.0;
+    model.gnd_clamp = Some(table(&[(-3.3, 1e-3), (3.3, 1e-3)]));
+    let mut die = bare(3.3);
+    die.gnd_clamp = Some(table(&[(-3.3, 2e-3), (3.3, 2e-3)]));
+    let package = Some(Package {
+        r_ohm: 10.0,
+        l_h: 0.0,
+        c_f: 0.0,
+    });
+    let wave = net
+        .simulate_with(
+            None,
+            &[receiver("tx", &model, None), receiver("rx", &die, package)],
+        )
+        .unwrap();
+    for k in 0..net.samples {
+        assert!((wave.volts["tx"][k] + 0.15).abs() < 1e-12, "{k}");
+        assert!((wave.volts["rx"][k] + 0.15).abs() < 1e-12, "{k}");
+        assert!((wave.die_volts["rx"][k] + 0.17).abs() < 1e-12, "{k}");
+    }
+    // The die's clamp current at rest is its 2 mA.
+    assert!((wave.receivers["rx"].clamp_peak_a - 2e-3).abs() < 1e-15);
+    // An inductance behind the resistance changes nothing at DC, and the
+    // series inductor starts biased with the clamp's current.
+    let package = Some(Package {
+        r_ohm: 10.0,
+        l_h: 3e-9,
+        c_f: 1e-12,
+    });
+    let wave = net
+        .simulate_with(
+            None,
+            &[receiver("tx", &model, None), receiver("rx", &die, package)],
+        )
+        .unwrap();
+    assert!((wave.volts["tx"][0] + 0.15).abs() < 1e-12);
+    assert!((wave.die_volts["rx"][0] + 0.17).abs() < 1e-12);
+    assert!((wave.die_volts["rx"][net.samples - 1] + 0.17).abs() < 1e-12);
+}
+
+#[test]
+fn link_with_no_or_several_operating_points_fails() {
+    // Clamps that draw current at 0 V with no resistive path: no voltage
+    // balances them. A clamp with a flat stretch at zero current on both
+    // sides of a crossing: several do. A flat stretch that holds 0 V, as an
+    // open end does, rests at zero as before.
+    let mut net = single_line(50.0, node("rx"));
+    net.nodes[0].source = None;
+    net.nodes[0].r_ohm = None;
+    let mut model = bare(3.3);
+    model.gnd_clamp = Some(table(&[(-3.3, 1e-3), (3.3, 1e-3)]));
+    let error = net.simulate_with(None, &[receiver("rx", &model, None)]);
+    assert!(matches!(error, Err(Error::NoOperatingPoint)), "{error:?}");
+    model.gnd_clamp = Some(table(&[(0.0, 1e-3), (1.0, 0.0), (2.0, 0.0), (3.0, 1e-3)]));
+    let error = net.simulate_with(None, &[receiver("rx", &model, None)]);
+    assert!(matches!(error, Err(Error::NoOperatingPoint)), "{error:?}");
+    model.gnd_clamp = Some(table(&[(-3.3, 0.0), (3.3, 0.0)]));
+    let wave = net
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap();
+    assert!(wave.volts["rx"].iter().all(|&v| v == 0.0));
+    // Behind a resistance, tables that fall faster than it allows give the
+    // die several voltages at some pin voltage.
+    model.gnd_clamp = Some(table(&[(-1.0, 1.0), (0.0, 0.0), (1.0, 0.0), (3.3, 1e-3)]));
+    let package = Some(Package {
+        r_ohm: 1.0,
+        l_h: 0.0,
+        c_f: 0.0,
+    });
+    net.nodes[0].r_ohm = Some(50.0);
+    let error = net.simulate_with(None, &[receiver("rx", &model, package)]);
+    assert!(matches!(error, Err(Error::NoOperatingPoint)), "{error:?}");
+}
+
+#[test]
+fn receiver_report_matches_hand_computed_values() {
+    // A matched source launches half a 1 V pulse, which an open receiver
+    // doubles: the pin is 0 V through sample 9, 1 V from 10 to 14 and 0 V
+    // from 15. Linear interpolation puts the crossings of 0.4 V and 0.6 V
+    // at 0.99, 1.01, 1.49 and 1.51 ns. The high rail is 0.5 V here, so the
+    // pin overshoots it by 0.5 V; the clamps never conduct.
+    let mut net = single_line(50.0, node("rx"));
+    net.nodes[0].source.as_mut().unwrap().stop = Some(5);
+    let model = bare(0.5);
+    let Receiver { vinl, vinh, .. } = receiver("rx", &model, None);
+    let wave = net
+        .simulate_with(
+            None,
+            &[Receiver {
+                vinl: Some(0.4),
+                vinh: Some(0.6),
+                ..receiver("rx", &model, None)
+            }],
+        )
+        .unwrap();
+    assert!(vinl.is_none() && vinh.is_none());
+    let report = &wave.receivers["rx"];
+    let times = |c: &ibis_si::link::Crossings| {
+        c.times_s
+            .iter()
+            .map(|x| (x.time_s, x.rising))
+            .collect::<Vec<_>>()
+    };
+    let (low, high) = (report.vinl.as_ref().unwrap(), report.vinh.as_ref().unwrap());
+    assert_eq!(low.threshold_v, 0.4);
+    assert_eq!(low.total, 2);
+    assert_eq!(low.limit, MAX_CROSSINGS);
+    for (actual, expected) in times(low).iter().zip([(0.99e-9, true), (1.51e-9, false)]) {
+        assert!(
+            actual.0 - expected.0 < 1e-15 && actual.1 == expected.1,
+            "{actual:?}"
+        );
+    }
+    for (actual, expected) in times(high).iter().zip([(1.01e-9, true), (1.49e-9, false)]) {
+        assert!(
+            actual.0 - expected.0 < 1e-15 && actual.1 == expected.1,
+            "{actual:?}"
+        );
+    }
+    assert_eq!(report.overshoot.above_high_rail, 0.5);
+    assert_eq!(report.overshoot.below_low_rail, 0.0);
+    assert_eq!(report.clamp_peak_a, 0.0);
+    // A model without thresholds reports none.
+    let bare = net
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap();
+    let report = &bare.receivers["rx"];
+    assert!(report.vinl.is_none() && report.vinh.is_none());
+}
+
+#[test]
+fn crossings_are_bounded_and_counted() {
+    // An ideal source and an open end bounce a wave forever: the receiver
+    // crosses 1 V twice every four samples, more than the list holds.
+    let mut net = single_line(0.0, node("rx"));
+    net.step_s = 1e-10;
+    net.samples = 20_000;
+    net.lines[0].delay_s = 1e-10;
+    let model = bare(3.3);
+    let wave = net
+        .simulate_with(
+            None,
+            &[Receiver {
+                vinl: Some(1.0),
+                vinh: Some(1.0),
+                ..receiver("rx", &model, None)
+            }],
+        )
+        .unwrap();
+    for name in ["vinl", "vinh"] {
+        let crossings = wave.receivers["rx"].vinl.as_ref().unwrap();
+        let _ = name;
+        assert!(crossings.total > MAX_CROSSINGS, "{}", crossings.total);
+        assert_eq!(crossings.times_s.len(), MAX_CROSSINGS);
+        assert_eq!(crossings.limit, MAX_CROSSINGS);
+        let times = &crossings.times_s;
+        assert!(times.windows(2).all(|w| w[0].time_s < w[1].time_s));
+        assert!(times.iter().any(|c| c.rising) && times.iter().any(|c| !c.rising));
+    }
+    let json = serde_json::to_value(&wave).unwrap();
+    assert_eq!(json["receivers"]["rx"]["vinh"]["limit"], MAX_CROSSINGS);
+    assert_eq!(
+        json["receivers"]["rx"]["vinh"]["times_s"]
+            .as_array()
+            .unwrap()
+            .len(),
+        MAX_CROSSINGS
+    );
+}
+
+#[test]
+fn sample_limit_counts_the_die_traces() {
+    let net = single_line(50.0, node("rx"));
+    let model = resistive(150.0, 2e-12);
+    let package = Some(Package {
+        r_ohm: 50.0,
+        l_h: 0.0,
+        c_f: 0.0,
+    });
+    let mut net = net;
+    net.samples = MAX_SAMPLES / 3;
+    let wave = net
+        .simulate_with(None, &[receiver("rx", &model, package)])
+        .unwrap();
+    let total = wave.volts["tx"].len() + wave.volts["rx"].len() + wave.die_volts["rx"].len();
+    assert_eq!(total, 3 * (MAX_SAMPLES / 3));
+    net.samples += 1;
+    assert!(matches!(
+        net.simulate_with(None, &[receiver("rx", &model, package)]),
+        Err(Error::SampleLimit)
+    ));
+}
+
+#[test]
+fn receivers_refuse_what_they_cannot_solve() {
+    let net = single_line(50.0, node("rx"));
+    let mut short = single_line(50.0, node("rx"));
+    short.nodes[1].r_ohm = Some(0.0);
+    let mut ideal = single_line(50.0, node("rx"));
+    ideal.nodes[1].source = Some(Source {
+        volts: 1.0,
+        r_ohm: 0.0,
+        start: 0,
+        stop: None,
+    });
+    let model = resistive(150.0, 2e-12);
+    let error =
+        |receivers: &[Receiver<'_>]| net.simulate_with(None, receivers).unwrap_err().to_string();
+    assert!(error(&[receiver("pad", &model, None)]).contains("unknown receiver node"));
+    // A second buffer at a node, receiver or driver, is refused there.
+    assert!(
+        error(&[receiver("rx", &model, None), receiver("rx", &model, None)])
+            .contains("at most one buffer")
+    );
+    assert!(short
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap_err()
+        .to_string()
+        .contains("a receiver cannot be at a short or an ideal source"));
+    assert!(ideal
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap_err()
+        .to_string()
+        .contains("short or an ideal source"));
+    // The die capacitance and the rails are needed; an NA column is not
+    // read as zero.
+    let mut model = resistive(150.0, 2e-12);
+    model.c_comp = None;
+    assert!(matches!(
+        net.simulate_with(None, &[receiver("rx", &model, None)]),
+        Err(Error::Buffer(BufferError::Missing(Missing::Capacitance)))
+    ));
+    let mut model = resistive(150.0, 2e-12);
+    model.voltage_range = None;
+    model.power_clamp_reference = None;
+    model.gnd_clamp_reference = Some(Corners::uniform(0.0));
+    model.power_clamp = None;
+    assert!(matches!(
+        net.simulate_with(None, &[receiver("rx", &model, None)]),
+        Err(Error::Buffer(BufferError::Missing(Missing::Reference(
+            ibis_si::check::TableKind::PowerClamp
+        ))))
+    ));
+    let mut model = resistive(150.0, 2e-12);
+    for point in model.gnd_clamp.as_mut().unwrap() {
+        point.current.typ = None;
+    }
+    assert!(matches!(
+        net.simulate_with(None, &[receiver("rx", &model, None)]),
+        Err(Error::Buffer(BufferError::Missing(Missing::Table(
+            ibis_si::check::TableKind::GndClamp
+        ))))
+    ));
+    let mut model = bare(3.3);
+    model.c_comp = Some(Corners::uniform(-1e-12));
+    assert!(matches!(
+        net.simulate_with(None, &[receiver("rx", &model, None)]),
+        Err(Error::Buffer(BufferError::InvalidCapacitance))
+    ));
+    let model = resistive(150.0, 2e-12);
+    assert!(error(&[Receiver {
+        vinl: Some(f64::NAN),
+        ..receiver("rx", &model, None)
+    }])
+    .contains("thresholds must be finite"));
+    for package in [
+        Package {
+            r_ohm: -1.0,
+            l_h: 0.0,
+            c_f: 0.0,
+        },
+        Package {
+            r_ohm: 0.0,
+            l_h: f64::INFINITY,
+            c_f: 0.0,
+        },
+    ] {
+        assert!(error(&[receiver("rx", &model, Some(package))])
+            .contains("package values must be finite and nonnegative"));
+    }
+}
+
+#[test]
+fn pin_values_override_the_package_and_fall_back_to_it() {
+    let input = b"[IBIS Ver] 7.2
+[Component] U1
+[Manufacturer] Example Lab
+[Package]
+R_pkg 1m 0.5m 2m
+L_pkg 1n NA 2n
+C_pkg 1p 0.5p NA
+[Pin] signal_name model_name C_pin R_pin L_pin
+A IN A 5p NA 2n
+B IN B NA NA NA
+C IN A -1 NA NA
+[Model] A
+Model_type Input
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[GND Clamp]
+| V typ min max
+-1 0 NA NA
+2 0 NA NA
+[Model] B
+Model_type Input
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[GND Clamp]
+-1 0 NA NA
+2 0 NA NA
+[End]
+";
+    let file = parse(input).unwrap();
+    let component = &file.components[0];
+    assert_eq!(component.package_model, None);
+    let pin = |name: &str| component.pins.iter().find(|p| p.name == name).unwrap();
+    // Pin A states its capacitance and inductance; the resistance comes from
+    // the package column of the corner.
+    for (corner, r_ohm) in [
+        (Corner::Typ, 1e-3),
+        (Corner::Min, 0.5e-3),
+        (Corner::Max, 2e-3),
+    ] {
+        assert_eq!(
+            component.package(pin("A"), corner).unwrap(),
+            Package {
+                r_ohm,
+                l_h: 2e-9,
+                c_f: 5e-12
+            }
+        );
+    }
+    // Pin B states nothing: every element is the package's, and NA in the
+    // corner's column is missing, not zero.
+    assert_eq!(
+        component.package(pin("B"), Corner::Typ).unwrap(),
+        Package {
+            r_ohm: 1e-3,
+            l_h: 1e-9,
+            c_f: 1e-12
+        }
+    );
+    assert_eq!(
+        component.package(pin("B"), Corner::Max),
+        Err(PackageError::Missing {
+            parameter: "C_pkg",
+            corner: Corner::Max
+        })
+    );
+    assert_eq!(
+        component.package(pin("B"), Corner::Min),
+        Err(PackageError::Missing {
+            parameter: "L_pkg",
+            corner: Corner::Min
+        })
+    );
+    // A stated value wins over an NA column.
+    assert_eq!(component.package(pin("A"), Corner::Max).unwrap().c_f, 5e-12);
+    assert_eq!(
+        component.package(pin("C"), Corner::Typ),
+        Err(PackageError::Invalid)
+    );
+}
+
+#[test]
+fn unstated_package_elements_are_zero() {
+    // Neither [Package] nor the pin states a value: the element is absent.
+    let input = b"[IBIS Ver] 7.2
+[Component] U1
+[Manufacturer] Example Lab
+[Pin] signal_name model_name R_pin L_pin C_pin
+A IN A NA NA 2p
+[Model] A
+Model_type Input
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[GND Clamp]
+-1 0 NA NA
+2 0 NA NA
+[End]
+";
+    let file = parse(input).unwrap();
+    let component = &file.components[0];
+    assert!(component.package.is_none());
+    assert_eq!(
+        component.package(&component.pins[0], Corner::Max).unwrap(),
+        Package {
+            r_ohm: 0.0,
+            l_h: 0.0,
+            c_f: 2e-12
+        }
+    );
+}
+
+#[test]
+fn a_component_naming_a_package_model_is_refused() {
+    // Section 7.2 ranks [Package Model] data above [Package] and [Pin]. The
+    // reader keeps such sections as text, and the component's package
+    // cannot be read for a link while it names one.
+    for keyword in [
+        "[Package Model] pkg1",
+        "[Pin Mapping] pin_name model_name pkg_model_name
+A A pkg1",
+        "[Interconnect Model Group] icg1",
+    ] {
+        let input = format!(
+            "[IBIS Ver] 7.2
+[Component] U1
+[Manufacturer] Example Lab
+[Package]
+R_pkg 1m NA NA
+L_pkg 1n NA NA
+C_pkg 1p NA NA
+{keyword}
+[Pin] signal_name model_name
+A IN A
+[Model] A
+Model_type Input
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[GND Clamp]
+-1 0 NA NA
+2 0 NA NA
+[End]
+"
+        );
+        let file = parse(input.as_bytes()).unwrap();
+        assert_eq!(file.components[0].package_model, Some(8), "{keyword}");
+        assert!(file
+            .unknown
+            .iter()
+            .any(|s| input[s.keyword.len()..].contains(keyword.split(' ').next().unwrap())));
+        assert_eq!(
+            file.components[0].package(&file.components[0].pins[0], Corner::Typ),
+            Err(PackageError::ModelNamed)
+        );
+    }
+}
+
+#[test]
+fn receiver_from_a_file_runs_with_its_own_package_and_thresholds() {
+    // linear.ibs gives its one pin the component's 1 mΩ, 1 nH and 1 pF,
+    // and its model Vinl = 0.8 V and Vinh = 2.0 V.
+    let input = include_bytes!("fixtures/linear.ibs");
+    let file = parse(input).unwrap();
+    let component = &file.components[0];
+    let section = file.models.iter().find(|m| m.name == "Linear").unwrap();
+    let package = component.package(&component.pins[0], Corner::Typ).unwrap();
+    assert_eq!(
+        package,
+        Package {
+            r_ohm: 1e-3,
+            l_h: 1e-9,
+            c_f: 1e-12
+        }
+    );
+    assert_eq!((section.vinl, section.vinh), (Some(0.8), Some(2.0)));
+    let model = section.model();
+    let mut net = single_line(25.0, node("rx"));
+    net.nodes[0].source.as_mut().unwrap().volts = 3.3;
+    net.step_s = 1e-11;
+    net.samples = 400;
+    let receiver = Receiver {
+        vinl: section.vinl,
+        vinh: section.vinh,
+        ..receiver("rx", &model, Some(package))
+    };
+    let wave = net.simulate_with(None, &[receiver]).unwrap();
+    assert_eq!(wave.die_volts["rx"].len(), net.samples);
+    let report = &wave.receivers["rx"];
+    // This model's clamps conduct on the wrong side of each rail: 10 ohms
+    // to ground above 0 V and 10 ohms to the supply below it. The die draws
+    // 55 mA at 0 V, so the link rests where the source's 25 ohms return it,
+    // at 1.375 V, with the die 55 µV above the pin across the package
+    // resistance. The edge then stays between 1.2 V and 1.7 V, under Vinh.
+    // The clamps draw nothing at 0 V, so the run starts from rest and the
+    // receiver sees nothing until the wave the 25 ohm source launches, 2.2 V
+    // at the transmitter, reaches it at 1 ns. The ground clamp then loads
+    // the line with 10 ohms above 0 V: the die rises through Vinl and
+    // settles under Vinh, towards 0.94 V.
+    assert!((wave.volts["tx"][0] - 2.2).abs() < 1e-9);
+    assert!(wave.volts["rx"][..100].iter().all(|&v| v == 0.0));
+    assert!(wave.volts["rx"][100..]
+        .iter()
+        .all(|&v| (0.0..4.4).contains(&v)));
+    assert!((wave.volts["rx"][net.samples - 1] - 0.943).abs() < 0.05);
+    assert_eq!(report.vinl.as_ref().unwrap().threshold_v, 0.8);
+    assert_eq!(report.vinh.as_ref().unwrap().threshold_v, 2.0);
+    assert!(report.vinl.as_ref().unwrap().total >= 1);
+    for crossings in [report.vinl.as_ref().unwrap(), report.vinh.as_ref().unwrap()] {
+        assert_eq!(crossings.total, crossings.times_s.len());
+        assert!(crossings
+            .times_s
+            .iter()
+            .all(|c| (1e-9..4e-9).contains(&c.time_s)));
+    }
+    assert!(report.clamp_peak_a > 0.05);
+    assert!(report.overshoot.above_high_rail >= 0.0 && report.overshoot.below_low_rail >= 0.0);
+    // The same run gives the same bytes.
+    let a = serde_json::to_vec(&wave).unwrap();
+    let b = serde_json::to_vec(&net.simulate_with(None, &[receiver]).unwrap()).unwrap();
+    assert_eq!(a, b);
 }

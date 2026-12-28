@@ -10,10 +10,22 @@ compares V-T waveform endpoints with the DC levels for each fixture.
 The Rust library now simulates lossless transmission lines with Thévenin
 drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
-values across all nodes. Larger requests return an error. From Rust, a
-buffer's derived coefficients can drive one node of a link for a single
-edge, from the link's DC operating point, with the node solved at each step
-against the incoming waves as the replay above solves a load.
+values across all pins and the dies behind packages. Larger requests
+return an error. From Rust, a buffer's derived coefficients can drive one
+node of a link for a single edge, from the link's DC operating point, with
+the node solved at each step against the incoming waves as the replay
+above solves a load. A buffer in its non-driving state, an input model or
+an I/O buffer that is off, can load any other node with its clamp tables
+and die capacitance in one corner, behind its package: the series
+resistance and inductance from the pin to the die and the capacitance at
+the pin, taken from `[Package]` and `[Pin]` in the corner by
+[`Component::package`](ibis-si/src/parse/mod.rs). The run starts from the
+DC operating point the clamps and loads give, and each receiver's report
+gives the crossings of `Vinl` and `Vinh` at its die, at most 4,096 per
+threshold with the total, the overshoot beyond each rail and the largest
+clamp current. A component that names a package model has no package read
+for a link: the model would override `[Package]` and `[Pin]`, and it is
+not read.
 
 The [buffer module](ibis-si/src/buffer/mod.rs) is the behavioural buffer: it
 solves the pull-up and pull-down switching coefficients of an edge from its
@@ -102,9 +114,12 @@ Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
 external `ngspice` run. Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
-corners, and compare a load that was not used in the derivation, and a buffer driving
-a mismatched line from its charged DC state, with `ngspice` decks of the same
-buffer. Driven-link tests also check the DC state each end rests at, a matched
+corners, and compare a load that was not used in the derivation, and a buffer
+driving a mismatched line from its charged DC state, with `ngspice` decks of
+the same buffer, behind its package too. Receiver tests check linear clamps
+against resistors, the DC state with dies at both ends, hand-computed
+crossings, and an overdriven line into diode-like clamps and a package at
+the receiver against `ngspice`. Driven-link tests also check the DC state each end rests at, a matched
 line's delay, and convergence to the lumped load as a short line vanishes. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
 values. Reader tests use synthetic files, and a differential test runs the

@@ -9,7 +9,9 @@
 
 use ibis_si::buffer::{derive, drive, Coefficients, Error, Load, Method, Missing, MAX_SAMPLES};
 use ibis_si::check::{check_model, Edge, TableKind};
-use ibis_si::link::{Driver, Error as LinkError, Line, Netlist, Node, Waveform as LinkWaveform};
+use ibis_si::link::{
+    Driver, Error as LinkError, Line, Netlist, Node, Package, Receiver, Waveform as LinkWaveform,
+};
 use ibis_si::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
 use std::{
     io::{self, Write},
@@ -1096,6 +1098,7 @@ fn driven(
         model,
         coefficients: k,
         start_s,
+        package: None,
     })
 }
 
@@ -1399,6 +1402,7 @@ fn driven_links_refuse_what_they_cannot_solve() {
                 model,
                 coefficients: &k,
                 start_s,
+                package: None,
             })
             .unwrap_err()
             .to_string();
@@ -1694,4 +1698,111 @@ fn ngspice_agrees_on_a_buffer_driving_a_mismatched_line() {
             }
         }
     }
+}
+
+#[test]
+fn ngspice_agrees_on_a_driver_behind_a_package() {
+    // The buffer's die sits behind 0.5 ohm and 3 nH, with 2 pF at the pin,
+    // and drives the 50 ohm, 1 ns line into 150 ohms. The pin and the die
+    // both ring with the package as the edge runs.
+    let (kind, corner) = (Kind::PushPull, Corner::Typ);
+    let model = kind.model(&[A, B], STEP);
+    let package = Some(Package {
+        r_ohm: 0.5,
+        l_h: 3e-9,
+        c_f: 2e-12,
+    });
+    let net = link_net(
+        STEP,
+        (END / STEP) as usize,
+        1e-9,
+        Node {
+            r_ohm: Some(150.0),
+            ..node("rx")
+        },
+    );
+    for edge in [Edge::Rising, Edge::Falling] {
+        let mut deck = buffer_deck(corner, edge);
+        deck.push_str(
+            "Bbuf die 0 I = aa(time) - bb(time)*v(die)\n\
+             Ccomp die 0 {ccomp}\n\
+             Rpkg die p 0.5\n\
+             Lpkg p tx 3n\n\
+             Cpkg tx 0 2p\n\
+             Tlink tx 0 rx 0 Z0=50 TD=1n\n\
+             Rload rx 0 150\n\
+             .options reltol=1e-7 abstol=1e-15 vntol=1e-10\n\
+             .tran 0.25p 4n 0 0.25p\n",
+        );
+        // Every 0.1 ns at the link's sample midpoints, through 3.9 ns, at
+        // the pin, the die and the far end.
+        let points = ((END - 1e-10) / 1e-10) as usize + 1;
+        for i in 0..points {
+            let time = i as f64 * 1e-10 + 0.5 * STEP;
+            for name in ["tx", "die", "rx"] {
+                deck.push_str(&format!(
+                    ".measure tran {name}{i} find v({name}) at={time:e}\n"
+                ));
+            }
+        }
+        deck.push_str(".end\n");
+        let Some(stdout) = ngspice(&deck, "ngspice_agrees_on_a_driver_behind_a_package") else {
+            return;
+        };
+
+        let k = derive(&model, corner, edge).unwrap();
+        let wave = net
+            .drive(Driver {
+                node: "tx",
+                model: &model,
+                coefficients: &k,
+                start_s: 0.0,
+                package,
+            })
+            .unwrap();
+        let every = (1e-10 / STEP) as usize;
+        let mut worst = [0.0_f64; 3];
+        for i in 0..points {
+            for (j, (name, trace)) in [
+                ("tx", &wave.volts["tx"]),
+                ("die", &wave.die_volts["tx"]),
+                ("rx", &wave.volts["rx"]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let reference = measured(&stdout, &format!("{name}{i}"));
+                worst[j] = worst[j].max((trace[i * every] - reference).abs());
+            }
+        }
+        // The measured worst disagreement is 2.4e-5 V over both edges, the
+        // pin, the die and the far end, as without the package.
+        assert!(
+            worst[0] < 1e-4 && worst[1] < 1e-4 && worst[2] < 1e-4,
+            "{edge:?}: {worst:?}"
+        );
+    }
+    // A receiver cannot join the driver at its node.
+    let model = Kind::PushPull.model(&[A, B], STEP);
+    let k = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let receiver = Receiver {
+        node: "tx",
+        model: &model,
+        corner: Corner::Typ,
+        package: None,
+        vinl: None,
+        vinh: None,
+    };
+    let driver = Driver {
+        node: "tx",
+        model: &model,
+        coefficients: &k,
+        start_s: 0.0,
+        package: None,
+    };
+    let error = net
+        .simulate_with(Some(&driver), &[receiver])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("at most one buffer"), "{error}");
 }

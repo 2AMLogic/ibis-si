@@ -37,6 +37,9 @@
 //! including unavailable corners. [`ModelSection::model`] is the
 //! [`crate::model::Model`] the checker reads; [`IbisFile::check`] runs the
 //! checker on every model and adds the line of each finding and skip.
+//! [`Component::package`] resolves a pin's package for [`crate::link`]
+//! from `[Package]` and the `[Pin]` overrides; a component that names a
+//! package model notes it in [`Component::package_model`] and is refused.
 //!
 //! All lists are complete in memory. JSON serialization previews the first
 //! [`MAX_ITEMS`] entries of each list and includes its total and limit.
@@ -45,7 +48,7 @@ mod lexer;
 mod reader;
 
 use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
-use crate::model::{Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
+use crate::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
 use serde::{Serialize, Serializer};
 use std::fmt;
 
@@ -337,9 +340,94 @@ pub struct Component<'a> {
     pub timing_location: Option<&'a str>,
     pub manufacturer: Option<&'a str>,
     pub package: Option<Package>,
+    /// The line of a keyword that replaces the `[Package]` values with a
+    /// package model the reader does not read: `[Package Model]`,
+    /// `[Alternate Package Models]`, `[Pin Mapping]` or `[Interconnect
+    /// Model Group]`. Section 7.2 ranks each above `[Package]` and `[Pin]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_model: Option<usize>,
     #[serde(serialize_with = "preview")]
     pub pins: Vec<Pin<'a>>,
 }
+
+impl Component<'_> {
+    /// The package between `pin` and its die in `corner`, for
+    /// [`crate::link`]: the pin's own `R_pin`, `L_pin` or `C_pin` where it
+    /// states one, else the same parameter of the component's `[Package]`
+    /// in the column of the corner, typ with [`Corner::Typ`], min with
+    /// [`Corner::Min`] and max with [`Corner::Max`] (IBIS 7.2 §5: the
+    /// `[Pin]` values override the defaults, and `NA` in columns 4 to 6
+    /// keeps them; the `[Package]` columns are typ, min and max). A
+    /// parameter neither states is zero: the specification gives no
+    /// default for it. `NA` in the corner's column is not read as zero,
+    /// and typ is not substituted. A component with a package model
+    /// keyword is refused, since that model's data would override these
+    /// values (§7.2).
+    pub fn package(
+        &self,
+        pin: &Pin<'_>,
+        corner: Corner,
+    ) -> Result<crate::link::Package, PackageError> {
+        if self.package_model.is_some() {
+            return Err(PackageError::ModelNamed);
+        }
+        let unstated = Package::default();
+        let package = self.package.as_ref().unwrap_or(&unstated);
+        let resolve =
+            |pin: Option<f64>, package: Option<Corners>, name: &'static str| match (pin, package) {
+                (Some(value), _) => Ok(value),
+                (None, None) => Ok(0.0),
+                (None, Some(corners)) => corners.get(corner).ok_or(PackageError::Missing {
+                    parameter: name,
+                    corner,
+                }),
+            };
+        let r_ohm = resolve(pin.r_pin, package.r_pkg, "R_pkg")?;
+        let l_h = resolve(pin.l_pin, package.l_pkg, "L_pkg")?;
+        let c_f = resolve(pin.c_pin, package.c_pkg, "C_pkg")?;
+        let package = crate::link::Package { r_ohm, l_h, c_f };
+        if [r_ohm, l_h, c_f]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.0)
+        {
+            Ok(package)
+        } else {
+            Err(PackageError::Invalid)
+        }
+    }
+}
+
+/// Why a pin's package cannot be read for the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageError {
+    /// The component has a keyword that names a package model, which the
+    /// reader does not read and which would override `[Package]` and `[Pin]`.
+    ModelNamed,
+    /// `[Package]` states the parameter, but its column in the corner is `NA`.
+    Missing {
+        parameter: &'static str,
+        corner: Corner,
+    },
+    /// A value is negative or not finite.
+    Invalid,
+}
+
+impl fmt::Display for PackageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ModelNamed => f.write_str(
+                "the component names a package model, which overrides [Package] and [Pin] and is not read",
+            ),
+            Self::Missing { parameter, corner } => {
+                write!(f, "{parameter} is NA in the {corner:?} corner")
+            }
+            Self::Invalid => f.write_str("a package value is negative or not finite"),
+        }
+    }
+}
+
+impl std::error::Error for PackageError {}
 
 /// Default pin parasitics in ohms, henries and farads.
 #[derive(Debug, Default, PartialEq, Serialize)]

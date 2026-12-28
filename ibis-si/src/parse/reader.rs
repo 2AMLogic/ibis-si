@@ -230,6 +230,20 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     diagnostics.push(error(reason));
                 }
             }
+            // Package models replace the [Package] and [Pin] parasitics
+            // (section 7.2). They are kept as text, but the component notes
+            // that it names one.
+            "package model"
+            | "alternate package models"
+            | "pin mapping"
+            | "interconnect model group" => {
+                if let Owner::Component(index) = owner {
+                    let component = &mut file.components[index];
+                    component.package_model.get_or_insert(line);
+                }
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
             "model selector" => {
                 owner = Owner::File;
                 file.model_selectors.push(section.selector(diagnostics));
