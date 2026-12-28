@@ -911,6 +911,13 @@ impl Buffer<'_> {
                     )));
                 }
                 let pin = first;
+                if component.circuit_call.is_some() {
+                    return Err(fail(format!(
+                        "component {:?} connects pins to an external circuit with \
+                         [Circuit Call], which is not simulated (pin {:?}, model {:?})",
+                        component.name, pin.name, pin.model
+                    )));
+                }
                 let package = component
                     .package(pin, self.corner)
                     .map_err(|error| fail(format!("the package of pin {pin:?}: {error}")))?;
@@ -923,6 +930,20 @@ impl Buffer<'_> {
         let model_type = section
             .model_type
             .ok_or_else(|| fail(format!("model {:?} states no Model_type", section.name)))?;
+        // Simulating the native tables alone would ignore what these state.
+        if model_type.ends_with("_diff") {
+            return Err(fail(format!(
+                "model {:?} is a {model_type} model, a true differential buffer, \
+                 which is not simulated",
+                section.name
+            )));
+        }
+        if let Some(keyword) = section.unread_behaviour {
+            return Err(fail(format!(
+                "model {:?} uses [{keyword}], which is not simulated",
+                section.name
+            )));
+        }
         if self.driver && !drivable(model_type) {
             return Err(fail(format!(
                 "model {:?} is a {model_type} model, which cannot drive; a driver needs \
@@ -1007,8 +1028,8 @@ impl Buffer<'_> {
 }
 
 /// Whether a `Model_type` has output tables to drive with, as IBIS 7.2
-/// §6.1 gives them: the output, I/O, three-state and open models, in their
-/// ECL and differential forms.
+/// §6.1 gives them: the output, I/O, three-state and open models, and their
+/// ECL forms.
 fn drivable(model_type: &str) -> bool {
     matches!(
         base(model_type),
@@ -1033,11 +1054,9 @@ fn receivable(model_type: &str) -> bool {
     )
 }
 
-/// A `Model_type` without its `_ECL` and `_diff` suffixes.
+/// A `Model_type` without its `_ECL` suffix.
 fn base(model_type: &str) -> &str {
-    model_type
-        .trim_end_matches("_ECL")
-        .trim_end_matches("_diff")
+    model_type.trim_end_matches("_ECL")
 }
 
 /// The one item of `items` named `name`, or why there is not exactly one.

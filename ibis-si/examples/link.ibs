@@ -55,6 +55,7 @@ C_comp        2p     NA     NA
 |
 [POWER Clamp]
 | V            typ    min    max
+3.3           0      NA     NA
 0             0      NA     NA
 -0.6          5m     NA     NA
 -0.7          20m    NA     NA

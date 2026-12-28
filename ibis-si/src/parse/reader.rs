@@ -312,6 +312,25 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     }
                 }
             }
+            // These change what a buffer does electrically. They are kept
+            // as text, but their [Model] or [Component] notes them.
+            "external model" | "add submodel" | "driver schedule" | "rgnd" | "rpower" | "rac"
+            | "cac" => {
+                if let Owner::Model(index) = owner {
+                    let model = &mut file.models[index];
+                    model.unread_behaviour.get_or_insert(section.keyword);
+                }
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "circuit call" => {
+                if let Owner::Component(index) = owner {
+                    let component = &mut file.components[index];
+                    component.circuit_call.get_or_insert(line);
+                }
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
             "submodel" => {
                 owner = Owner::Submodel;
                 diagnostics.push(retained(&section));

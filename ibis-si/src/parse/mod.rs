@@ -348,6 +348,10 @@ pub struct Component<'a> {
     /// Model Group]`. Section 7.2 ranks each above `[Package]` and `[Pin]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_model: Option<usize>,
+    /// The line of a `[Circuit Call]`, which connects pins to an
+    /// `[External Circuit]` the reader does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_call: Option<usize>,
     #[serde(serialize_with = "preview")]
     pub pins: Vec<Pin<'a>>,
 }
@@ -503,6 +507,12 @@ pub struct ModelSection<'a> {
     pub rising: Vec<WaveformSection>,
     #[serde(serialize_with = "preview")]
     pub falling: Vec<WaveformSection>,
+    /// The first keyword under this `[Model]` that replaces or adds to its
+    /// electrical behaviour and that the reader does not read: `[External
+    /// Model]`, `[Add Submodel]`, `[Driver Schedule]`, `[Rgnd]`,
+    /// `[Rpower]`, `[Rac]` or `[Cac]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_behaviour: Option<&'a str>,
 }
 
 impl ModelSection<'_> {

@@ -1013,3 +1013,48 @@ fn a_request_over_the_limit_is_refused_without_reading_it_all() {
     let message = stderr(&output);
     assert!(message.contains("the request exceeds"), "{message}");
 }
+
+#[test]
+fn a_buffer_with_behaviour_the_solver_cannot_run_is_refused() {
+    let dir = Scratch::new("unread-behaviour");
+    let refused = |file: String, expected: &str| {
+        dir.write("link.ibs", &file);
+        // Asking to run despite findings does not lift the refusal.
+        for tail in ["", r#","ignore_findings": true"#] {
+            let output = dir.run(&build(EDGE, tail));
+            assert_eq!(output.status.code(), Some(2), "{expected}");
+            let message = stderr(&output);
+            assert!(message.contains(expected), "{message}");
+        }
+    };
+    // A single-ended external load, and the others a [Model] can state.
+    for keyword in [
+        "External Model",
+        "Add Submodel",
+        "Driver Schedule",
+        "Rgnd",
+        "Rpower",
+        "Rac",
+        "Cac",
+    ] {
+        let file = LINK.replace("[End]", &format!("[{keyword}]\n[End]"));
+        refused(
+            file,
+            &format!(r#"driver: link.ibs: model "PushPull" uses [{keyword}]"#),
+        );
+    }
+    for kind in ["I/O_diff", "Input_diff", "Output_diff", "3-state_diff"] {
+        let file = LINK.replace("Model_type    I/O", &format!("Model_type    {kind}"));
+        refused(
+            file,
+            &format!(
+                r#"driver: link.ibs: model "PushPull" is a {kind} model, a true differential"#
+            ),
+        );
+    }
+    let file = LINK.replace("[Model]  ", "[Circuit Call] Load\n[Model]  ");
+    refused(
+        file,
+        r#"[Circuit Call], which is not simulated (pin "A", model "PushPull")"#,
+    );
+}
