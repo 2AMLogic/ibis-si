@@ -519,7 +519,7 @@ fn inconsistent_lines_are_refused() {
     net.lines[0].rlgc = None;
     assert!(net.simulate().is_err());
     type Change<'a> = (fn(&mut Rlgc), &'a str);
-    let changes: [Change; 13] = [
+    let changes: [Change; 14] = [
         (|l: &mut Rlgc| l.l_h_per_m = 0.0, "positive length"),
         (|l: &mut Rlgc| l.c_f_per_m = -1e-12, "positive length"),
         (|l: &mut Rlgc| l.r_ohm_per_m = -1.0, "positive length"),
@@ -546,6 +546,7 @@ fn inconsistent_lines_are_refused() {
         ),
         (|l: &mut Rlgc| l.loss_tangent = Some(0.0), "loss_tangent"),
         (|l: &mut Rlgc| l.loss_tangent = Some(1.5), "loss_tangent"),
+        (|l: &mut Rlgc| l.loss_tangent = Some(0.15), "loss_tangent"),
         (|l: &mut Rlgc| l.fit_tolerance = Some(0.0), "fit_tolerance"),
         (
             |l: &mut Rlgc| l.fit_tolerance = Some(f64::NAN),
@@ -767,22 +768,27 @@ impl std::ops::Div for Z {
     }
 }
 
-/// The line equations at `ω` for the 0.3 m skin-and-dielectric line of
+/// The line equations at `ω` for the 0.2 m skin-and-dielectric line of
 /// the test below, written out from the module's definitions: `Z`, `Y`,
 /// `γ = √(ZY)`, `Y₀ = √(Y/Z)`, and the voltage transfer from the near
 /// end to a 50 ohm load at the far end,
 /// `Y₀·csch(γd)/(Y₀·coth(γd) + 1/50)`, with
 /// `csch(x) = 2e^{−x}/(1 − e^{−2x})` and `coth(x) = (1 + e^{−2x})/(1 − e^{−2x})`.
 fn loaded_end_response(omega: f64) -> Z {
-    let (r, l, c, length) = (0.05, 250e-9, 100e-12, 0.3);
+    let (r, l, c, length) = (0.05, 250e-9, 100e-12, 0.2);
     let (dr, w1) = (20.0, 2.0 * PI * 1e9);
     let (tangent, low, high) = (0.02, 1e3, 1e12);
-    let k = 2.0 * tangent / (PI - tangent);
+    // The tangent is ε″/ε′ = k·b/(1 + k·a) at the band's centre.
+    let terms = |f: f64| {
+        let a = ((high * high + f * f) / (low * low + f * f)).sqrt().ln();
+        (a, (f / low).atan() - (f / high).atan())
+    };
+    let (a, b) = terms(f64::sqrt(low * high));
+    let k = tangent / (b - tangent * a);
     let skin = dr * (omega / w1).sqrt();
     let z = Z(r + skin, omega * l + skin);
     let f = omega / (2.0 * PI);
-    let a = ((high * high + f * f) / (low * low + f * f)).sqrt().ln();
-    let b = (f / low).atan() - (f / high).atan();
+    let (a, b) = terms(f);
     let y = Z(omega * c * k * b, omega * c * (1.0 + k * a));
     let gamma = (z * y).sqrt() * length;
     let y0 = (y / z).sqrt();
@@ -794,7 +800,7 @@ fn loaded_end_response(omega: f64) -> Z {
 
 /// A pulse through a line with skin effect and dielectric loss has the
 /// frequency response of the line equations. A 1 ns pulse from an ideal
-/// source travels 0.3 m of 0.05 Ω/m, 250 nH/m and 100 pF/m with 20 Ω/m
+/// source travels 0.2 m of 0.05 Ω/m, 250 nH/m and 100 pF/m with 20 Ω/m
 /// of skin resistance at 1 GHz and a loss tangent of 0.02 into 50 ohms,
 /// for 20 ns at a 25 ps step. The ratio of the far and near ends'
 /// transforms is read at the first 13 bins, 50 MHz to 650 MHz, inside
@@ -805,7 +811,7 @@ fn loaded_end_response(omega: f64) -> Z {
 #[test]
 fn pulse_response_matches_the_line_equations_in_frequency() {
     let (dt, samples, pulse) = (2.5e-11, 800, 40);
-    let mut line = rlgc(0.3, 0.05, L_PER_M, 0.0, C_PER_M);
+    let mut line = rlgc(0.2, 0.05, L_PER_M, 0.0, C_PER_M);
     line.skin = Some(Skin {
         r_ohm_per_m: 20.0,
         f_hz: 1e9,
@@ -847,6 +853,27 @@ fn pulse_response_matches_the_line_equations_in_frequency() {
     }
     assert!(worst_m < 3e-3, "{worst_m:e}");
     assert!(worst_p < 3e-3, "{worst_p:e}");
+}
+
+/// The dielectric's extra delay over `length_m·√(LC)` is left to the
+/// fit's poles, so a long enough line is refused, not simulated: 0.3 m
+/// at a loss tangent of 0.02 and a 25 ps step needs residues over the
+/// limit.
+#[test]
+fn long_dielectric_line_is_refused_as_unreliable() {
+    let mut line = rlgc(0.3, 0.05, L_PER_M, 0.0, C_PER_M);
+    line.skin = Some(Skin {
+        r_ohm_per_m: 20.0,
+        f_hz: 1e9,
+    });
+    line.loss_tangent = Some(0.02);
+    let load = Node {
+        r_ohm: Some(50.0),
+        ..node("rx")
+    };
+    let net = stepped(0.0, 1.0, load, lossy("tx", "rx", line), 2.5e-11, 800);
+    let error = net.simulate().unwrap_err();
+    assert!(matches!(error, Error::UnreliableFit { .. }), "{error}");
 }
 
 /// The same input gives the same bytes, the report lists one fit per

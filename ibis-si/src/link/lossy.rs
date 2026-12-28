@@ -26,8 +26,16 @@
 //! ```
 //!
 //! so that its loss tangent is nearly constant across that band while
-//! its permittivity falls logarithmically; `k` is chosen for the stated
-//! tangent at the band's centre. `c_f_per_m` is the capacitance at
+//! its permittivity falls logarithmically. With `ε*/ε_∞ = ε' − jε''`,
+//! `ε' = 1 + k·a` and `ε'' = k·b`, where
+//! `a = ½·ln((f_h² + f²)/(f_l² + f²))` and
+//! `b = atan(f/f_l) − atan(f/f_h)`. The stated tangent `t` is `ε''/ε'` at
+//! the band's centre `√(f_l·f_h)`, about 31.6 MHz, so
+//! `k = t/(b − t·a)` with `a` and `b` there. That has a positive solution
+//! only for `t < b/a`, about 0.1516, and a tangent of 0.15 or more is
+//! refused. Away from the centre the tangent drifts, rising with
+//! frequency: for `t = 0.02` it is 0.0209 at 1 GHz and 0.0214 at 10 GHz,
+//! and the drift grows with `t`. `c_f_per_m` is the capacitance at
 //! `ε_∞`, which sets the delay `d·√(LC)` of the wavefront. Both loss
 //! terms vanish at DC.
 //!
@@ -43,6 +51,13 @@
 //! infinite frequency; they are what gets fitted. The fit is made over
 //! the frequencies a run can resolve, from `1/(10·samples·step_s)` to
 //! the Nyquist frequency `1/(2·step_s)`.
+//!
+//! Only the front delay `d·√(LC)` is extracted. The dielectric's
+//! permittivity in the band is above `ε_∞`, and the extra delay that
+//! gives is left to the poles of `Ã`, which follow it poorly once it
+//! spans several steps. Such a line, long or finely stepped, is refused:
+//! with a tangent of 0.02, 0.3 m of 250 nH/m and 100 pF/m line at a 25 ps
+//! step is already over the residue limit.
 
 use super::fit::{fit, Cx, Fit, DENSITIES};
 use super::RESIDUE_LIMIT;
@@ -50,6 +65,19 @@ use super::{Error, Rlgc, Skin};
 
 /// The band in hertz over which the dielectric has its loss tangent.
 const DIELECTRIC_BAND_HZ: (f64, f64) = (1e3, 1e12);
+
+/// The loss tangents at or above this are refused: the dielectric model
+/// cannot reach `b/a ≈ 0.1516` at its band's centre.
+const LOSS_TANGENT_LIMIT: f64 = 0.15;
+
+/// The dielectric's `a` and `b` at `f` hertz:
+/// `ln((f_h + jf)/(f_l + jf)) = a − jb`.
+fn debye_terms(f: f64) -> (f64, f64) {
+    let (low, high) = DIELECTRIC_BAND_HZ;
+    let a = ((high * high + f * f) / (low * low + f * f)).sqrt().ln();
+    let b = (f / low).atan() - (f / high).atan();
+    (a, b)
+}
 
 /// The line's parameters, with the limits of its two functions.
 pub(super) struct Exact {
@@ -60,8 +88,8 @@ pub(super) struct Exact {
     c: f64,
     /// The skin effect's `(ΔR₁, ω₁)`.
     skin: Option<(f64, f64)>,
-    /// The dielectric's `k` and the band's edges in hertz.
-    dielectric: Option<(f64, f64, f64)>,
+    /// The dielectric's `k`.
+    dielectric: Option<f64>,
     /// The transit time `d·√(LC)` of the wavefront.
     pub delay: f64,
     /// `Y₀` at infinite frequency, `√(C/L)`.
@@ -137,12 +165,14 @@ impl Exact {
             .transpose()?;
         let dielectric = loss_tangent
             .map(|tangent| {
-                if !(tangent.is_finite() && tangent > 0.0 && tangent < 1.0) {
-                    return Err(Error::Invalid("loss_tangent must be positive and below 1"));
+                if !(tangent > 0.0 && tangent < LOSS_TANGENT_LIMIT) {
+                    return Err(Error::Invalid(
+                        "loss_tangent must be positive and below 0.15, the limit of the dielectric model",
+                    ));
                 }
                 let (low, high) = DIELECTRIC_BAND_HZ;
-                let k = 2.0 * tangent / (std::f64::consts::PI - tangent);
-                Ok((k, low, high))
+                let (a, b) = debye_terms((low * high).sqrt());
+                Ok(tangent / (b - tangent * a))
             })
             .transpose()?;
         if g > 0.0 && r == 0.0 {
@@ -216,11 +246,8 @@ impl Exact {
     /// The shunt admittance per metre at `ω`.
     fn shunt(&self, omega: f64) -> Cx {
         let mut y = Cx::new(self.g, omega * self.c);
-        if let Some((k, low, high)) = self.dielectric {
-            let f = omega / (2.0 * std::f64::consts::PI);
-            // ln((f_h + jf)/(f_l + jf)) = ln|f_h + jf| − ln|f_l + jf| + j·(atan(f/f_l) − atan(f/f_h)).
-            let a = ((high * high + f * f) / (low * low + f * f)).sqrt().ln();
-            let b = (f / low).atan() - (f / high).atan();
+        if let Some(k) = self.dielectric {
+            let (a, b) = debye_terms(omega / (2.0 * std::f64::consts::PI));
             y.re += omega * self.c * k * b;
             y.im *= 1.0 + k * a;
         }
@@ -280,5 +307,41 @@ impl Exact {
             }
         }
         best.expect("a density is tried")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ε''/ε'` of a line's shunt admittance at `f` hertz, by definition:
+    /// with no conductance `Y = jωC·(ε' − jε'')/ε_∞`, so it is `Re Y/Im Y`.
+    fn realized(tangent: f64, f: f64) -> f64 {
+        let exact = Exact::new(&Rlgc {
+            length_m: 0.3,
+            r_ohm_per_m: 0.0,
+            l_h_per_m: 250e-9,
+            g_s_per_m: 0.0,
+            c_f_per_m: 100e-12,
+            skin: None,
+            loss_tangent: Some(tangent),
+            fit_tolerance: None,
+        })
+        .unwrap();
+        let y = exact.shunt(2.0 * std::f64::consts::PI * f);
+        y.re / y.im
+    }
+
+    /// The requested tangent is realized at the centre of the dielectric's
+    /// band, and drifts from it elsewhere as the module documents.
+    #[test]
+    fn loss_tangent_is_realized_at_the_band_centre() {
+        let centre = (1e3_f64 * 1e12).sqrt();
+        for tangent in [0.002, 0.02, 0.1, 0.149] {
+            let got = realized(tangent, centre);
+            assert!((got / tangent - 1.0).abs() < 1e-12, "{tangent}: {got}");
+        }
+        assert!((realized(0.02, 1e9) - 0.0209).abs() < 5e-5);
+        assert!((realized(0.02, 1e10) - 0.0214).abs() < 5e-5);
     }
 }

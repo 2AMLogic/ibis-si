@@ -1581,7 +1581,7 @@ struct End {
     x: Vec<f64>,
     history: Vec<f64>,
     v: f64,
-    /// The current the admittance's past contributes at the midpoint.
+    /// The current the admittance's past contributes at the interval's end.
     h: f64,
     /// The current the far end's wave brings, `A·fₘ`.
     j: f64,
@@ -1633,6 +1633,8 @@ impl Lossy {
         if ![g, y_dc, a_dc].iter().all(|x| x.is_finite()) {
             return Err(Error::NonFinite);
         }
+        // `Y₀(∞) = √(C/L) > 0`, so the fit's step conductance is positive.
+        let g = positive(g, "invalid characteristic admittance")?;
         // No wave launched during the run can return from beyond its horizon.
         let mut steps = (exact.delay / dt).min(samples as f64);
         if (steps - steps.round()).abs() <= 4.0 * f64::EPSILON * steps {
@@ -1710,7 +1712,7 @@ impl Lossy {
         for (p, &i) in self.ends.iter().enumerate() {
             let v = nodes[i].v;
             let end = &mut self.state[p];
-            // Y₀·v at the midpoint: the new sample's weight and the history.
+            // Y₀·v at the interval's end: the new sample's weight and the history.
             for ((term, x), history) in self.admittance.iter().zip(&mut end.x).zip(&end.history) {
                 *x = *history + term.after * v;
             }

@@ -45,7 +45,8 @@
 //! `r_ohm_per_m·(1 + j)·√(f/f_hz)` to the series impedance per metre, so
 //! that its resistance grows as `√f` and the internal inductance that
 //! keeps it causal falls as `1/√f`; a resistance alone would not be
-//! causal. The loss tangent is nearly constant from 1 kHz to 1 THz with
+//! causal. The loss tangent is nearly constant from 1 kHz to 1 THz, and is
+//! the stated one at the centre of that band, about 31.6 MHz, with
 //! the logarithmically falling permittivity that the Kramers–Kronig
 //! relations give it, by the model of Djordjevic et al., IEEE Trans.
 //! Electromagnetic Compatibility 43(4), 2001. The module documentation of
@@ -577,8 +578,11 @@ pub struct Rlgc {
     /// The skin effect. Absent for a resistance that stays at its DC value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<Skin>,
-    /// The dielectric's loss tangent, nearly constant from 1 kHz to
-    /// 1 THz. Absent for a lossless dielectric.
+    /// The dielectric's loss tangent at 31.6 MHz, the centre of the
+    /// model's band from 1 kHz to 1 THz: positive and below 0.15. It
+    /// drifts upwards with frequency; a requested 0.02 is 0.0209 at
+    /// 1 GHz and 0.0214 at 10 GHz, and the drift grows with the tangent.
+    /// Absent for a lossless dielectric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss_tangent: Option<f64>,
     /// The largest fit error accepted, relative to each fitted function's
