@@ -11,7 +11,8 @@ the live queue is the issue tracker.
 The CLI inspects IBIS file structure and reports line-numbered diagnostics.
 The library checks in-memory buffer tables, derives the switching
 coefficients of an edge from its V-T waveforms, replays the edge into a
-load or through a lossless link from its DC operating point, and simulates
+load or through a lossless link from its DC operating point, drives a link
+with a bit pattern of both edges, and simulates
 lossless links with linear sources and loads. CI runs the licence gate,
 formatting, Clippy and tests including the ngspice and ibischk comparisons.
 

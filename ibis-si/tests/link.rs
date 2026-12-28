@@ -51,6 +51,57 @@ fn check(w: &Waveform, name: &str, sample: usize, expected: f64, tolerance: f64)
 }
 
 #[test]
+fn numerical_link_errors_report_the_failing_sample() {
+    let step = 5e-12;
+    let mut net = Netlist {
+        step_s: step,
+        samples: 2,
+        nodes: vec![
+            Node {
+                source: Some(Source {
+                    volts: 1e308,
+                    r_ohm: 0.0,
+                    start: 0,
+                    stop: None,
+                }),
+                ..node("tx")
+            },
+            Node {
+                source: Some(Source {
+                    volts: -1e308,
+                    r_ohm: 0.0,
+                    start: 1,
+                    stop: None,
+                }),
+                ..node("rx")
+            },
+        ],
+        lines: vec![line("tx", "rx", 50.0, step)],
+    };
+    // The incident voltage reaches rx just as its ideal source drives
+    // the opposite voltage. Both node voltages are finite, but v - a is not.
+    assert!(matches!(
+        net.simulate(),
+        Err(Error::NumericalFailure { sample: 1, time_s, reason: "travelling wave overflow" })
+            if time_s == 1.5 * step
+    ));
+    // A finite voltage and resistance can still produce a source current
+    // too large to represent when the pulse begins in the second sample.
+    net.nodes[0].source = None;
+    net.nodes[1].source = Some(Source {
+        volts: 1e200,
+        r_ohm: 1e-150,
+        start: 1,
+        stop: None,
+    });
+    assert!(matches!(
+        net.simulate(),
+        Err(Error::NumericalFailure { sample: 1, time_s, reason: "node solution overflow" })
+            if time_s == 1.5 * step
+    ));
+}
+
+#[test]
 fn resistive_lattice_at_both_ends_for_six_round_trips() {
     // Z0 = 50, Rs = 25. A 1 V step launches 2/3 V, gamma_s = -1/3.
     for (r_ohm, gamma_l) in [

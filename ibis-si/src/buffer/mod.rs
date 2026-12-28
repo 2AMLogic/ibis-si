@@ -352,6 +352,13 @@ impl Coefficients {
         &self.times
     }
 
+    /// The time of the last interval, in the trace's own time as
+    /// [`Self::start_s`] is. From it [`Self::at`] holds the last solved
+    /// coefficients.
+    pub fn end_s(&self) -> f64 {
+        self.times.last().copied().unwrap_or(self.start_s)
+    }
+
     /// `Ku(t)` at each of [`Self::times`].
     pub fn pullup(&self) -> &[f64] {
         &self.pullup
@@ -391,7 +398,7 @@ impl Coefficients {
 }
 
 /// Position of a time within a finite, increasing pair of endpoints.
-fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
+pub(crate) fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
     let width = end - start;
     if width.is_finite() {
         (time - start) / width

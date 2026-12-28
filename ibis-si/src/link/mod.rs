@@ -106,7 +106,7 @@
 //!
 //! # IBIS receiver and package
 //!
-//! [`Netlist::simulate_with`] adds buffers in their non-driving state, as
+//! [`Netlist::simulate_with`] and [`Netlist::drive_pattern_with`] add buffers in their non-driving state, as
 //! [`Receiver`]s, at any nodes but the driver's: an input model, or an I/O
 //! or three-state buffer that is off. A receiver holds the model's clamp
 //! tables and die capacitance in one corner; its output tables are not
@@ -201,9 +201,115 @@
 //! fails. A die behind a package resistance whose tables fall faster than
 //! that resistance allows has several die voltages at some pin voltage;
 //! such a link has no single operating point either.
+//!
+//! # Bit patterns
+//!
+//! [`Netlist::drive_pattern`] drives a node with a [`PatternDriver`]: the
+//! same tables under the coefficients of both edges of one corner, switched
+//! by a bit pattern at a unit interval. The run starts from the DC
+//! operating point of the first bit's state, solved as above. Bit `k`
+//! occupies `[k · ui_s, (k + 1) · ui_s)`. At each change of bit, the
+//! boundary is the stimulus time and corresponds to that edge's own
+//! [`Coefficients::start_s`]. [IBIS 7.2 §6.1] uses the first row of each
+//! waveform table as the stimulus reference, allows a lead-in delay, and
+//! calls for the first and last voltages to represent the DC values before
+//! and after switching.
+//!
+//! The first edge plays exactly as it does with [`Netlist::drive`]. When
+//! the previous trace has ended by the next bit boundary, its last value
+//! is held up to that boundary and the new trace plays from its reference
+//! time. The coefficients jump by the new first value minus the old last
+//! value if those values differ. Before the first edge, the comparison is
+//! with the ideal coefficients of the starting bit.
+//!
+//! If the previous trace is still playing at the boundary, it continues
+//! through the new edge's lead-in. The lead-in ends at the last initial
+//! midpoint before either coefficient departs from its ideal starting
+//! value by more than `1e-9`. With fewer than two such initial midpoints,
+//! or a wholly flat trace, the reference time is used. Switches occur in
+//! bit order. If unequal lead-ins would reverse their order, the later
+//! switch occurs at the earlier switch's time.
+//!
+//! At that switch, playback continues from the reached coefficient pair.
+//! The solver finds the first matching level on the new trace after its
+//! lead-in, using `(Ku − Kd)/2` as the level for rising and `(Kd − Ku)/2`
+//! for falling. A level below the start of the new trace uses the end of
+//! its lead-in. Any difference between the reached pair and the matched
+//! pair is faded linearly to zero by [`Coefficients::end_s`]. If the new
+//! trace never reaches the level with playback time remaining, the solver
+//! interpolates from the reached pair to the new trace's last pair over
+//! its post-delay duration. This keeps the coefficients continuous at an
+//! overlapping switch and lets the new edge settle at its measured end.
+//!
+//! The overlap rule adapts A. Muranyi's [over-clocking algorithm], which
+//! separates the buffer delay and resumes the opposite V-T curve at the
+//! reached voltage (slides 6, 9 and 14). Here the matching and interpolation
+//! are performed in coefficient space so each sample can solve its pad
+//! voltage against the actual link and the nonlinear output tables.
+//!
+//! ```
+//! # use ibis_si::buffer::derive;
+//! # use ibis_si::check::Edge;
+//! use ibis_si::link::{Driver, Line, Netlist, Node, PatternDriver};
+//! # use ibis_si::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
+//! # let iv = |f: fn(f64) -> f64| {
+//! #     [-3.3, 0.0, 6.6]
+//! #         .iter()
+//! #         .map(|&v| IvPoint { voltage: v, current: Corners::uniform(f(v)) })
+//! #         .collect()
+//! # };
+//! # let edge = |points: [(f64, f64); 3]| Waveform {
+//! #     fixture: Fixture { r_fixture: 50.0, ..Fixture::default() },
+//! #     points: points
+//! #         .map(|(time, voltage)| WaveformPoint { time, voltage: Corners::uniform(voltage) })
+//! #         .to_vec(),
+//! # };
+//! # let model = Model {
+//! #     voltage_range: Some(Corners::uniform(3.3)),
+//! #     c_comp: Some(Corners::uniform(2e-12)),
+//! #     pullup: Some(iv(|v| -v / 40.0)),
+//! #     pulldown: Some(iv(|v| v / 25.0)),
+//! #     rising: vec![edge([(0.0, 0.0), (2e-9, 1.2), (4e-9, 3.3 * 50.0 / 90.0)])],
+//! #     falling: vec![edge([(0.0, 3.3 * 50.0 / 90.0), (2e-9, 1.2), (4e-9, 0.0)])],
+//! #     ..Model::default()
+//! # };
+//! # let netlist = Netlist {
+//! #     step_s: 5e-10, samples: 16,
+//! #     nodes: vec![Node { name: "tx".into(), ..Node::default() }, Node { name: "rx".into(), ..Node::default() }],
+//! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
+//! # };
+//! let rising = derive(&model, Corner::Typ, Edge::Rising)?;
+//! let falling = derive(&model, Corner::Typ, Edge::Falling)?;
+//! // One transition is the single edge, sample for sample.
+//! let bits = [false, true];
+//! let wave = netlist.drive_pattern(PatternDriver {
+//!     node: "tx", model: &model, rising: &rising, falling: &falling, bits: &bits, ui_s: 2e-9,
+//! })?;
+//! let single = netlist.drive(Driver { node: "tx", model: &model, coefficients: &rising, start_s: 2e-9, package: None })?;
+//! assert_eq!(wave.volts["tx"], single.volts["tx"]);
+//! // Closely spaced edges can switch direction before a trace ends.
+//! let bits = [false, true, false, true];
+//! let wave = netlist.drive_pattern(PatternDriver {
+//!     node: "tx", model: &model, rising: &rising, falling: &falling, bits: &bits, ui_s: 1e-9,
+//! })?;
+//! assert!(wave.volts["tx"][..2].iter().all(|&v| v == 0.0));
+//! assert!(wave.volts["tx"].iter().all(|v| v.is_finite()));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The pattern has 1 to [`MAX_BITS`] bits and a finite, positive unit
+//! interval; the coefficients share a corner and are the rising and the
+//! falling edge. Output-table and numerical failures during a sample report
+//! its index and midpoint time.
+//!
+//! [IBIS 7.2 §6.1]: https://ibis.org/ver7.2/ver7_2.pdf#page=105
+//! [over-clocking algorithm]: https://ibis.org/summits/jun03b/muranyi2.pdf
+//! [`Coefficients::start_s`]: crate::buffer::Coefficients::start_s
+//! [`Coefficients::end_s`]: crate::buffer::Coefficients::end_s
 
 mod solver;
 
+use solver::Placed;
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
@@ -218,6 +324,9 @@ pub const MAX_SAMPLES: usize = 1_000_000;
 /// Maximum number of crossings listed per threshold in a receiver's
 /// report. The report counts all of them.
 pub const MAX_CROSSINGS: usize = 4096;
+
+/// Maximum number of bits in a pattern driving a link.
+pub const MAX_BITS: usize = 1_000_000;
 
 /// A connected chain or tee with 2 to 64 distinct nodes, or with a
 /// [`Driver`], 1 to 64.
@@ -262,7 +371,7 @@ pub struct Source {
 
 /// An IBIS buffer driving one node: the model's tables under the switching
 /// coefficients of one edge, in the corner the coefficients name. Its die
-/// capacitance and whatever the node already holds connect in parallel.
+/// capacitance sits at the die, behind the package if one is supplied.
 #[derive(Clone, Copy, Debug)]
 pub struct Driver<'a> {
     /// The driven node, by name.
@@ -327,6 +436,25 @@ pub struct Receiver<'a> {
     pub vinl: Option<f64>,
     /// `Vinh` of the model. `None` reports no crossings.
     pub vinh: Option<f64>,
+}
+
+/// An IBIS buffer driving one node with a bit pattern: the model's tables
+/// under the switching coefficients of both edges of one corner that
+/// [`crate::buffer::derive`] solved. The module documentation describes
+/// playback for separated and overlapping edges.
+#[derive(Clone, Copy, Debug)]
+pub struct PatternDriver<'a> {
+    /// The driven node, by name.
+    pub node: &'a str,
+    pub model: &'a Model,
+    /// The rising edge, in the corner the tables are read in.
+    pub rising: &'a Coefficients,
+    /// The falling edge, in the same corner.
+    pub falling: &'a Coefficients,
+    /// The bits in order, 1 for the high state: 1 to [`MAX_BITS`] of them.
+    pub bits: &'a [bool],
+    /// The unit interval in seconds: finite and positive.
+    pub ui_s: f64,
 }
 
 /// Bidirectional line between two named nodes.
@@ -448,6 +576,8 @@ pub enum Error {
     Json(serde_json::Error),
     Invalid(&'static str),
     SampleLimit,
+    /// More than [`MAX_BITS`] bits in a pattern.
+    BitLimit,
     /// A buffer's tables in its corner: [`crate::buffer::Error`].
     Buffer(crate::buffer::Error),
     /// The initial state gives the link no single DC operating point: a
@@ -467,7 +597,14 @@ pub enum Error {
         sample: usize,
         time_s: f64,
     },
-    /// An intermediate value is not finite.
+    /// A numerical failure during a sample, with the same meaning for
+    /// `sample` and `time_s` as [`Self::NoSolution`].
+    NumericalFailure {
+        sample: usize,
+        time_s: f64,
+        reason: &'static str,
+    },
+    /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
 
@@ -477,6 +614,7 @@ impl fmt::Display for Error {
             Self::Json(err) => err.fmt(f),
             Self::Invalid(reason) => f.write_str(reason),
             Self::SampleLimit => write!(f, "waveform exceeds {MAX_SAMPLES} voltage samples"),
+            Self::BitLimit => write!(f, "a pattern has more than {MAX_BITS} bits"),
             Self::Buffer(err) => write!(f, "a buffer: {err}"),
             Self::NoOperatingPoint => {
                 f.write_str("the link has no single DC operating point in the initial state")
@@ -489,6 +627,9 @@ impl fmt::Display for Error {
                 f,
                 "a buffer's die has several voltages at sample {sample}, time {time_s} s"
             ),
+            Self::NumericalFailure { sample, time_s, reason } => {
+                write!(f, "{reason} at sample {sample}, time {time_s} s")
+            }
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }
     }
@@ -527,6 +668,32 @@ impl Netlist {
     pub fn simulate_with(
         &self,
         driver: Option<&Driver<'_>>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.run(driver.map(Placed::edge).transpose()?, receivers)
+    }
+
+    /// Drive the link from its first bit's DC state, switching at each
+    /// transition according to the rule in the module documentation.
+    pub fn drive_pattern(&self, driver: PatternDriver<'_>) -> Result<Waveform, Error> {
+        self.drive_pattern_with(driver, None, &[])
+    }
+
+    /// Drive a bit pattern through the driver's package and load the link
+    /// with the given receivers. Each receiver reports its die voltage in
+    /// the same way as [`Self::simulate_with`].
+    pub fn drive_pattern_with(
+        &self,
+        driver: PatternDriver<'_>,
+        package: Option<Package>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.run(Some(Placed::pattern(&driver, package)?), receivers)
+    }
+
+    fn run(
+        &self,
+        driver: Option<Placed<'_, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
         let mut link = solver::Link::new(self, driver, receivers)?;

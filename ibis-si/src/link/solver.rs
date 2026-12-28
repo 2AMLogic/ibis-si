@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Crossings, Driver, Error, Line, Netlist, Node, Overshoot, Package, Receiver, ReceiverReport,
-    Source, MAX_SAMPLES,
+    Crossings, Driver, Error, Line, Netlist, Node, Overshoot, Package, PatternDriver, Receiver,
+    ReceiverReport, Source, MAX_BITS, MAX_SAMPLES,
 };
 use crate::buffer::Missing as BufferMissing;
-use crate::buffer::{scan, Coefficients, Failure, Outside, Tables};
-use crate::check::TableKind;
+use crate::buffer::{scan, time_fraction, Coefficients, Failure, Outside, Tables};
+use crate::check::{Edge, TableKind};
 use crate::model::{Corner, Model};
 use Error::Invalid;
 
@@ -18,7 +18,6 @@ pub(super) struct Link<'a> {
     receivers: Vec<(usize, Reading)>,
 }
 
-/// The rails and thresholds a receiver's report reads.
 /// Every node's pin trace, and the die trace of each node whose buffer sits
 /// behind a series element.
 pub(super) struct Traces {
@@ -26,47 +25,50 @@ pub(super) struct Traces {
     pub(super) dies: Vec<Option<Vec<f64>>>,
 }
 
-pub(super) struct Reading {
+/// The rails and thresholds a receiver's report reads.
+struct Reading {
     low: f64,
     high: f64,
     vinl: Option<f64>,
     vinh: Option<f64>,
 }
 
-/// Which end of the link a buffer goes to, for the error messages.
-#[derive(Clone, Copy)]
-enum Role {
-    Driver,
-    Receiver,
-}
-
-impl Role {
-    fn unknown(self) -> &'static str {
-        match self {
-            Self::Driver => "unknown driver node",
-            Self::Receiver => "unknown receiver node",
-        }
-    }
-
-    fn pinned(self) -> &'static str {
-        match self {
-            Self::Driver => "a driver cannot be at a short or an ideal source",
-            Self::Receiver => "a receiver cannot be at a short or an ideal source",
-        }
-    }
-}
-
-/// A buffer on its way to a node: the driver's, or a receiver's. The
-/// coefficients outlive the link; the names and models need only outlive
-/// the call.
-struct Placed<'a, 'b> {
-    name: &'b str,
+/// A buffer assigned to a pin. Only the switching coefficients are
+/// borrowed for the duration of the simulation.
+pub(super) struct Placed<'a, 'b> {
+    node: &'b str,
     model: &'b Model,
-    corner: Corner,
-    coefficients: Option<&'a Coefficients>,
-    start_s: f64,
+    trace: Trace<'a>,
     package: Option<Package>,
-    role: Role,
+}
+
+impl<'a> Placed<'a, 'a> {
+    pub(super) fn edge(driver: &Driver<'a>) -> Result<Self, Error> {
+        if !(driver.start_s.is_finite() && driver.start_s >= 0.0) {
+            return Err(Invalid("driver start_s must be finite and nonnegative"));
+        }
+        Ok(Self {
+            node: driver.node,
+            model: driver.model,
+            trace: Trace::Edge {
+                coefficients: driver.coefficients,
+                start_s: driver.start_s,
+            },
+            package: driver.package,
+        })
+    }
+
+    pub(super) fn pattern(
+        driver: &PatternDriver<'a>,
+        package: Option<Package>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            node: driver.node,
+            model: driver.model,
+            trace: Trace::pattern(driver)?,
+            package,
+        })
+    }
 }
 
 /// A buffer's tables outside their range: the driver's output tables end,
@@ -104,7 +106,7 @@ fn rails(model: &Model, corner: Corner) -> Result<(f64, f64), Error> {
 impl<'a> Link<'a> {
     pub(super) fn new(
         net: &Netlist,
-        driver: Option<&Driver<'a>>,
+        driver: Option<Placed<'a, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Self, Error> {
         let count = net.nodes.len();
@@ -186,25 +188,7 @@ impl<'a> Link<'a> {
             dt,
             receivers: Vec::new(),
         };
-        let driven = driver
-            .map(|d| {
-                if !(d.start_s.is_finite() && d.start_s >= 0.0) {
-                    return Err(Invalid("driver start_s must be finite and nonnegative"));
-                }
-                link.attach(
-                    net,
-                    Placed {
-                        name: d.node,
-                        model: d.model,
-                        corner: d.coefficients.corner,
-                        coefficients: Some(d.coefficients),
-                        start_s: d.start_s,
-                        package: d.package,
-                        role: Role::Driver,
-                    },
-                )
-            })
-            .transpose()?;
+        let driven = driver.map(|d| link.attach(net, d)).transpose()?;
         for receiver in receivers {
             if ![receiver.vinl, receiver.vinh]
                 .into_iter()
@@ -217,13 +201,10 @@ impl<'a> Link<'a> {
             let index = link.attach(
                 net,
                 Placed {
-                    name: receiver.node,
+                    node: receiver.node,
                     model: receiver.model,
-                    corner: receiver.corner,
-                    coefficients: None,
-                    start_s: 0.0,
+                    trace: Trace::Receiver(receiver.corner),
                     package: receiver.package,
-                    role: Role::Receiver,
                 },
             )?;
             link.receivers.push((
@@ -251,31 +232,37 @@ impl<'a> Link<'a> {
     /// to the pin is solved with it.
     fn attach(&mut self, net: &Netlist, buffer: Placed<'a, '_>) -> Result<usize, Error> {
         let Placed {
-            name,
+            node: name,
             model,
-            corner,
-            coefficients,
-            start_s,
+            trace,
             package,
-            role,
         } = buffer;
+        let (unknown, pinned) = match trace {
+            Trace::Receiver(_) => (
+                "unknown receiver node",
+                "a receiver cannot be at a short or an ideal source",
+            ),
+            _ => (
+                "unknown driver node",
+                "a driver cannot be at a short or an ideal source",
+            ),
+        };
         let index = net
             .nodes
             .iter()
             .position(|n| n.name == name)
-            .ok_or(Invalid(role.unknown()))?;
+            .ok_or(Invalid(unknown))?;
         let node = &mut self.nodes[index];
-        let pinned = node.short || (node.source.is_some() && node.g_source == 0.0);
-        if pinned || node.die.is_some() {
-            return Err(Invalid(if pinned {
-                role.pinned()
-            } else {
-                "a node holds at most one buffer"
-            }));
+        if node.short || (node.source.is_some() && node.g_source == 0.0) {
+            return Err(Invalid(pinned));
         }
-        let tables = match coefficients {
-            Some(_) => Tables::new(model, corner),
-            None => Tables::clamps(model, corner),
+        if node.die.is_some() {
+            return Err(Invalid("a node holds at most one buffer"));
+        }
+        let tables = match &trace {
+            Trace::Receiver(corner) => Tables::clamps(model, *corner),
+            Trace::Edge { coefficients, .. } => Tables::new(model, coefficients.corner),
+            Trace::Pattern(schedule) => Tables::new(model, schedule.corner),
         }
         .map_err(Error::Buffer)?;
         let (low, high) = tables.range();
@@ -301,8 +288,7 @@ impl<'a> Link<'a> {
             tables,
             grid,
             range: (low, high),
-            coefficients,
-            start_s,
+            trace,
             series,
             g_d: g_die,
             v: 0.0,
@@ -426,7 +412,7 @@ impl<'a> Link<'a> {
                 }
                 continue;
             };
-            let (ku, kd) = die.state();
+            let (ku, kd) = die.trace.start_state();
             let points = [die.range.0]
                 .into_iter()
                 .chain(die.grid.iter().copied())
@@ -481,15 +467,25 @@ impl<'a> Link<'a> {
         &mut self,
         k: usize,
     ) -> Result<impl Iterator<Item = (f64, Option<f64>)> + '_, Error> {
+        let time_s = (k as f64 + 0.5) * self.dt;
+        let failure = |failure| match failure {
+            StepFailure::NoSolution => Error::NoSolution { sample: k, time_s },
+            StepFailure::Ambiguous => Error::AmbiguousSolution { sample: k, time_s },
+            StepFailure::Numerical(reason) => Error::NumericalFailure {
+                sample: k,
+                time_s,
+                reason,
+            },
+        };
         // Read every port before writing any new waves, even at one-step delays.
         for line in &mut self.lines {
             line.receive(&mut self.nodes);
         }
         for node in &mut self.nodes {
-            node.solve(k, self.dt)?;
+            node.solve(k, time_s).map_err(failure)?;
         }
         for line in &mut self.lines {
-            line.send(&self.nodes)?;
+            line.send(&self.nodes).map_err(failure)?;
         }
         Ok(self.nodes.iter().map(|n| {
             (
@@ -519,7 +515,7 @@ impl<'a> Link<'a> {
                 .collect(),
         };
         for k in 0..samples {
-            let step: Vec<_> = self.step(k)?.collect();
+            let step = self.step(k)?;
             for ((pin, die), (v, v_die)) in traces.pins.iter_mut().zip(&mut traces.dies).zip(step) {
                 pin.push(v);
                 if let (Some(die), Some(v_die)) = (die, v_die) {
@@ -610,6 +606,22 @@ fn conductance(r: f64) -> Result<f64, Error> {
     positive(1.0 / r, "invalid resistance or impedance")
 }
 
+enum StepFailure {
+    NoSolution,
+    Ambiguous,
+    Numerical(&'static str),
+}
+
+impl From<Failure> for StepFailure {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::NoSolution => Self::NoSolution,
+            Failure::Ambiguous => Self::Ambiguous,
+            Failure::NonFinite => Self::Numerical("buffer node equation is not finite"),
+        }
+    }
+}
+
 struct Junction<'a> {
     source: Option<Source>,
     short: bool,
@@ -681,7 +693,7 @@ impl<'a> Junction<'a> {
         let Some(die) = &self.die else {
             return Ok((0.0, v));
         };
-        let state = die.state();
+        let state = die.trace.start_state();
         let Some(g_s) = die.series.as_ref().and_then(Series::dc) else {
             let current = die.tables.at(v).map_err(outside)?.scaled(state.0, state.1);
             if !current.is_finite() {
@@ -696,7 +708,7 @@ impl<'a> Junction<'a> {
         Ok((g_s * (v - v_die), v_die))
     }
 
-    fn solve(&mut self, k: usize, dt: f64) -> Result<(), Error> {
+    fn solve(&mut self, k: usize, time_s: f64) -> Result<(), StepFailure> {
         let drive = self
             .source
             .filter(|s| k >= s.start && s.stop.is_none_or(|end| k < end))
@@ -709,13 +721,20 @@ impl<'a> Junction<'a> {
         } else if self.source.is_some() && self.g_source == 0.0 {
             self.v = drive;
         } else if let Some(die) = &mut self.die {
+            let state = die.trace.at(time_s);
             match &die.series {
                 None => {
                     // The buffer balances its tables at the midpoint time against
                     // the rest of the node: its linear parts draw g·v − supply.
                     let supply = self.incoming_i + self.g_source * drive - self.inductor_i;
                     let capacitor = (self.g_c != 0.0).then_some((self.g_c, self.cap_v));
-                    self.v = die.solve(k, dt, capacitor, self.g - self.g_c, supply)?;
+                    self.v = die.tables.solve(
+                        &die.grid,
+                        die.range,
+                        state,
+                        capacitor,
+                        (self.g - self.g_c, supply),
+                    )?;
                 }
                 Some(series) => {
                     // Behind a package the die balances its tables, its own
@@ -723,7 +742,14 @@ impl<'a> Junction<'a> {
                     // what the node holds and the lines bring.
                     let supply = self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
                         - self.inductor_i;
-                    let (v_die, v_pin) = die.solve_through(k, dt, series, (self.g, supply))?;
+                    let (v_die, v_pin) = die.tables.solve_through(
+                        &die.grid,
+                        die.range,
+                        state,
+                        (die.g_d, die.cap_v),
+                        (series.g, series.bias * die.inductor_i),
+                        (self.g, supply),
+                    )?;
                     self.v = v_pin;
                     die.v = v_die;
                     if series.inductive {
@@ -749,20 +775,18 @@ impl<'a> Junction<'a> {
             .as_ref()
             .is_none_or(|d| d.v.is_finite() && d.cap_v.is_finite() && d.inductor_i.is_finite());
         if !(finite && die_finite) {
-            return Err(Invalid("node solution overflow"));
+            return Err(StepFailure::Numerical("node solution overflow"));
         }
         Ok(())
     }
 }
 
-/// The buffer at a node: its tables on their grid, the edge's coefficients
-/// when it drives, and the simulation time the trace begins.
+/// The buffer's tables, switching state and package at a node.
 struct Die<'a> {
     tables: Tables,
     grid: Vec<f64>,
     range: (f64, f64),
-    coefficients: Option<&'a Coefficients>,
-    start_s: f64,
+    trace: Trace<'a>,
     /// The package between the die and the pin, when it has a series element.
     series: Option<Series>,
     /// The die capacitance as `2C/dt`, when the die is behind a series element.
@@ -817,88 +841,274 @@ impl Series {
     }
 }
 
-impl Die<'_> {
-    /// `(Ku, Kd)` at simulation time `time`: the start state until
-    /// `start_s`, then the trace with `start_s` at its reference time. A
-    /// receiver has no coefficients.
-    fn at(&self, time: f64) -> (f64, f64) {
-        match self.coefficients {
-            None => (0.0, 0.0),
-            Some(c) => {
-                if time < self.start_s {
-                    c.start_state()
-                } else {
-                    c.at(time - self.start_s + c.start_s)
-                }
-            }
+/// The coefficients the buffer is under, by simulation time.
+enum Trace<'a> {
+    /// A non-driving buffer in this corner. Only its clamps are active.
+    Receiver(Corner),
+    /// One edge, its reference time at `start_s`.
+    Edge {
+        coefficients: &'a Coefficients,
+        start_s: f64,
+    },
+    /// A bit pattern: every transition from the time it starts.
+    Pattern(Schedule<'a>),
+}
+
+impl<'a> Trace<'a> {
+    /// The pattern driver's schedule, after its input is checked.
+    fn pattern(driver: &PatternDriver<'a>) -> Result<Self, Error> {
+        let PatternDriver {
+            rising,
+            falling,
+            bits,
+            ui_s,
+            ..
+        } = *driver;
+        if rising.corner != falling.corner {
+            return Err(Invalid(
+                "the pattern's rising and falling coefficients must be the same corner",
+            ));
+        }
+        if rising.edge != Edge::Rising || falling.edge != Edge::Falling {
+            return Err(Invalid(
+                "the pattern's coefficients must be the rising and the falling edge",
+            ));
+        }
+        if !(ui_s.is_finite() && ui_s > 0.0) {
+            return Err(Invalid("ui_s must be finite and positive"));
+        }
+        if bits.is_empty() {
+            return Err(Invalid("a pattern needs at least one bit"));
+        }
+        if bits.len() > MAX_BITS {
+            return Err(Error::BitLimit);
+        }
+        if !((bits.len() - 1) as f64 * ui_s).is_finite() {
+            return Err(Invalid("expected a finite pattern duration"));
+        }
+        Ok(Self::Pattern(Schedule::new(rising, falling, bits, ui_s)))
+    }
+
+    /// The state before any transition, which the DC operating point uses.
+    fn start_state(&self) -> (f64, f64) {
+        match self {
+            Self::Receiver(_) => (0.0, 0.0),
+            Self::Edge { coefficients, .. } => coefficients.start_state(),
+            Self::Pattern(schedule) => schedule.start_state,
         }
     }
 
-    fn state(&self) -> (f64, f64) {
-        self.coefficients.map_or((0.0, 0.0), |c| c.start_state())
+    /// `(Ku, Kd)` at simulation time `time`.
+    fn at(&self, time: f64) -> (f64, f64) {
+        match self {
+            Self::Receiver(_) => (0.0, 0.0),
+            Self::Edge {
+                coefficients,
+                start_s,
+            } => {
+                if time < *start_s {
+                    coefficients.start_state()
+                } else {
+                    coefficients.at(time - start_s + coefficients.start_s)
+                }
+            }
+            Self::Pattern(schedule) => schedule.at(time),
+        }
+    }
+}
+
+/// One transition of a bit pattern, mapping its simulation start time to
+/// the point where playback begins in its coefficient trace.
+struct Transition<'a> {
+    at_s: f64,
+    reference_s: f64,
+    coefficients: &'a Coefficients,
+    continuation: Option<Continuation>,
+}
+
+enum Continuation {
+    /// The pair may differ even when its projection matches. Fade the
+    /// difference out over the remainder of the trace.
+    Matched { offset: (f64, f64) },
+    /// The new trace never reaches the required projection with time left.
+    Linear { from: (f64, f64) },
+}
+
+impl Transition<'_> {
+    fn trace_time(&self, time: f64) -> f64 {
+        time - self.at_s + self.reference_s
     }
 
-    /// The node's pad voltage at sample `k`, an interval of `dt`, with the
-    /// die at the pin: the tables at the interval's midpoint time balance
-    /// the shunt `g·v − i` and the capacitor `(g_c, v_c)`.
-    fn solve(
-        &self,
-        k: usize,
-        dt: f64,
-        capacitor: Option<(f64, f64)>,
-        g: f64,
-        i: f64,
-    ) -> Result<f64, Error> {
-        let time = (k as f64 + 0.5) * dt;
-        let failure = |failure| match failure {
-            Failure::NoSolution => Error::NoSolution {
-                sample: k,
-                time_s: time,
-            },
-            Failure::Ambiguous => Error::AmbiguousSolution {
-                sample: k,
-                time_s: time,
-            },
-            Failure::NonFinite => Error::NonFinite,
+    fn at(&self, time: f64) -> (f64, f64) {
+        let trace_time = self.trace_time(time);
+        let end_s = self.coefficients.end_s();
+        let Some(continuation) = self.continuation.as_ref().filter(|_| trace_time < end_s) else {
+            return self.coefficients.at(trace_time);
         };
-        self.tables
-            .solve(&self.grid, self.range, self.at(time), capacitor, (g, i))
-            .map_err(failure)
+        let progress = time_fraction(trace_time, self.reference_s, end_s);
+        let remaining = 1.0 - progress;
+        match *continuation {
+            Continuation::Matched { offset } => {
+                let (ku, kd) = self.coefficients.at(trace_time);
+                (ku + offset.0 * remaining, kd + offset.1 * remaining)
+            }
+            Continuation::Linear { from } => {
+                let (ku, kd) = self.coefficients.at(end_s);
+                (
+                    from.0 * remaining + ku * progress,
+                    from.1 * remaining + kd * progress,
+                )
+            }
+        }
+    }
+}
+
+/// The lead-in and an index for finding the first upward crossing of a
+/// switching level along an edge, even if its coefficients are nonmonotone.
+struct SwitchingEdge<'a> {
+    coefficients: &'a Coefficients,
+    lead_end_s: f64,
+    peaks: Vec<usize>,
+}
+
+impl<'a> SwitchingEdge<'a> {
+    fn new(coefficients: &'a Coefficients) -> Self {
+        let (ideal_up, ideal_down) = coefficients.start_state();
+        // Ignore rounding in the ideal lead-in. A nonideal first value
+        // places the start of switching at the reference time.
+        let moved = coefficients
+            .pullup()
+            .iter()
+            .zip(coefficients.pulldown())
+            .position(|(&ku, &kd)| (ku - ideal_up).abs() > 1e-9 || (kd - ideal_down).abs() > 1e-9);
+        let first = moved.unwrap_or(0).saturating_sub(1);
+        let lead_end_s = if first == 0 {
+            coefficients.start_s
+        } else {
+            coefficients.times()[first]
+        };
+        let mut edge = Self {
+            coefficients,
+            lead_end_s,
+            peaks: vec![first],
+        };
+        let mut peak = edge.level_at(first);
+        for i in first + 1..coefficients.times().len() {
+            let level = edge.level_at(i);
+            if level > peak {
+                edge.peaks.push(i);
+                peak = level;
+            }
+        }
+        edge
     }
 
-    /// The die and pin voltages at sample `k` with the die behind the
-    /// series branch `series`: the tables at the midpoint time balance the
-    /// die capacitance and the branch at the die, and the pin's shunt
-    /// `g·v − i` at the pin.
-    fn solve_through(
-        &self,
-        k: usize,
-        dt: f64,
-        series: &Series,
-        (g, i): (f64, f64),
-    ) -> Result<(f64, f64), Error> {
-        let time = (k as f64 + 0.5) * dt;
-        let failure = |failure| match failure {
-            Failure::NoSolution => Error::NoSolution {
-                sample: k,
-                time_s: time,
+    /// Projection onto the ideal switching direction. It increases as the
+    /// active output table takes over, for either polarity of edge.
+    fn level(&self, (ku, kd): (f64, f64)) -> f64 {
+        match self.coefficients.edge {
+            Edge::Rising => ku * 0.5 - kd * 0.5,
+            Edge::Falling => kd * 0.5 - ku * 0.5,
+        }
+    }
+
+    fn level_at(&self, index: usize) -> f64 {
+        self.level((
+            self.coefficients.pullup()[index],
+            self.coefficients.pulldown()[index],
+        ))
+    }
+
+    fn match_time(&self, from: (f64, f64)) -> Option<f64> {
+        let level = self.level(from);
+        let peak = self.peaks.partition_point(|&i| self.level_at(i) < level);
+        if peak == 0 {
+            return Some(self.lead_end_s);
+        }
+        let &after = self.peaks.get(peak)?;
+        // The crossing is on the segment immediately before the new
+        // record, even if there were dips since the previous record.
+        let before = after - 1;
+        let fraction = time_fraction(level, self.level_at(before), self.level_at(after));
+        let times = self.coefficients.times();
+        let matched = (times[before] * (1.0 - fraction) + times[after] * fraction)
+            .clamp(times[before], times[after]);
+        (matched < self.coefficients.end_s()).then_some(matched)
+    }
+
+    fn transition(&self, bit_s: f64, previous: Option<&Transition<'a>>) -> Transition<'a> {
+        let c = self.coefficients;
+        if let Some(previous) = previous.filter(|previous| {
+            bit_s < previous.at_s || previous.trace_time(bit_s) < previous.coefficients.end_s()
+        }) {
+            // Keep the old curve moving through the new edge's delay.
+            // Clamp unequal lead-ins to preserve the order of the bits.
+            let at_s = (bit_s + (self.lead_end_s - c.start_s)).max(previous.at_s);
+            let from = previous.at(at_s);
+            let (reference_s, continuation) = if let Some(matched) = self.match_time(from) {
+                let (ku, kd) = c.at(matched);
+                (
+                    matched,
+                    Continuation::Matched {
+                        offset: (from.0 - ku, from.1 - kd),
+                    },
+                )
+            } else {
+                (self.lead_end_s, Continuation::Linear { from })
+            };
+            return Transition {
+                at_s,
+                reference_s,
+                coefficients: c,
+                continuation: Some(continuation),
+            };
+        }
+        Transition {
+            at_s: bit_s,
+            reference_s: c.start_s,
+            coefficients: c,
+            continuation: None,
+        }
+    }
+}
+
+/// The transitions of a bit pattern, in order of playback time.
+struct Schedule<'a> {
+    corner: Corner,
+    /// The first bit's ideal state, before any transition.
+    start_state: (f64, f64),
+    transitions: Vec<Transition<'a>>,
+}
+
+impl<'a> Schedule<'a> {
+    fn new(rising: &'a Coefficients, falling: &'a Coefficients, bits: &[bool], ui_s: f64) -> Self {
+        let edges = [SwitchingEdge::new(falling), SwitchingEdge::new(rising)];
+        let mut transitions = Vec::new();
+        for (k, pair) in bits
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0] != pair[1])
+        {
+            let edge = &edges[usize::from(pair[1])];
+            transitions.push(edge.transition((k + 1) as f64 * ui_s, transitions.last()));
+        }
+        Self {
+            corner: rising.corner,
+            start_state: if bits[0] {
+                falling.start_state()
+            } else {
+                rising.start_state()
             },
-            Failure::Ambiguous => Error::AmbiguousSolution {
-                sample: k,
-                time_s: time,
-            },
-            Failure::NonFinite => Error::NonFinite,
-        };
-        self.tables
-            .solve_through(
-                &self.grid,
-                self.range,
-                self.at(time),
-                (self.g_d, self.cap_v),
-                (series.g, series.bias * self.inductor_i),
-                (g, i),
-            )
-            .map_err(failure)
+            transitions,
+        }
+    }
+
+    /// `(Ku, Kd)` at simulation time `time`, from the most recent switch.
+    fn at(&self, time: f64) -> (f64, f64) {
+        let switches = self.transitions.partition_point(|t| t.at_s <= time);
+        self.transitions[..switches]
+            .last()
+            .map_or(self.start_state, |switch| switch.at(time))
     }
 }
 
@@ -943,12 +1153,12 @@ impl Delay {
         self.older = next;
     }
 
-    fn send(&mut self, nodes: &[Junction]) -> Result<(), Error> {
+    fn send(&mut self, nodes: &[Junction]) -> Result<(), StepFailure> {
         // v = incident + reflected. Deliver each reflection to the opposite port.
         let [a, b] = self.ends;
         let waves = [nodes[b].v - self.incoming[1], nodes[a].v - self.incoming[0]];
         if !waves.iter().all(|v| v.is_finite()) {
-            return Err(Invalid("travelling wave overflow"));
+            return Err(StepFailure::Numerical("travelling wave overflow"));
         }
         self.history[self.head] = waves;
         self.head = (self.head + 1) % self.history.len();
