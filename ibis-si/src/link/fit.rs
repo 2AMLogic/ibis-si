@@ -154,12 +154,6 @@ pub(super) struct Fit {
     pub residues: f64,
 }
 
-/// The largest sum of residues a fit may have, relative to its
-/// function's peak. Residues that large cancel on the frequency axis
-/// but not under a step, whose piecewise-linear shape each pole weighs
-/// by its own time constant: the convolution then rings.
-pub(super) const RESIDUE_LIMIT: f64 = 100.0;
-
 /// Poles per decade of frequency to try, in order, until a fit meets
 /// its tolerance.
 pub(super) const DENSITIES: [f64; 2] = [8.0, 16.0];
@@ -247,14 +241,12 @@ fn integrals(z: f64) -> (f64, f64) {
     }
 }
 
-/// The level below which a fading function is left to the `1/ω` tail of
 /// Fit `function` over the band of angular frequencies `band` by the
 /// least-squares residues of a logarithmic pole grid of `density` poles
 /// per decade, with the constant `direct` and the value `dc` at DC
 /// held exactly. The error is the largest distance from the fitted
 /// function to the exact one over the band, relative to the exact
 /// function's largest magnitude there.
-///
 pub(super) fn fit(
     band: (f64, f64),
     density: f64,
@@ -278,7 +270,7 @@ pub(super) fn fit(
     let poles: Vec<f64> = (0..count)
         .map(|i| low * 10f64.powf((i as f64 - 0.5) / density - BELOW))
         .collect();
-    let (residues, _) = solve_fit(&poles, &omegas, &function, direct, dc);
+    let residues = solve_fit(&poles, &omegas, &function, direct, dc);
     let function_fit = Rational {
         poles,
         dc: residues,
@@ -301,14 +293,14 @@ pub(super) fn fit(
 
 /// The residues of `poles` that fit `function` over `omegas` in the
 /// least-squares sense, with the constant `direct` and the value `dc`
-/// at DC, and the DC they sum to.
+/// at DC.
 fn solve_fit(
     poles: &[f64],
     omegas: &[f64],
     function: impl Fn(f64) -> Cx,
     direct: f64,
     dc: f64,
-) -> (Vec<f64>, f64) {
+) -> Vec<f64> {
     let unknowns = poles.len();
     let mut rows = Vec::with_capacity((2 * omegas.len() + 1 + unknowns) * unknowns);
     let mut target = Vec::with_capacity(2 * omegas.len() + 1 + unknowns);
@@ -348,7 +340,7 @@ fn solve_fit(
     // Hold the DC value exactly, through the lowest pole.
     let missing = (dc - direct) - residues.iter().sum::<f64>();
     residues[0] += missing;
-    (residues, dc)
+    residues
 }
 
 /// The least-squares solution of `rows · x = target`, with `unknowns`

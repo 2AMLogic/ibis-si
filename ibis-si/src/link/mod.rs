@@ -605,7 +605,9 @@ pub const DEFAULT_FIT_TOLERANCE: f64 = 1e-3;
 
 /// The largest sum of residues a fit may have, relative to its
 /// function's peak, before its line is refused as unreliable whatever
-/// the tolerance.
+/// the tolerance. Residues that large cancel on the frequency axis but not
+/// under a step, whose piecewise-linear shape each pole weighs by its own
+/// time constant: the convolution then rings.
 pub const RESIDUE_LIMIT: f64 = 1e2;
 
 /// One uniformly sampled voltage trace per node in lexical name order,

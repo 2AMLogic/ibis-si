@@ -685,7 +685,7 @@ impl<'a> Link<'a> {
                 node.die_dc(0.0)?;
                 continue;
             }
-            pieces.push(Piece::new(die, row(j))?);
+            pieces.extend(Piece::new(die, row(j))?);
         }
         let mut v = vec![0.0; rows];
         for piece in &mut pieces {
@@ -736,10 +736,18 @@ impl<'a> Link<'a> {
                 rounding[g] += current.abs();
                 jacobian[g][g] += piece.slope();
             }
-            let settled = residual
-                .iter()
-                .zip(&rounding)
-                .all(|(r, bound)| r.abs() <= bound * (4.0 * f64::EPSILON));
+            // A row is settled when its residual is rounding: of its terms,
+            // and of the voltages they come from, since a line's current is
+            // a small difference of its admittance times each end's voltage.
+            let settled =
+                residual
+                    .iter()
+                    .zip(&rounding)
+                    .zip(&jacobian)
+                    .all(|((r, terms), slopes)| {
+                        let voltages: f64 = slopes.iter().zip(&v).map(|(s, v)| (s * v).abs()).sum();
+                        r.abs() <= (terms + voltages) * (16.0 * f64::EPSILON)
+                    });
             if settled {
                 return Ok(self
                     .nodes
@@ -1770,7 +1778,9 @@ struct Piece {
 }
 
 impl Piece {
-    fn new(die: &Die, row: usize) -> Result<Self, Error> {
+    /// `None` for a die with no table points: it draws no current at any
+    /// voltage, so it has no term in the DC system.
+    fn new(die: &Die, row: usize) -> Result<Option<Self>, Error> {
         let (ku, kd) = die.trace.start_state();
         let points = [die.range.0]
             .into_iter()
@@ -1791,16 +1801,21 @@ impl Piece {
             xs.push(v);
             ys.push(out);
         }
-        Ok(Self {
+        Ok((!xs.is_empty()).then(|| Self {
             flat: [die.range.0.is_infinite(), die.range.1.is_infinite()],
             xs,
             ys,
             row,
             interval: 0,
-        })
+        }))
     }
 
     /// The interval the voltage `v` lies in.
+    ///
+    /// The search starts at 0 V. Beyond an end that is not flat, `at` and
+    /// `slope` would hold the end current of a driver's tables; no step
+    /// crosses there, and none starts there because `derive` refuses a model
+    /// whose V-T pad voltages lie outside its output tables.
     fn locate(&mut self, v: f64) {
         let last = self.xs.len() - 1;
         self.interval = if v < self.xs[0] {
@@ -1902,7 +1917,8 @@ mod tests {
     /// gains energy: the line absorbs what it passes. A 1 V, 1 ns pulse
     /// through 50 ohms travels 0.1 m of 100 Ω/m into an open end for
     /// 40 ns. At every step after the pulse the energy the line has
-    /// absorbed through both ports, integrated at the interval midpoints,
+    /// absorbed through both ports, summed over the intervals from each end's
+    /// voltage and current,
     /// stays above −1e-15 J, rounding on the 2e-11 J the pulse delivers,
     /// and ends positive: the open end's reflections all leave through
     /// the line's resistance.

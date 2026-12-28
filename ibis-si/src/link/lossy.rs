@@ -44,7 +44,8 @@
 //! the frequencies a run can resolve, from `1/(10·samples·step_s)` to
 //! the Nyquist frequency `1/(2·step_s)`.
 
-use super::fit::{fit, Cx, Fit, DENSITIES, RESIDUE_LIMIT};
+use super::fit::{fit, Cx, Fit, DENSITIES};
+use super::RESIDUE_LIMIT;
 use super::{Error, Rlgc, Skin};
 
 /// The band in hertz over which the dielectric has its loss tangent.

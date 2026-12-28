@@ -225,6 +225,50 @@ fn series_resistance_settles_by_ohms_law() {
     assert!((wave.volts["rx"][last] - 5.0 / 11.0).abs() < 1e-7);
 }
 
+/// A receiver whose model has no clamp tables draws no current. Behind a
+/// lossy line's 10 ohms into 1 kohm, a driver's 40 ohm pullup to 3.3 V puts
+/// 1000·3.3/1050 V on rx before its falling edge, and an unloaded rx sits
+/// at 3.3 V, both to 1e-9 V: the line then carries little or no current
+/// between two large voltages, which the DC search must still settle. Without a driver, a 1 V step from 50 ohms
+/// settles at 1000/1060 V within 1e-6 V.
+#[test]
+fn receiver_without_tables_behind_a_lossy_line_draws_nothing() {
+    let model = push_pull();
+    let coefficients = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    let rx = bare(3.3);
+    let line = || lossy("tx", "rx", rlgc(0.1, 100.0, L_PER_M, 0.0, C_PER_M));
+    for (r_ohm, expected) in [(Some(1000.0), 3300.0 / 1050.0), (None, 3.3)] {
+        let load = Node {
+            r_ohm,
+            ..node("rx")
+        };
+        let mut net = stepped(50.0, 0.0, load, line(), 1e-11, 200);
+        net.nodes[0].source = None;
+        let driver = Driver {
+            node: "tx",
+            model: &model,
+            coefficients: &coefficients,
+            start_s: 1e-8,
+            package: None,
+        };
+        let wave = net
+            .simulate_with(Some(&driver), &[receiver("rx", &rx)])
+            .unwrap();
+        let volts = wave.volts["rx"][0];
+        assert!((volts - expected).abs() < 1e-9, "{volts} {expected}");
+    }
+
+    let load = Node {
+        r_ohm: Some(1000.0),
+        ..node("rx")
+    };
+    let wave = stepped(50.0, 1.0, load, line(), 1e-11, 2000)
+        .simulate_with(None, &[receiver("rx", &rx)])
+        .unwrap();
+    let volts = wave.volts["rx"][1999];
+    assert!((volts - 1000.0 / 1060.0).abs() < 1e-6, "{volts}");
+}
+
 /// A driven link starts from the same operating point, buffer included.
 /// Before a falling edge the buffer is its 40 ohm pullup to 3.3 V, which
 /// drives 3.3/100 A through the line's 10 ohms into 50 ohms: 1.98 V at
