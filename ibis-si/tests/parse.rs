@@ -1,8 +1,8 @@
 //! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1, with its tables.
 
-use ibis_si::buffer::{derive, Error};
+use ibis_si::buffer::{derive, derive_with_ramp, Error, Method, Missing};
 use ibis_si::check::{DrivenState, Edge, FindingKind, Subject, TableKind};
-use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, WaveformPoint};
+use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, ModelType, Ramp, WaveformPoint};
 use ibis_si::parse::{
     parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, Severity, WaveformRow,
 };
@@ -674,6 +674,7 @@ fn bounded_random_truncation_and_binary_input_always_fail() {
 }
 
 const TABLES: &str = include_str!("fixtures/tables.ibs");
+const LINEAR: &str = include_str!("fixtures/linear.ibs");
 
 /// A `[Model]` with its references, five lines before the tables.
 const MODEL: &str = "[IBIS Ver] 7.2\n[Model] M\nModel_type Output\nC_comp 1p NA NA\n\
@@ -876,7 +877,7 @@ fn the_model_keeps_the_electrical_values_as_the_file_states_them() {
     let file = parse(TABLES.as_bytes()).unwrap();
     let model = file.models[0].model();
     assert_eq!(model.name, "Tables");
-    assert!(!model.ecl);
+    assert_eq!(model.model_type, ModelType::PushPull);
     assert_eq!(
         model.c_comp,
         Some(Corners {
@@ -887,6 +888,15 @@ fn the_model_keeps_the_electrical_values_as_the_file_states_them() {
     );
     assert_eq!(model.voltage_range, Some(Corners::new(3.3, 3.0, 3.6)));
     assert_eq!(model.pullup_reference, None);
+    // The [Ramp] keeps its rates as stated, and R_load with no default.
+    assert_eq!(
+        model.ramp,
+        Some(Ramp {
+            dv_dt_r: Corners::new(2.4e9, 1.8e9, 3.6e9),
+            dv_dt_f: Corners::new(1.8e9, 1.2e9, 3.0e9),
+            r_load: Some(50.0),
+        })
+    );
     let voltages = |table: &Option<IvTable>| {
         table
             .as_ref()
@@ -944,22 +954,53 @@ fn the_model_keeps_the_electrical_values_as_the_file_states_them() {
         derive(&model, Corner::Typ, Edge::Falling),
         Err(Error::UnsupportedFixture(0))
     );
+    // A waveform that is present but unsupported is an error, not a
+    // fallback to the ramp.
+    assert_eq!(
+        derive_with_ramp(&model, Corner::Typ, Edge::Falling),
+        Err(Error::UnsupportedFixture(0))
+    );
 }
 
 #[test]
-fn ecl_model_types_set_the_flag() {
-    for (kind, ecl) in [
-        ("Input_ECL", true),
-        ("Output_ECL", true),
-        ("I/O_ECL", true),
-        ("3-state_ECL", true),
-        ("Output", false),
-        ("Output_diff", false),
+fn model_types_group_by_how_the_buffer_drives() {
+    use ModelType::*;
+    for (kind, group, ecl) in [
+        ("Input", Passive, false),
+        ("Output", PushPull, false),
+        ("I/O", PushPull, false),
+        ("3-state", PushPull, false),
+        ("Open_drain", OpenDrain, false),
+        ("I/O_open_drain", OpenDrain, false),
+        ("Open_sink", OpenDrain, false),
+        ("I/O_open_sink", OpenDrain, false),
+        ("Open_source", OpenSource, false),
+        ("I/O_open_source", OpenSource, false),
+        ("Input_ECL", Ecl, true),
+        ("Output_ECL", Ecl, true),
+        ("I/O_ECL", Ecl, true),
+        ("3-state_ECL", Ecl, true),
+        ("Terminator", Passive, false),
+        ("Series", Passive, false),
+        ("Series_switch", Passive, false),
+        ("Input_diff", Passive, false),
+        ("Output_diff", PushPull, false),
+        ("I/O_diff", PushPull, false),
+        ("3-state_diff", PushPull, false),
     ] {
         let text = TABLES.replace("Model_type I/O", &format!("Model_type {kind}"));
         let file = parse(text.as_bytes()).unwrap();
-        assert_eq!(file.models[0].model().ecl, ecl, "{kind}");
+        let model = file.models[0].model();
+        assert_eq!(model.model_type, group, "{kind}");
+        assert_eq!(model.ecl(), ecl, "{kind}");
     }
+    // A model with no Model_type states none.
+    let text = TABLES.replace("Model_type I/O\n", "");
+    let model = parse(text.as_bytes()).unwrap().models[0].model();
+    assert_eq!(model.model_type, Unstated);
+    assert_eq!(ModelType::of(Some("Series_switch")), Passive);
+    assert_eq!(ModelType::of(Some("Shmegulator")), Passive);
+    assert_eq!(ModelType::of(None), Unstated);
 }
 
 #[test]
@@ -1762,4 +1803,42 @@ fn table_keywords_normalize_but_subparameter_names_do_not() {
     ] {
         assert_error(TABLES.replace(from, to).as_bytes(), line, keyword, reason);
     }
+}
+
+#[test]
+fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
+    // linear.ibs states a [Ramp] and no waveform.
+    let model = parse(LINEAR.as_bytes()).unwrap().models[0].model();
+    assert!(model.rising.is_empty() && model.falling.is_empty());
+    assert_eq!(
+        model.ramp,
+        Some(Ramp {
+            dv_dt_r: Corners {
+                typ: Some(2.0 / N),
+                min: None,
+                max: None,
+            },
+            dv_dt_f: Corners {
+                typ: Some(2.0 / N),
+                min: None,
+                max: None,
+            },
+            r_load: Some(50.0),
+        })
+    );
+    for edge in [Edge::Rising, Edge::Falling] {
+        assert_eq!(
+            derive(&model, Corner::Typ, edge),
+            Err(Error::NoWaveform),
+            "{edge:?}"
+        );
+        let k = derive_with_ramp(&model, Corner::Typ, edge).unwrap();
+        assert_eq!(k.method, Method::Ramp, "{edge:?}");
+        assert!(k.pullup().iter().chain(k.pulldown()).all(|c| c.is_finite()));
+    }
+    // The tables are read in the corner before the ramp is.
+    assert_eq!(
+        derive_with_ramp(&model, Corner::Min, Edge::Rising),
+        Err(Error::Missing(Missing::Table(TableKind::Pullup)))
+    );
 }

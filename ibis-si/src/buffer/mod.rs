@@ -27,7 +27,8 @@
 //!
 //! [`derive`] solves the coefficients of one edge in one corner from the
 //! first one or two `[Rising Waveform]` or `[Falling Waveform]` tables of
-//! that edge:
+//! that edge, and [`derive_with_ramp`] from the `[Ramp]` when there is
+//! none (see "From the ramp" below):
 //!
 //! - **Two waveforms and two output tables** ([`Method::TwoWaveforms`]).
 //!   Each waveform gives one linear equation in `Ku(t)` and `Kd(t)`: the
@@ -120,6 +121,106 @@
 //! waveform or leave no in-range solution. Coefficients are interpolated
 //! linearly in time and held outside the derived range.
 //!
+//! # From the ramp
+//!
+//! [`derive_with_ramp`] is `derive()` with one fallback: an edge with no
+//! waveform table takes its rate from the model's `[Ramp]` (IBIS 7.2 §6.1)
+//! and reports [`Method::Ramp`]. A waveform that is present is always
+//! preferred, and one that is present but unusable gives its error: a
+//! table whose corner column is entirely `NA` gives [`Error::Missing`]
+//! and does not fall back to the ramp. Without the fallback, `derive()`
+//! keeps returning [`Error::NoWaveform`].
+//!
+//! The rate is `dV/dt` from the 20% to the 80% point of the swing into
+//! `R_load`, which is [`RAMP_LOAD_OHM`] when absent (§9, "Ramp Rates"). It
+//! includes the effect of `C_comp` and excludes the package. The file
+//! does not state the load's voltage; §9 implies it from `Model_type`:
+//! ground for a rising edge and the supply for a falling one of an
+//! `Output`, `I/O` or `3-state` model; the supply for open-drain and
+//! open-sink models and ground for open-source ones, on either edge; and
+//! `Vcc − 2 V` for ECL. A vendor's suggested termination voltage cannot
+//! be read from `[Ramp]`, so a model measured into another voltage is
+//! approximated. A `Model_type` that drives nothing, or none stated, is
+//! read from the output tables present. The reader keeps the rate alone,
+//! not the stated `dV`: the swing is the one the I-V tables give into the
+//! load, which may differ from the vendor's, so the edge holds the rate
+//! and not the vendor's duration.
+//!
+//! The assumed shape is a trapezoid of the pad voltage into that load,
+//! between the DC levels the I-V tables give for the edge's start and end
+//! states: the start level for one grid interval, a linear swing of
+//! `|ΔV| / rate` over [`RAMP_STEPS`] equal intervals with the tables'
+//! breakpoints added, and the end level for one grid interval. `start_s`
+//! is zero and the swing begins one grid interval later. With two output
+//! tables the coefficients are complementary, as in
+//! [`Method::Complementary`]; with one, its coefficient is solved alone,
+//! as in [`Method::OneTable`]. Replayed into the ramp's own load, the
+//! edge rests at both DC levels and reproduces the stated rate between
+//! the 20% and 80% points exactly on the derivation grid. On a finer one
+//! the corners of the trapezoid, where the assumed slope changes, spread
+//! over one grid interval: `tests/ramp.rs` finds the replayed rate within
+//! 0.2% of the stated one on a 1 ps grid, worst where `C_comp · rate` is
+//! a third of the output tables' current span, and the pad running half a
+//! percent of the swing past its end level before it settles.
+//!
+//! The rate already includes the current into `C_comp`, which the
+//! derivation subtracts once. Because the swing is taken linear to the
+//! end level, each coefficient is the DC one at its pad voltage plus
+//! `C_comp · rate` over that span, and so leaves the end states by as
+//! much; a rate needing more than [`RAMP_CURRENT_FRACTION`] of the span
+//! somewhere on the swing gives [`Error::ImplausibleRamp`] rather than a
+//! waveform the model cannot drive. An absent `[Ramp]` is
+//! [`Error::NoRamp`]; a rate that is `NA` in the corner is
+//! [`Error::Missing`]; a rate or `R_load` that is not finite and positive
+//! names its field in [`Error::InvalidRamp`]; a load line that meets the
+//! I-V tables at no single voltage in the start or end state is
+//! [`Error::RampLevel`]; and start and end levels that coincide are
+//! [`Error::RampSwing`].
+//!
+//! ```
+//! use ibis_si::buffer::{derive, derive_with_ramp, drive, Error, Load, Method, RAMP_LOAD_OHM};
+//! use ibis_si::check::Edge;
+//! use ibis_si::model::{Corner, Corners, IvPoint, Model, ModelType, Ramp};
+//!
+//! // The buffer above with a [Ramp] and no waveform: 1.5 V/ns rising
+//! // into 50 ohms to ground, which swings the pad from 0 V to 1.83 V.
+//! let iv = |f: fn(f64) -> f64| {
+//!     [-3.6, 0.0, 1.8, 3.6, 7.2]
+//!         .iter()
+//!         .map(|&v| IvPoint { voltage: v, current: Corners::uniform(f(v)) })
+//!         .collect()
+//! };
+//! let model = Model {
+//!     model_type: ModelType::PushPull,
+//!     voltage_range: Some(Corners::uniform(3.3)),
+//!     c_comp: Some(Corners::uniform(3e-12)),
+//!     pullup: Some(iv(|v| -v / 40.0)),
+//!     pulldown: Some(iv(|v| v / 25.0)),
+//!     ramp: Some(Ramp {
+//!         dv_dt_r: Corners::uniform(1.5e9),
+//!         dv_dt_f: Corners::uniform(1.2e9),
+//!         r_load: None,
+//!     }),
+//!     ..Model::default()
+//! };
+//! assert_eq!(derive(&model, Corner::Typ, Edge::Rising), Err(Error::NoWaveform));
+//! let coefficients = derive_with_ramp(&model, Corner::Typ, Edge::Rising)?;
+//! assert_eq!(coefficients.method, Method::Ramp);
+//!
+//! // Into the ramp's own load the pad rests at both DC levels and crosses
+//! // the 20% and 80% points 0.6 × 1.83 V / 1.5 V/ns apart.
+//! let load = Load { volts: 0.0, r_ohm: RAMP_LOAD_OHM, c_f: None };
+//! let wave = drive(&model, &coefficients, load, 1e-12, 3000)?;
+//! let high = 3.3 * 50.0 / 90.0;
+//! assert_eq!(wave.volts[0], 0.0);
+//! assert!((wave.volts[2999] - high).abs() < 1e-9);
+//! let crossing = |level: f64| {
+//!     wave.volts.windows(2).position(|w| w[1] >= level).unwrap() as f64 * 1e-12
+//! };
+//! assert!((crossing(0.8 * high) - crossing(0.2 * high) - 0.6 * high / 1.5e9).abs() < 4e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! ```
 //! use ibis_si::buffer::{derive, drive, Load, Method};
 //! use ibis_si::check::Edge;
@@ -176,11 +277,12 @@
 mod derive;
 mod drive;
 mod junction;
+mod ramp;
 
 pub(crate) use junction::scan;
 
 use crate::check::curve::Curve;
-use crate::check::{Edge, TableKind};
+use crate::check::{DrivenState, Edge, TableKind};
 use crate::model::{Corner, Model};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -193,6 +295,22 @@ pub const MAX_SAMPLES: usize = 1_000_000;
 /// against the measured current, leaves an interval undetermined.
 pub const CONDITION_EPS: f64 = 1e-3;
 
+/// Equal time intervals across the swing of a `[Ramp]` edge, before the
+/// tables' breakpoints are added.
+pub const RAMP_STEPS: usize = 20;
+
+/// The `[Ramp]` load resistance in ohms when `R_load` is absent (IBIS 7.2
+/// §6.1).
+pub const RAMP_LOAD_OHM: f64 = 50.0;
+
+/// A `[Ramp]` rate is refused when `C_comp · dV/dt` exceeds this fraction
+/// of the output tables' current span somewhere on the swing.
+pub const RAMP_CURRENT_FRACTION: f64 = 1.0;
+
+/// The voltage below the pullup supply that the `[Ramp]` load of an ECL
+/// model returns to (IBIS 7.2 §9).
+const ECL_RETURN_DROP: f64 = 2.0;
+
 /// How the coefficients of an edge were obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +322,11 @@ pub enum Method {
     /// One output table: the first waveform solves its coefficient and the
     /// absent table's is zero.
     OneTable,
+    /// The `[Ramp]` rate: a linear swing of the pad into the ramp's load
+    /// between the I-V tables' DC levels, complementary with two output
+    /// tables and with the one table's coefficient alone. See the module
+    /// documentation for the shape and the load.
+    Ramp,
 }
 
 /// What is `NA` in the corner, or absent.
@@ -219,6 +342,30 @@ pub enum Missing {
     Waveform,
     /// `C_comp` and every `C_comp_*` split is absent, or `NA` in the corner.
     Capacitance,
+    /// The corner's column of a `[Ramp]` rate.
+    Ramp(RampField),
+}
+
+/// A field of a `[Ramp]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RampField {
+    /// `dV/dt_r`.
+    RisingRate,
+    /// `dV/dt_f`.
+    FallingRate,
+    /// `R_load`.
+    Load,
+}
+
+impl fmt::Display for RampField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RisingRate => f.write_str("dV/dt_r"),
+            Self::FallingRate => f.write_str("dV/dt_f"),
+            Self::Load => f.write_str("R_load"),
+        }
+    }
 }
 
 impl fmt::Display for Missing {
@@ -228,6 +375,7 @@ impl fmt::Display for Missing {
             Self::Reference(kind) => write!(f, "the corner's reference of {kind:?}"),
             Self::Waveform => f.write_str("the corner's column of a waveform"),
             Self::Capacitance => f.write_str("the die capacitance"),
+            Self::Ramp(field) => write!(f, "the corner's {field} of the ramp"),
         }
     }
 }
@@ -236,6 +384,19 @@ impl fmt::Display for Missing {
 pub enum Error {
     /// The edge has no waveform.
     NoWaveform,
+    /// The edge has no waveform and the model no `[Ramp]`.
+    NoRamp,
+    /// A `[Ramp]` rate or its `R_load` is not finite and positive.
+    InvalidRamp(RampField),
+    /// The `[Ramp]` rate needs a current into `C_comp` above
+    /// `RAMP_CURRENT_FRACTION` of the output tables' current span
+    /// somewhere on the swing.
+    ImplausibleRamp,
+    /// The `[Ramp]` load line meets the output tables at no single voltage
+    /// with the buffer in the named state.
+    RampLevel(DrivenState),
+    /// The edge's start and end DC levels into the `[Ramp]` load coincide.
+    RampSwing,
     /// The model has neither a pullup nor a pulldown table.
     NoOutputTable,
     /// Something the corner needs is `NA` or absent.
@@ -255,7 +416,8 @@ pub enum Error {
     InvalidFixture(usize),
     /// The waveform's fixture states `R_dut`, `L_fixture` or `L_dut`.
     UnsupportedFixture(usize),
-    /// A pad voltage of the waveform lies outside an output table.
+    /// A pad voltage of the waveform lies outside an output table. With the
+    /// ramp it is a voltage of the swing.
     TableRange(usize),
     /// No interval determines the coefficients: the fixtures do not differ,
     /// or the waveforms share no time interval.
@@ -280,6 +442,18 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoWaveform => f.write_str("the edge has no waveform"),
+            Self::NoRamp => f.write_str("the edge has no waveform and the model no ramp"),
+            Self::InvalidRamp(field) => {
+                write!(f, "the ramp's {field} is not finite and positive")
+            }
+            Self::ImplausibleRamp => f.write_str(
+                "the ramp rate needs more current into C_comp than the output tables can switch",
+            ),
+            Self::RampLevel(state) => write!(
+                f,
+                "the ramp's load line meets the output tables at no single voltage in the {state:?} state"
+            ),
+            Self::RampSwing => f.write_str("the edge's DC levels into the ramp's load coincide"),
             Self::NoOutputTable => f.write_str("the model has neither a pullup nor a pulldown table"),
             Self::Missing(missing) => write!(f, "{missing} is NA or absent"),
             Self::InvalidWaveform(i) => write!(
@@ -422,7 +596,21 @@ pub struct Transient {
 /// waveforms. See the module documentation for the methods, the time grid and
 /// undetermined intervals.
 pub fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coefficients, Error> {
-    derive::derive(model, corner, edge)
+    let tables = Tables::new(model, corner)?;
+    derive::derive(model, &tables, corner, edge)
+}
+
+/// As `derive()`, but an edge with no waveform takes its rate from the
+/// model's `[Ramp]` and reports [`Method::Ramp`]. A waveform that is
+/// present is preferred, and one that is present but unusable is an error,
+/// not a fallback. See the module documentation for the shape assumed,
+/// the load and the errors.
+pub fn derive_with_ramp(model: &Model, corner: Corner, edge: Edge) -> Result<Coefficients, Error> {
+    let tables = Tables::new(model, corner)?;
+    derive::derive(model, &tables, corner, edge).or_else(|error| match error {
+        Error::NoWaveform => ramp::derive(model, &tables, corner, edge),
+        error => Err(error),
+    })
 }
 
 /// Step `edge` into `load` from the edge's reference time, for `samples`
