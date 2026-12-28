@@ -153,10 +153,17 @@ pub(super) fn number(token: &str) -> Result<f64, &'static str> {
         .ok_or("expected a finite number")
 }
 
-pub(super) fn optional_number(token: &str) -> Result<Option<f64>, &'static str> {
+pub(super) fn optional(
+    token: &str,
+    column: fn(&str) -> Result<f64, &'static str>,
+) -> Result<Option<f64>, &'static str> {
     if token.eq_ignore_ascii_case("NA") {
         Ok(None)
     } else {
-        number(token).map(Some)
+        column(token).map(Some)
     }
+}
+
+pub(super) fn optional_number(token: &str) -> Result<Option<f64>, &'static str> {
+    optional(token, number)
 }

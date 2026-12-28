@@ -2,7 +2,7 @@
 //! package, pin and selector), 6.1 and 9 (model statement, corners and
 //! tables).
 
-use super::lexer::{number, optional_number};
+use super::lexer::{number, optional, optional_number};
 use super::{
     Component, Corners, Diagnostic, FixtureSection, IbisFile, IvRow, IvSection, Located,
     ModelSection, ModelSelector, Package, Pin, RampSection, Row, Section, Selection, Severity,
@@ -519,17 +519,6 @@ fn triple(
 
 fn corners(value: &str) -> Result<Corners, &'static str> {
     triple(value, number)
-}
-
-fn optional(
-    token: &str,
-    column: fn(&str) -> Result<f64, &'static str>,
-) -> Result<Option<f64>, &'static str> {
-    if token.eq_ignore_ascii_case("NA") {
-        Ok(None)
-    } else {
-        column(token).map(Some)
-    }
 }
 
 /// A row of an I-V or a waveform table (§6.1): its numeric axis, then the
