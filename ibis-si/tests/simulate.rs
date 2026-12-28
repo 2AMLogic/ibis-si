@@ -904,11 +904,17 @@ fn a_waveform_file_that_is_an_input_is_refused_and_the_input_survives() {
     let dir = Scratch::new("overwrite");
     let ibs = dir.write("link.ibs", LINK);
     let mut names = vec!["link.ibs", "./link.ibs", "request.json", "./request.json"];
+    #[cfg(any(unix, windows))]
+    {
+        fs::hard_link(&ibs, dir.0.join("model-link")).unwrap();
+        let request = dir.write("request.json", "");
+        fs::hard_link(request, dir.0.join("request-link")).unwrap();
+        names.extend(["model-link", "request-link"]);
+    }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&ibs, dir.0.join("symlink")).unwrap();
-        fs::hard_link(&ibs, dir.0.join("hardlink")).unwrap();
-        names.extend(["symlink", "hardlink"]);
+        names.push("symlink");
     }
     for name in names {
         let text = build(EDGE, &format!(r#","waveform_file": "{name}""#));
@@ -923,6 +929,33 @@ fn a_waveform_file_that_is_an_input_is_refused_and_the_input_survives() {
         let left = fs::read_to_string(dir.0.join("request.json")).unwrap();
         assert_eq!(left, text, "{name}");
     }
+}
+
+#[test]
+fn waveform_file_sharing_redirected_stdout_is_refused_before_either_write() {
+    let dir = Scratch::new("redirected");
+    dir.write("link.ibs", LINK);
+    let path = dir.write("request.json", &request(EDGE));
+    let wave = dir.write("wave.json", "existing bytes");
+    let output = Command::new(env!("CARGO_BIN_EXE_ibis-si"))
+        .arg("simulate")
+        .arg(path)
+        .stdout(fs::OpenOptions::new().write(true).open(wave).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("shares stdout"));
+    assert_eq!(dir.wave(), b"existing bytes");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn waveform_file_sharing_piped_stdout_is_refused_before_either_write() {
+    let dir = Scratch::new("piped");
+    dir.write("link.ibs", LINK);
+    let output = dir.run(&request(EDGE).replace("wave.json", "/dev/stdout"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("shares stdout"));
 }
 
 #[test]

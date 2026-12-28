@@ -202,6 +202,17 @@ pub struct Prbs {
 /// files relative to `base`. A file with a reader error, or with a checker
 /// finding unless the request ignores findings, gives [`Outcome::Refused`].
 pub fn run(input: &str, base: &Path) -> Result<Outcome, Error> {
+    run_with_reader(input, base, |path| std::fs::read(path))
+}
+
+/// Run as in [`run`], reading each IBIS file through `read_file`. The reader
+/// receives its resolved path and can retain the handle it read for a later
+/// comparison with the waveform destination.
+pub fn run_with_reader(
+    input: &str,
+    base: &Path,
+    read_file: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> Result<Outcome, Error> {
     if input.len() > MAX_REQUEST_BYTES {
         return Err(Error::request(
             "",
@@ -225,7 +236,7 @@ pub fn run(input: &str, base: &Path) -> Result<Outcome, Error> {
             format!("more than {MAX_RECEIVERS} receivers"),
         ));
     }
-    let sources = read(&request.files, base)?;
+    let sources = read(&request.files, base, read_file)?;
     let mut files = Vec::with_capacity(sources.len());
     for source in &sources {
         match parse::parse(&source.bytes) {
@@ -338,13 +349,17 @@ impl<'de> Visitor<'de> for Unique<'_> {
 }
 
 /// Read every file once, in the order of the request.
-fn read(files: &[String], base: &Path) -> Result<Vec<Source>, Error> {
+fn read(
+    files: &[String],
+    base: &Path,
+    mut read_file: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> Result<Vec<Source>, Error> {
     let mut sources: Vec<Source> = Vec::with_capacity(files.len());
     for name in files {
         if sources.iter().any(|source| source.name == name.as_str()) {
             return Err(Error::request("files", format!("names {name:?} twice")));
         }
-        let bytes = std::fs::read(base.join(name)).map_err(|source| Error::Io {
+        let bytes = read_file(&base.join(name)).map_err(|source| Error::Io {
             path: name.clone(),
             source,
         })?;
@@ -505,8 +520,8 @@ pub struct Simulated {
     pub waveform: Waveform,
     /// The request's `waveform_file` against its directory, when it names one.
     pub waveform_file: Option<PathBuf>,
-    /// The `files` of the request against its directory: what a writer of the
-    /// waveform must not replace.
+    /// Paths of the IBIS inputs, resolved against the request directory.
+    /// Use [`run_with_reader`] to retain their open handles across renames.
     pub inputs: Vec<PathBuf>,
 }
 

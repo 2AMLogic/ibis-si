@@ -166,7 +166,7 @@ The [request module](ibis-si/src/request.rs) documents every field. In short:
 - The `driver` and each of the `receivers` name their model by a `component` and the `pin` whose model it uses, which also gives the package of that pin in the `corner` named, or by a `model` alone, with no package. A pin or model that is a `[Model Selector]` needs `select` to name the entry: a missing or unknown choice is an error that lists the entries. A driver needs an output, I/O, three-state or open model, a receiver an input, I/O, three-state or open I/O model.
 - The driver plays one `edge` from `start_s`, or a `pattern` at a unit interval `ui_s`: its `bits` in order, written as `0` and `1`, or a `prbs` of `length` bits from a `polynomial` of the [pattern module](ibis-si/src/pattern.rs) and a `seed`.
 - `netlist` is the JSON of the link module: `step_s`, `samples`, `nodes` and `lines`.
-- `waveform_file` writes the complete waveform there, relative to the request as well and as the library serializes it, before anything is printed. Stdout holds no trace, only how many samples and traces the waveform has. A destination that is the request or one of its `files`, by any path or link, is refused and nothing is written.
+- `waveform_file` writes the complete waveform there, relative to the request as well and as the library serializes it, before anything is printed. Stdout holds no trace, only how many samples and traces the waveform has. The command refuses a destination that shares stdout or refers to the request or an input file, including through a symbolic or hard link. On platforms other than Unix and Windows, the destination must be a new file.
 
 Stdout is one JSON object on one line, here spread out:
 
