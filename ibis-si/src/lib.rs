@@ -10,10 +10,13 @@
 //! Receiver buffers load the link through their packages.
 //! The [`pattern`] module generates pseudo-random bit patterns. The
 //! [`eye`] module measures the eye of a bit pattern or estimates the worst case
-//! from a pulse response.
+//! from a pulse response, and the [`equalize`] module applies transmit and
+//! receive equalization to a pulse response and searches settings for the best
+//! eye.
 
 pub mod buffer;
 pub mod check;
+pub mod equalize;
 pub mod eye;
 pub mod link;
 pub mod model;

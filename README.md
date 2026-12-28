@@ -81,6 +81,17 @@ over the widest consecutive run of open phases at the slicer threshold,
 and reject grids over 4,096 phases. Statistical BER and jitter models are
 tracked in [issue 46](https://github.com/2AMLogic/ibis-si/issues/46).
 
+The [equalize module](ibis-si/src/equalize/mod.rs) applies transmit and
+receive equalization to a pulse response and searches settings for the
+best eye. A transmit filter has one tap per unit interval, up to 64 taps and
+a peak-swing limit. A receive filter is a DC gain with real zeros and poles
+in hertz, at most 16 poles, and its response to the piecewise-linear pulse is
+exact at the samples. Decision feedback removes post-cursors at the sampling
+phase with a limit on each tap; the loop's timing is left out. The equalized
+record holds at most 1,000,000 samples, a search tries at most 4,096 cases,
+and every limit is an error. With identity settings the eye is the present
+result bit for bit.
+
 In the regression below, a push-pull IBIS output drives 64 PRBS7 bits
 (seed 1, 1.6 ns/UI) through a 90 Ω line into a packaged receiver. Its
 peak clamp current is 9.899 mA. Both analyses use the receiver die voltage,
@@ -182,7 +193,12 @@ Pattern tests pin the coefficients at overlapping edges from the samples, and
 compare twenty pseudo-random bits spaced inside the buffer's delay with an
 `ngspice` deck under the same rule. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
-values. Reader tests use synthetic files, and a differential test runs the
+values. Equalization tests check the transmit filter against a superposition
+of shifted copies and against exact tail cancellation, the receive filter's
+step response against its closed form and against an `ngspice` deck of its
+equivalent network, and decision feedback against hand-computed cursors;
+the search is compared with an exhaustive loop over the same grid. Reader
+tests use synthetic files, and a differential test runs the
 IBIS Open Forum's `ibischk` on all of them and on small edits of
 `linear.ibs`. It compares the verdict and the line of the first error. Every
 disagreement is listed with its specification basis in
