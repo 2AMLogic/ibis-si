@@ -13,7 +13,17 @@ includes a runnable JSON example. A report holds up to 1,000,000 voltage
 values across all nodes. Larger requests return an error. From Rust, a
 buffer's derived coefficients can drive one node of a link for a single
 edge, from the link's DC operating point, with the node solved at each step
-against the incoming waves as the replay above solves a load.
+against the incoming waves as the replay above solves a load. They can also
+drive it with a bit pattern of up to 1,000,000 bits at a unit interval: each
+transition plays its edge's coefficients from its bit boundary, and an edge
+that starts before the previous one has ended adds its trace to what is
+still running, so the output turns around from where it is and nothing is
+dropped when the unit interval is shorter than the buffer's delay.
+
+The [pattern module](ibis-si/src/pattern.rs) generates pseudo-random bit
+patterns from maximal-length feedback registers of stated polynomials,
+PRBS7, PRBS15, PRBS23 and PRBS31, with a period of `2^n − 1` bits for the
+same seed every time.
 
 The [buffer module](ibis-si/src/buffer/mod.rs) is the behavioural buffer: it
 solves the pull-up and pull-down switching coefficients of an edge from its
@@ -105,7 +115,10 @@ synthetic waveforms, replay each source fixture on both edges and all three
 corners, and compare a load that was not used in the derivation, and a buffer driving
 a mismatched line from its charged DC state, with `ngspice` decks of the same
 buffer. Driven-link tests also check the DC state each end rests at, a matched
-line's delay, and convergence to the lumped load as a short line vanishes. Eye tests compare every sampling phase with
+line's delay, and convergence to the lumped load as a short line vanishes.
+Pattern tests pin the coefficients at overlapping edges from the samples, and
+compare twenty pseudo-random bits spaced inside the buffer's delay with an
+`ngspice` deck under the same rule. Eye tests compare every sampling phase with
 exhaustive superposition over all bit patterns and with hand-computed
 values. Reader tests use synthetic files, and a differential test runs the
 IBIS Open Forum's `ibischk` on all of them and on small edits of

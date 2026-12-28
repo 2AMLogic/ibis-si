@@ -1,5 +1,7 @@
-use super::{Driver, Error, Line, Netlist, Node, Source, MAX_SAMPLES};
+use super::{Error, Line, Netlist, Node, PatternDriver, Source, MAX_BITS, MAX_SAMPLES};
 use crate::buffer::{Coefficients, Failure, Outside, Tables};
+use crate::check::Edge;
+use crate::model::{Corner, Model};
 use Error::Invalid;
 
 pub(super) struct Link<'a> {
@@ -9,7 +11,10 @@ pub(super) struct Link<'a> {
 }
 
 impl<'a> Link<'a> {
-    pub(super) fn new(net: &Netlist, driver: Option<&Driver<'a>>) -> Result<Self, Error> {
+    pub(super) fn new(
+        net: &Netlist,
+        driver: Option<(&str, &Model, Trace<'a>)>,
+    ) -> Result<Self, Error> {
         let count = net.nodes.len();
         // Without a buffer two nodes make a link; with one, a lone node is
         // the buffer's load alone.
@@ -93,35 +98,35 @@ impl<'a> Link<'a> {
         Ok(self.nodes.iter().map(|n| n.v))
     }
 
-    /// The driver's tables on their grid with the edge's coefficients, and
-    /// the node they go to, with the die capacitance in parallel with what
+    /// The driver's tables on their grid under the coefficients of `trace`,
+    /// at the node they go to, with the die capacitance in parallel with what
     /// the node holds.
     fn attach(
         &mut self,
         net: &Netlist,
-        driver: &Driver<'a>,
+        (node, model, trace): (&str, &Model, Trace<'a>),
     ) -> Result<(usize, Buffered<'a>), Error> {
-        if !(driver.start_s.is_finite() && driver.start_s >= 0.0) {
-            return Err(Invalid("driver start_s must be finite and nonnegative"));
+        if let Trace::Edge { start_s, .. } = trace {
+            if !(start_s.is_finite() && start_s >= 0.0) {
+                return Err(Invalid("driver start_s must be finite and nonnegative"));
+            }
         }
         let index = net
             .nodes
             .iter()
-            .position(|n| n.name == driver.node)
+            .position(|n| n.name == node)
             .ok_or(Invalid("unknown driver node"))?;
         let node = &mut self.nodes[index];
         if node.short || (node.source.is_some() && node.g_source == 0.0) {
             return Err(Invalid("a driver cannot be at a short or an ideal source"));
         }
-        let tables =
-            Tables::new(driver.model, driver.coefficients.corner).map_err(Error::Buffer)?;
+        let tables = Tables::new(model, trace.corner()).map_err(Error::Buffer)?;
         let (low, high) = tables.range();
         let buffer = Buffered {
             grid: tables.grid(low, high),
             range: (low, high),
             tables,
-            coefficients: driver.coefficients,
-            start_s: driver.start_s,
+            trace,
         };
         let g_die = 2.0 * (buffer.tables.c_comp / self.dt);
         if !g_die.is_finite() {
@@ -332,32 +337,20 @@ impl<'a> Junction<'a> {
     }
 }
 
-/// The buffer at a node: its tables on their grid, the edge's coefficients
-/// and the simulation time the trace begins.
+/// The buffer at a node: its tables on their grid and the coefficients
+/// they are under, by time.
 struct Buffered<'a> {
     tables: Tables,
     grid: Vec<f64>,
     range: (f64, f64),
-    coefficients: &'a Coefficients,
-    start_s: f64,
+    trace: Trace<'a>,
 }
 
 impl Buffered<'_> {
-    /// `(Ku, Kd)` at simulation time `time`: the start state until
-    /// `start_s`, then the trace with `start_s` at its reference time.
-    fn at(&self, time: f64) -> (f64, f64) {
-        let c = self.coefficients;
-        if time < self.start_s {
-            c.start_state()
-        } else {
-            c.at(time - self.start_s + c.start_s)
-        }
-    }
-
     /// The tables' current into the buffer at DC pad voltage `v` in the
     /// start state, which must lie inside the output tables.
     fn dc_current(&self, v: f64) -> Result<f64, Error> {
-        let (ku, kd) = self.coefficients.start_state();
+        let (ku, kd) = self.trace.start_state();
         self.tables
             .at(v)
             .map(|currents| currents.scaled(ku, kd))
@@ -374,7 +367,7 @@ impl Buffered<'_> {
             .solve(
                 &self.grid,
                 self.range,
-                self.coefficients.start_state(),
+                self.trace.start_state(),
                 None,
                 (g, 0.0),
             )
@@ -408,8 +401,200 @@ impl Buffered<'_> {
             Failure::NonFinite => Error::NonFinite,
         };
         self.tables
-            .solve(&self.grid, self.range, self.at(time), capacitor, (g, i))
+            .solve(
+                &self.grid,
+                self.range,
+                self.trace.at(time),
+                capacitor,
+                (g, i),
+            )
             .map_err(failure)
+    }
+}
+
+/// The coefficients the buffer is under, by simulation time.
+pub(super) enum Trace<'a> {
+    /// One edge, its reference time at `start_s`.
+    Edge {
+        coefficients: &'a Coefficients,
+        start_s: f64,
+    },
+    /// A bit pattern: every transition from the time it starts.
+    Pattern(Schedule<'a>),
+}
+
+impl<'a> Trace<'a> {
+    pub(super) fn edge(coefficients: &'a Coefficients, start_s: f64) -> Self {
+        Self::Edge {
+            coefficients,
+            start_s,
+        }
+    }
+
+    /// The pattern driver's schedule, after its input is checked.
+    pub(super) fn pattern(driver: &PatternDriver<'a>) -> Result<Self, Error> {
+        let PatternDriver {
+            rising,
+            falling,
+            bits,
+            ui_s,
+            ..
+        } = *driver;
+        if rising.corner != falling.corner {
+            return Err(Invalid(
+                "the pattern's rising and falling coefficients must be the same corner",
+            ));
+        }
+        if rising.edge != Edge::Rising || falling.edge != Edge::Falling {
+            return Err(Invalid(
+                "the pattern's coefficients must be the rising and the falling edge",
+            ));
+        }
+        if !(ui_s.is_finite() && ui_s > 0.0) {
+            return Err(Invalid("ui_s must be finite and positive"));
+        }
+        if bits.is_empty() {
+            return Err(Invalid("a pattern needs at least one bit"));
+        }
+        if bits.len() > MAX_BITS {
+            return Err(Error::BitLimit);
+        }
+        if !((bits.len() - 1) as f64 * ui_s).is_finite() {
+            return Err(Invalid("expected a finite pattern duration"));
+        }
+        Ok(Self::Pattern(Schedule::new(rising, falling, bits, ui_s)))
+    }
+
+    /// The corner the tables are read in.
+    fn corner(&self) -> Corner {
+        match self {
+            Self::Edge { coefficients, .. } => coefficients.corner,
+            Self::Pattern(schedule) => schedule.corner,
+        }
+    }
+
+    /// The state before any transition, which the DC operating point uses.
+    fn start_state(&self) -> (f64, f64) {
+        match self {
+            Self::Edge { coefficients, .. } => coefficients.start_state(),
+            Self::Pattern(schedule) => schedule.start_state,
+        }
+    }
+
+    /// `(Ku, Kd)` at simulation time `time`.
+    fn at(&self, time: f64) -> (f64, f64) {
+        match self {
+            Self::Edge {
+                coefficients,
+                start_s,
+            } => {
+                if time < *start_s {
+                    coefficients.start_state()
+                } else {
+                    coefficients.at(time - start_s + coefficients.start_s)
+                }
+            }
+            Self::Pattern(schedule) => schedule.at(time),
+        }
+    }
+}
+
+/// One transition of a bit pattern.
+struct Transition<'a> {
+    at_s: f64,
+    coefficients: &'a Coefficients,
+}
+
+impl Transition<'_> {
+    /// The trace with its own reference time at the transition.
+    fn at(&self, time: f64) -> (f64, f64) {
+        let c = self.coefficients;
+        c.at(time - self.at_s + c.start_s)
+    }
+}
+
+/// The transitions of a bit pattern and what each adds.
+pub(super) struct Schedule<'a> {
+    corner: Corner,
+    /// The first bit's ideal state, before any transition.
+    start_state: (f64, f64),
+    /// In order of time.
+    transitions: Vec<Transition<'a>>,
+    /// `settled[j]` is what the first `j` transitions after the first add
+    /// once their traces have ended.
+    settled: Vec<(f64, f64)>,
+    /// The longer trace's length: a transition this old has ended.
+    horizon: f64,
+}
+
+impl<'a> Schedule<'a> {
+    fn new(rising: &'a Coefficients, falling: &'a Coefficients, bits: &[bool], ui_s: f64) -> Self {
+        let transitions: Vec<_> = bits
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[0] != w[1])
+            .map(|(k, w)| Transition {
+                at_s: (k + 1) as f64 * ui_s,
+                coefficients: if w[1] { rising } else { falling },
+            })
+            .collect();
+        // What each later transition leaves once its trace has ended,
+        // summed in order.
+        let mut settled = vec![(0.0, 0.0)];
+        if let Some(later) = transitions.get(1..) {
+            for t in later {
+                let c = t.coefficients;
+                let (iu, id) = c.start_state();
+                let (Some(&ku), Some(&kd)) = (c.pullup().last(), c.pulldown().last()) else {
+                    continue;
+                };
+                let previous = settled[settled.len() - 1];
+                settled.push((previous.0 + (ku - iu), previous.1 + (kd - id)));
+            }
+        }
+        let duration = |c: &Coefficients| c.end_s() - c.start_s;
+        Self {
+            corner: rising.corner,
+            start_state: if bits[0] {
+                falling.start_state()
+            } else {
+                rising.start_state()
+            },
+            transitions,
+            settled,
+            horizon: duration(rising).max(duration(falling)),
+        }
+    }
+
+    /// `(Ku, Kd)` at simulation time `time`: the first transition's trace,
+    /// then every later transition's trace counted from the ideal state its
+    /// edge starts in. A transition whose trace has ended adds what it left.
+    fn at(&self, time: f64) -> (f64, f64) {
+        let Some(first) = self.transitions.first() else {
+            return self.start_state;
+        };
+        if first.at_s > time {
+            return self.start_state;
+        }
+        let (ku, kd) = first.at(time);
+        // The first transition alone plays as the single-edge call does.
+        let triggered = self.transitions.partition_point(|t| t.at_s <= time);
+        if triggered == 1 {
+            return (ku, kd);
+        }
+        let later = &self.transitions[1..triggered];
+        let ended = later.partition_point(|t| t.at_s <= time - self.horizon);
+        // The ones still running are evaluated; the rest have left their
+        // last value, which the sum already holds.
+        let (mut ku, mut kd) = (ku + self.settled[ended].0, kd + self.settled[ended].1);
+        for t in &later[ended..] {
+            let c = t.coefficients;
+            let (iu, id) = c.start_state();
+            let (a, b) = t.at(time);
+            ku += a - iu;
+            kd += b - id;
+        }
+        (ku, kd)
     }
 }
 

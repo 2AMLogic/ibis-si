@@ -346,6 +346,13 @@ impl Coefficients {
         &self.times
     }
 
+    /// The time of the last interval, in the trace's own time as
+    /// [`Self::start_s`] is. From it [`Self::at`] holds the last solved
+    /// coefficients.
+    pub fn end_s(&self) -> f64 {
+        self.times.last().copied().unwrap_or(self.start_s)
+    }
+
     /// `Ku(t)` at each of [`Self::times`].
     pub fn pullup(&self) -> &[f64] {
         &self.pullup

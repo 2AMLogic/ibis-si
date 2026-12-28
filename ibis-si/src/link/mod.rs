@@ -103,9 +103,114 @@
 //! capacitance as `(2C/Δt)(v − v_previous)`, against the incoming waves and
 //! the node's other elements. The pad voltage must lie inside the output
 //! tables; a sample without one, or with several, fails with its time.
+//!
+//! # Bit patterns
+//!
+//! [`Netlist::drive_pattern`] drives a node with a [`PatternDriver`]: the
+//! same tables under the coefficients of both edges of one corner, switched
+//! by a bit pattern at a unit interval. The run starts from the DC
+//! operating point of the first bit's state, solved as above. Bit `k`
+//! occupies `[k · ui_s, (k + 1) · ui_s)`, and where it differs from the bit
+//! before, that edge's trace begins at the boundary `k · ui_s` with its own
+//! reference time [`Coefficients::start_s`] there, exactly as the single
+//! edge's does at [`Driver::start_s`]. IBIS 7.2 §6.1 asks for this
+//! alignment: the waveform tables of an edge are time-correlated to "a
+//! single point in time when the input stimulus is assumed to have
+//! initiated a logic transition", their first row is that point, and the
+//! buffer's lead-in delay is part of the table.
+//!
+//! An edge that starts before the previous trace has ended **adds its whole
+//! trace to what is still running**. With `E_i` the trace of the `i`th
+//! transition and `K_i` the ideal state its edge starts in, the low state
+//! for a rising edge and the high state for a falling one:
+//!
+//! ```text
+//! K(t) = E₁(t − t₁ + start_s₁) + Σᵢ ≥ 2 [ Eᵢ(t − tᵢ + start_sᵢ) − Kᵢ ]
+//! ```
+//!
+//! The first transition is the single-edge call. A later one is counted
+//! from its ideal state, so during its lead-in it changes nothing: the
+//! output keeps moving as it was until the new edge's delay has passed, then
+//! turns around from where it is, and no transition is dropped when the unit
+//! interval is shorter than the trace or than the delay. This is what the
+//! pre-driver of a transistor-level buffer does when a transition is
+//! retriggered before it completes (A. Muranyi, “An algorithm to model
+//! over-clocking more accurately”, IBIS Summit at DesignConEast, Marlborough,
+//! MA, June 2003, <https://ibis.org/summits/jun03b/muranyi2.pdf>). The same
+//! presentation records that the specification assumes a completed
+//! transition and does not address over-clocking, and that restarting the
+//! trace at a retrigger, as the simplest rule does, jumps where the
+//! transistor-level model does not. The rule is a superposition of
+//! coefficients, not of voltages: the tables are nonlinear in the pad.
+//!
+//! The coefficients are continuous at a boundary exactly when the new trace's
+//! first value is its ideal state, which §6.1 asks of the waveform's first
+//! entry. Where a derivation does not give that, the coefficients jump by
+//! the difference at each of that edge's boundaries, the seam the single-edge
+//! call has at `start_s`; and an edge whose last value is not the ideal
+//! state of the edge after it leaves that difference in every later
+//! coefficient. [`Coefficients::end_s`] is where a trace is held from.
+//!
+//! ```
+//! # use ibis_si::buffer::derive;
+//! # use ibis_si::check::Edge;
+//! use ibis_si::link::{Driver, Line, Netlist, Node, PatternDriver};
+//! # use ibis_si::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
+//! # let iv = |f: fn(f64) -> f64| {
+//! #     [-3.3, 0.0, 6.6]
+//! #         .iter()
+//! #         .map(|&v| IvPoint { voltage: v, current: Corners::uniform(f(v)) })
+//! #         .collect()
+//! # };
+//! # let edge = |points: [(f64, f64); 3]| Waveform {
+//! #     fixture: Fixture { r_fixture: 50.0, ..Fixture::default() },
+//! #     points: points
+//! #         .map(|(time, voltage)| WaveformPoint { time, voltage: Corners::uniform(voltage) })
+//! #         .to_vec(),
+//! # };
+//! # let model = Model {
+//! #     voltage_range: Some(Corners::uniform(3.3)),
+//! #     c_comp: Some(Corners::uniform(2e-12)),
+//! #     pullup: Some(iv(|v| -v / 40.0)),
+//! #     pulldown: Some(iv(|v| v / 25.0)),
+//! #     rising: vec![edge([(0.0, 0.0), (2e-9, 1.2), (4e-9, 3.3 * 50.0 / 90.0)])],
+//! #     falling: vec![edge([(0.0, 3.3 * 50.0 / 90.0), (2e-9, 1.2), (4e-9, 0.0)])],
+//! #     ..Model::default()
+//! # };
+//! # let netlist = Netlist {
+//! #     step_s: 5e-10, samples: 16,
+//! #     nodes: vec![Node { name: "tx".into(), ..Node::default() }, Node { name: "rx".into(), ..Node::default() }],
+//! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
+//! # };
+//! let rising = derive(&model, Corner::Typ, Edge::Rising)?;
+//! let falling = derive(&model, Corner::Typ, Edge::Falling)?;
+//! // One transition is the single edge, sample for sample.
+//! let bits = [false, true];
+//! let wave = netlist.drive_pattern(PatternDriver {
+//!     node: "tx", model: &model, rising: &rising, falling: &falling, bits: &bits, ui_s: 2e-9,
+//! })?;
+//! let single = netlist.drive(Driver { node: "tx", model: &model, coefficients: &rising, start_s: 2e-9 })?;
+//! assert_eq!(wave.volts["tx"], single.volts["tx"]);
+//! // Edges a nanosecond apart, inside the trace's lead-in, superpose.
+//! let bits = [false, true, false, true];
+//! let wave = netlist.drive_pattern(PatternDriver {
+//!     node: "tx", model: &model, rising: &rising, falling: &falling, bits: &bits, ui_s: 1e-9,
+//! })?;
+//! assert!(wave.volts["tx"][..2].iter().all(|&v| v == 0.0));
+//! assert!(wave.volts["tx"].iter().all(|v| v.is_finite()));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The pattern has 1 to [`MAX_BITS`] bits and a finite, positive unit
+//! interval; the coefficients share a corner and are the rising and the
+//! falling edge. A sample outside the output tables fails as above.
+//!
+//! [`Coefficients::start_s`]: crate::buffer::Coefficients::start_s
+//! [`Coefficients::end_s`]: crate::buffer::Coefficients::end_s
 
 mod solver;
 
+use solver::Trace;
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +220,9 @@ use crate::model::Model;
 
 /// Maximum number of voltage values in one report, across all nodes.
 pub const MAX_SAMPLES: usize = 1_000_000;
+
+/// Maximum number of bits in a pattern driving a link.
+pub const MAX_BITS: usize = 1_000_000;
 
 /// A connected chain or tee with 2 to 64 distinct nodes, or with a
 /// [`Driver`], 1 to 64.
@@ -173,6 +281,25 @@ pub struct Driver<'a> {
     pub start_s: f64,
 }
 
+/// An IBIS buffer driving one node with a bit pattern: the model's tables
+/// under the switching coefficients of both edges of one corner that
+/// [`crate::buffer::derive`] solved. See the module documentation for the
+/// rule at each bit boundary and for where the coefficients jump.
+#[derive(Clone, Copy, Debug)]
+pub struct PatternDriver<'a> {
+    /// The driven node, by name.
+    pub node: &'a str,
+    pub model: &'a Model,
+    /// The rising edge, in the corner the tables are read in.
+    pub rising: &'a Coefficients,
+    /// The falling edge, in the same corner.
+    pub falling: &'a Coefficients,
+    /// The bits in order, 1 for the high state: 1 to [`MAX_BITS`] of them.
+    pub bits: &'a [bool],
+    /// The unit interval in seconds: finite and positive.
+    pub ui_s: f64,
+}
+
 /// Bidirectional line between two named nodes.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -197,6 +324,8 @@ pub enum Error {
     Json(serde_json::Error),
     Invalid(&'static str),
     SampleLimit,
+    /// More than [`MAX_BITS`] bits in a pattern.
+    BitLimit,
     /// The driver's tables in the coefficients' corner: [`crate::buffer::Error`].
     Buffer(crate::buffer::Error),
     /// The initial state gives the driver's node no pad voltage inside its
@@ -225,6 +354,7 @@ impl fmt::Display for Error {
             Self::Json(err) => err.fmt(f),
             Self::Invalid(reason) => f.write_str(reason),
             Self::SampleLimit => write!(f, "waveform exceeds {MAX_SAMPLES} voltage samples"),
+            Self::BitLimit => write!(f, "a pattern has more than {MAX_BITS} bits"),
             Self::Buffer(err) => write!(f, "the driver's buffer: {err}"),
             Self::NoOperatingPoint => f.write_str(
                 "the driver's node has no single pad voltage inside the output tables in the initial state",
@@ -264,10 +394,19 @@ impl Netlist {
     /// node, from the DC operating point of the edge's start state. See the
     /// module documentation for the start time and the failing samples.
     pub fn drive(&self, driver: Driver<'_>) -> Result<Waveform, Error> {
-        self.run(Some(&driver))
+        let trace = Trace::edge(driver.coefficients, driver.start_s);
+        self.run(Some((driver.node, driver.model, trace)))
     }
 
-    fn run(&self, driver: Option<&Driver<'_>>) -> Result<Waveform, Error> {
+    /// Simulate all requested intervals with the buffer of `driver` at its
+    /// node, from the DC operating point of its first bit's state. See the
+    /// module documentation for the rule at each bit boundary.
+    pub fn drive_pattern(&self, driver: PatternDriver<'_>) -> Result<Waveform, Error> {
+        let trace = Trace::pattern(&driver)?;
+        self.run(Some((driver.node, driver.model, trace)))
+    }
+
+    fn run(&self, driver: Option<(&str, &Model, Trace<'_>)>) -> Result<Waveform, Error> {
         let mut link = solver::Link::new(self, driver)?;
         let mut traces: Vec<_> = self
             .nodes

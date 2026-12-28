@@ -9,8 +9,12 @@
 
 use ibis_si::buffer::{derive, drive, Coefficients, Error, Load, Method, Missing, MAX_SAMPLES};
 use ibis_si::check::{check_model, Edge, TableKind};
-use ibis_si::link::{Driver, Error as LinkError, Line, Netlist, Node, Waveform as LinkWaveform};
+use ibis_si::link::{
+    Driver, Error as LinkError, Line, Netlist, Node, PatternDriver, Waveform as LinkWaveform,
+    MAX_BITS,
+};
 use ibis_si::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
+use ibis_si::pattern::{Polynomial, Prbs};
 use std::{
     io::{self, Write},
     process::{Command, Stdio},
@@ -173,6 +177,17 @@ const E: Source = Source {
     c: 0.0,
     t0: B.t0,
     span: B.span,
+};
+/// 500 ohms to ground, with the ground fixture's edge: both waveforms then
+/// rest at the same voltage before it, which leaves their coefficients
+/// undetermined there.
+const F: Source = Source {
+    r: 500.0,
+    v: 0.0,
+    tracked: false,
+    c: 0.0,
+    t0: A.t0,
+    span: A.span,
 };
 
 /// The C² smoothstep from 0 at `t0` to 1 at `t0 + span`, and its slope.
@@ -1528,11 +1543,10 @@ fn measured(stdout: &str, key: &str) -> f64 {
         .unwrap()
 }
 
-/// The synthetic push-pull buffer in `corner` on `edge` as an ngspice
-/// behavioural source: the parameters, each fixture's closed-form edge as
-/// functions, and `aa` and `bb` with `I_tables(v, t) = aa(t) − bb(t)·v` from
-/// the two continuous-time equations. The die capacitance is `ccomp`.
-fn buffer_deck(corner: Corner, edge: Edge) -> String {
+/// The buffer's parameters, and each fixture's smoothstep as a function of
+/// time, with its slope: `x` is the ramp-clamped argument, `f` the step
+/// and `d` the slope.
+fn fixture_params(corner: Corner) -> String {
     let kind = Kind::PushPull;
     let p = |name: &str, value: f64| format!(".param {name}={value:e}\n");
     let mut deck = String::new();
@@ -1557,25 +1571,79 @@ fn buffer_deck(corner: Corner, edge: Edge) -> String {
             deck.push_str(&p(&format!("{key}{name}"), value));
         }
     }
-    // Each fixture's edge: the smoothstep, clamped by two ramps, from `l`
-    // to `h` or back, and the current the output tables must carry.
-    let (from, to) = match edge {
-        Edge::Rising => ("l", "h"),
-        Edge::Falling => ("h", "l"),
-    };
     for name in ["a", "b"] {
         deck.push_str(&format!(
             ".func x{name}(t) {{ uramp((t-s{name})/w{name}) - uramp((t-s{name}-w{name})/w{name}) }}\n\
              .func f{name}(t) {{ x{name}(t)*x{name}(t)*x{name}(t)*(10 - 15*x{name}(t) + 6*x{name}(t)*x{name}(t)) }}\n\
-             .func d{name}(t) {{ 30*x{name}(t)*x{name}(t)*(1-x{name}(t))*(1-x{name}(t))/w{name} }}\n\
-             .func w{name}(t) {{ {from}{name} + ({to}{name} - {from}{name})*f{name}(t) }}\n\
-             .func i{name}(t) {{ (v{name} - w{name}(t))/r{name} - (ccomp + c{name})*({to}{name} - {from}{name})*d{name}(t) }}\n"
+             .func d{name}(t) {{ 30*x{name}(t)*x{name}(t)*(1-x{name}(t))*(1-x{name}(t))/w{name} }}\n"
         ));
     }
-    deck.push_str(
-        ".func bb(t) { (ia(t) - ib(t))/(wb(t) - wa(t)) }\n\
-         .func aa(t) { ia(t) + bb(t)*wa(t) }\n",
-    );
+    deck
+}
+
+/// The `edge` functions with names ending in `tag`: each fixture's edge as a
+/// function, the current the output tables must carry, and `aa{tag}` and
+/// `bb{tag}` with `I_tables(v, t) = aa(t) − bb(t)·v` from the two
+/// continuous-time equations. The die capacitance is `ccomp`.
+fn edge_functions(edge: Edge, tag: &str) -> String {
+    let (from, to) = match edge {
+        Edge::Rising => ("l", "h"),
+        Edge::Falling => ("h", "l"),
+    };
+    let mut deck = String::new();
+    for name in ["a", "b"] {
+        deck.push_str(&format!(
+            ".func w{tag}{name}(t) {{ {from}{name} + ({to}{name} - {from}{name})*f{name}(t) }}\n\
+             .func i{tag}{name}(t) {{ (v{name} - w{tag}{name}(t))/r{name} - (ccomp + c{name})*({to}{name} - {from}{name})*d{name}(t) }}\n"
+        ));
+    }
+    deck.push_str(&format!(
+        ".func bb{tag}(t) {{ (i{tag}a(t) - i{tag}b(t))/(w{tag}b(t) - w{tag}a(t)) }}\n\
+         .func aa{tag}(t) {{ i{tag}a(t) + bb{tag}(t)*w{tag}a(t) }}\n"
+    ));
+    deck
+}
+
+/// The synthetic push-pull buffer in `corner` on `edge` as an ngspice
+/// behavioural source.
+fn buffer_deck(corner: Corner, edge: Edge) -> String {
+    let mut deck = fixture_params(corner);
+    deck.push_str(&edge_functions(edge, ""));
+    deck
+}
+
+/// The same buffer driven by `bits`, one every `ui_s`, under the pattern
+/// rule of `link::PatternDriver`: the first bit's ideal state, plus every
+/// transition's whole coefficient trace counted from the ideal state its
+/// edge starts in. A trace rests at that state before its lead-in, so an
+/// edge contributes nothing until it is triggered, and nothing is dropped
+/// when the next one starts. The ideal states are table currents as the
+/// low state's pull-down alone and the high state's pull-up alone.
+fn pattern_deck(corner: Corner, bits: &[bool], ui_s: f64) -> String {
+    let mut deck = fixture_params(corner);
+    deck.push_str(&edge_functions(Edge::Rising, "r"));
+    deck.push_str(&edge_functions(Edge::Falling, "f"));
+    let p = |name: &str, value: f64| format!(".param {name}={value:e}\n");
+    for (name, value) in [
+        ("aal", 0.0),
+        ("bbl", -1.0 / R_DOWN),
+        ("aah", -vcc(corner) / R_UP),
+        ("bbh", -1.0 / R_UP),
+    ] {
+        deck.push_str(&p(name, value));
+    }
+    let low = if bits[0] { "h" } else { "l" };
+    let (mut aa, mut bb) = (format!("aa{low}"), format!("bb{low}"));
+    for (k, pair) in bits.windows(2).enumerate() {
+        if pair[0] == pair[1] {
+            continue;
+        }
+        let (tag, from) = if pair[1] { ("r", "l") } else { ("f", "h") };
+        let at = format!("t-{:e}", (k + 1) as f64 * ui_s);
+        aa.push_str(&format!(" + aa{tag}({at}) - aa{from}"));
+        bb.push_str(&format!(" + bb{tag}({at}) - bb{from}"));
+    }
+    deck.push_str(&format!(".func aa(t) {{ {aa} }}\n.func bb(t) {{ {bb} }}\n"));
     deck
 }
 
@@ -1694,4 +1762,504 @@ fn ngspice_agrees_on_a_buffer_driving_a_mismatched_line() {
             }
         }
     }
+}
+
+// A bit pattern. Each transition plays its edge's trace from its bit
+// boundary, and an edge that starts before the previous one has ended adds
+// its trace to what is still running. See `link::PatternDriver`.
+
+fn patterned(
+    net: &Netlist,
+    model: &Model,
+    rising: &Coefficients,
+    falling: &Coefficients,
+    bits: &[bool],
+    ui_s: f64,
+) -> Result<LinkWaveform, LinkError> {
+    net.drive_pattern(PatternDriver {
+        node: "tx",
+        model,
+        rising,
+        falling,
+        bits,
+        ui_s,
+    })
+}
+
+/// The transitions of `bits`: when each starts and the edge it plays.
+fn transitions<'a>(
+    rising: &'a Coefficients,
+    falling: &'a Coefficients,
+    bits: &[bool],
+    ui_s: f64,
+) -> Vec<(f64, &'a Coefficients)> {
+    bits.windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0] != w[1])
+        .map(|(k, w)| ((k + 1) as f64 * ui_s, if w[1] { rising } else { falling }))
+        .collect()
+}
+
+/// The coefficients at `time` under the documented rule, read straight off
+/// the traces: the first transition's trace as the single-edge call plays
+/// it, then each later transition's trace counted from the ideal state its
+/// edge starts in. Before any transition, the ideal state of the first bit.
+fn schedule(
+    rising: &Coefficients,
+    falling: &Coefficients,
+    bits: &[bool],
+    ui_s: f64,
+    time: f64,
+) -> (f64, f64) {
+    let mut state = None;
+    for (at, k) in transitions(rising, falling, bits, ui_s) {
+        if at > time {
+            break;
+        }
+        let (ku, kd) = k.at(time - at + k.start_s);
+        let (iu, id) = k.start_state();
+        state = Some(match state {
+            None => (ku, kd),
+            Some((a, b)) => (a + ku - iu, b + kd - id),
+        });
+    }
+    state.unwrap_or_else(|| {
+        if bits[0] {
+            falling.start_state()
+        } else {
+            rising.start_state()
+        }
+    })
+}
+
+/// The pad voltage of the push-pull buffer at coefficients `(ku, kd)` into
+/// `r` ohms to ground, with no capacitance:
+/// `ku·(v − vcc)/R_UP + kd·v/R_DOWN + v/r = 0`.
+fn resistive(corner: Corner, (ku, kd): (f64, f64), r: f64) -> f64 {
+    (ku * vcc(corner) / R_UP) / (ku / R_UP + kd / R_DOWN + 1.0 / r)
+}
+
+#[test]
+fn one_transition_is_the_single_edge_call() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let net = link_net(
+        STEP,
+        1500,
+        1e-9,
+        Node {
+            r_ohm: Some(150.0),
+            ..node("rx")
+        },
+    );
+    let ui_s = 300.0 * STEP;
+    for corner in Corner::ALL {
+        let rising = derive(&model, corner, Edge::Rising).unwrap();
+        let falling = derive(&model, corner, Edge::Falling).unwrap();
+        for (bits, k) in [
+            (&[false, true][..], &rising),
+            (&[true, false][..], &falling),
+            (&[false, false, true][..], &rising),
+            (&[true, true, false][..], &falling),
+        ] {
+            let wave = patterned(&net, &model, &rising, &falling, bits, ui_s).unwrap();
+            let single = driven(&net, &model, k, (bits.len() - 1) as f64 * ui_s).unwrap();
+            for name in ["tx", "rx"] {
+                assert_eq!(
+                    wave.volts[name], single.volts[name],
+                    "{corner:?} {bits:?} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_constant_pattern_stays_at_its_dc_operating_point() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let net = link_net(
+        STEP,
+        800,
+        1e-9,
+        Node {
+            r_ohm: Some(150.0),
+            ..node("rx")
+        },
+    );
+    for corner in Corner::ALL {
+        let rising = derive(&model, corner, Edge::Rising).unwrap();
+        let falling = derive(&model, corner, Edge::Falling).unwrap();
+        for (bit, k) in [(false, &rising), (true, &falling)] {
+            let wave = patterned(&net, &model, &rising, &falling, &[bit; 9], 2e-9).unwrap();
+            let dc = dc_level(k, corner, 1.0 / 150.0);
+            for name in ["tx", "rx"] {
+                let volts = &wave.volts[name];
+                assert!(
+                    (volts[0] - dc).abs() < 1e-9,
+                    "{corner:?} {bit} {name}: {}",
+                    volts[0]
+                );
+                assert!(
+                    volts.iter().all(|v| (v - volts[0]).abs() < 1e-12),
+                    "{corner:?} {bit} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_settled_pattern_is_the_shifted_single_edges() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let bits = [
+        false, true, true, true, true, false, false, false, false, true, true, true, true, false,
+        false, false,
+    ];
+    // Eight nanoseconds a bit: the trace ends at 4 ns and the matched
+    // line's round trip is 2 ns, so each edge ends and the link settles
+    // before the next transition.
+    let per_bit = 1600;
+    let ui_s = per_bit as f64 * STEP;
+    let net = link_net(
+        STEP,
+        bits.len() * per_bit,
+        1e-9,
+        Node {
+            r_ohm: Some(50.0),
+            ..node("rx")
+        },
+    );
+    let rising = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let falling = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    let wave = patterned(&net, &model, &rising, &falling, &bits, ui_s).unwrap();
+    assert_eq!(transitions(&rising, &falling, &bits, ui_s).len(), 4);
+    for (at, k) in transitions(&rising, &falling, &bits, ui_s) {
+        let single = driven(&net, &model, k, 0.0).unwrap();
+        // The transition's sample, counted in whole bits.
+        let first = (at / ui_s).round() as usize * per_bit;
+        for name in ["tx", "rx"] {
+            let error = gap(
+                &wave.volts[name][first..first + per_bit],
+                &single.volts[name][..per_bit],
+            );
+            assert!(error < 1e-9, "{:?} {name}: {error:e}", k.edge);
+        }
+    }
+}
+
+#[test]
+fn overlapping_edges_add_their_traces() {
+    let kind = Kind::PushPull;
+    let mut model = kind.model(&[A, B], STEP);
+    // No die capacitance and a 50 ohm resistor alone: each sample is the
+    // resistive solution at the coefficients the rule gives, so the samples
+    // pin the coefficients at every overlap.
+    model.c_comp = Some(Corners::uniform(0.0));
+    let net = Netlist {
+        step_s: STEP,
+        samples: 2400,
+        nodes: vec![Node {
+            r_ohm: Some(50.0),
+            ..node("tx")
+        }],
+        lines: vec![],
+    };
+    let rising = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let falling = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    let bits = [
+        false, true, false, true, true, false, true, false, false, true, false, true, true, true,
+        false, true,
+    ];
+    // 3 ns a bit overlaps each edge with the next, as the trace runs to
+    // 4 ns; 0.5 ns is shorter than either lead-in, 0.8 and 1 ns, so every
+    // edge starts before the one before it has moved. Both traces begin at
+    // their ideal state, so no boundary jumps. Every sample stays inside
+    // the output tables' common range, -3.6 to 6.9 V at the pad.
+    let first = |k: &Coefficients| (k.pullup()[0], k.pulldown()[0]);
+    assert!((first(&rising).0).abs() < 1e-9 && (first(&rising).1 - 1.0).abs() < 1e-9);
+    assert!((first(&falling).0 - 1.0).abs() < 1e-9 && first(&falling).1.abs() < 1e-9);
+    for ui_s in [3.0e-9, 0.5e-9] {
+        let wave = patterned(&net, &model, &rising, &falling, &bits, ui_s).unwrap();
+        for (k, &v) in wave.volts["tx"].iter().enumerate() {
+            let time = (k as f64 + 0.5) * STEP;
+            let expected = resistive(
+                Corner::Typ,
+                schedule(&rising, &falling, &bits, ui_s, time),
+                50.0,
+            );
+            assert!(
+                (v - expected).abs() < 1e-12,
+                "{ui_s:e} s: sample {k}: {v} vs {expected}"
+            );
+            assert!(
+                v.is_finite() && (-3.6..=6.9).contains(&v),
+                "{ui_s:e} s: sample {k} leaves the output tables: {v}"
+            );
+        }
+    }
+    // Both traces run to 4 ns, past the next transition at 3 ns, and past
+    // several at 0.5 ns. Neither has moved 0.5 ns in, so at that unit
+    // interval every edge starts before the one before it has moved.
+    for k in [&rising, &falling] {
+        assert!(k.end_s() - k.start_s > 3.0e-9, "{:?}", k.edge);
+        let first = (k.pullup()[0], k.pulldown()[0]);
+        let moved = k
+            .times()
+            .iter()
+            .enumerate()
+            .find(|&(i, _)| {
+                (k.pullup()[i] - first.0).abs() > 1e-9 || (k.pulldown()[i] - first.1).abs() > 1e-9
+            })
+            .map_or(f64::INFINITY, |(_, &t)| t);
+        assert!(moved > 0.5e-9, "{:?}: {moved:e}", k.edge);
+    }
+    assert_eq!(transitions(&rising, &falling, &bits, 0.5e-9).len(), 11);
+}
+
+#[test]
+fn a_trace_that_does_not_start_at_its_ideal_state_jumps_by_the_difference() {
+    let kind = Kind::PushPull;
+    let mut model = kind.model(&[A, F], STEP);
+    model.c_comp = Some(Corners::uniform(0.0));
+    // Both waveforms of the rising edge rest at ground, so its coefficients
+    // are undetermined until it moves and held from the first determined
+    // interval: the trace does not start at the low state.
+    let rising = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let falling = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    let first = (
+        *rising.pullup().first().unwrap(),
+        *rising.pulldown().first().unwrap(),
+    );
+    assert!(rising.interpolated > 0, "{}", rising.interpolated);
+    assert_ne!(first, rising.start_state());
+    assert!((first.0 - 0.0).abs() > 1e-9, "{first:?}");
+
+    // Six nanoseconds a bit: every edge rests before the next, so across
+    // a boundary the coefficients change by the new trace's seam alone.
+    let bits = [false, true, false, true, false, true];
+    let ui_s = 6.0e-9;
+    let net = Netlist {
+        step_s: STEP,
+        samples: (bits.len() as f64 * ui_s / STEP) as usize,
+        nodes: vec![Node {
+            r_ohm: Some(50.0),
+            ..node("tx")
+        }],
+        lines: vec![],
+    };
+    let wave = patterned(&net, &model, &rising, &falling, &bits, ui_s).unwrap();
+    for (k, &v) in wave.volts["tx"].iter().enumerate() {
+        let time = (k as f64 + 0.5) * STEP;
+        let expected = resistive(
+            Corner::Typ,
+            schedule(&rising, &falling, &bits, ui_s, time),
+            50.0,
+        );
+        assert!(
+            (v - expected).abs() < 1e-12,
+            "sample {k}: {v} vs {expected}"
+        );
+    }
+    // At a rising boundary the pad moves by the seam alone: the trace's
+    // first value, less the low state it is counted from. The falling
+    // trace starts at the high state, so its boundary has no jump.
+    for (at, k) in transitions(&rising, &falling, &bits, ui_s) {
+        let before = schedule(&rising, &falling, &bits, ui_s, at - STEP);
+        let after = schedule(&rising, &falling, &bits, ui_s, at + STEP);
+        let seam = (
+            k.pullup()[0] - k.start_state().0,
+            k.pulldown()[0] - k.start_state().1,
+        );
+        let change = (after.0 - before.0, after.1 - before.1);
+        assert!(
+            (change.0 - seam.0).abs() < 1e-12 && (change.1 - seam.1).abs() < 1e-12,
+            "{:?} at {at:e}: {change:?} vs {seam:?}",
+            k.edge
+        );
+        let jump =
+            (resistive(Corner::Typ, after, 50.0) - resistive(Corner::Typ, before, 50.0)).abs();
+        if k.edge == Edge::Rising {
+            // Measured: the seam is (0.0018, -0.376), a pad jump of 3 to
+            // 20 mV that grows with the number of edges behind it.
+            assert!(seam.1 < -0.3, "{seam:?}");
+            assert!(jump > 1e-9, "{at:e}: {jump:e}");
+        } else {
+            assert!(jump < 1e-9, "{at:e}: {jump:e}");
+        }
+    }
+}
+
+#[test]
+fn pattern_drivers_refuse_what_they_cannot_solve() {
+    let kind = Kind::PushPull;
+    let model = kind.model(&[A, B], STEP);
+    let net = link_net(STEP, 600, 1e-9, node("rx"));
+    let rising = derive(&model, Corner::Typ, Edge::Rising).unwrap();
+    let falling = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    let other = derive(&model, Corner::Min, Edge::Falling).unwrap();
+    let bits = [false, true, false];
+    let reject = |rising: &Coefficients,
+                  falling: &Coefficients,
+                  bits: &[bool],
+                  ui_s: f64,
+                  expected: &str| {
+        let error = net
+            .drive_pattern(PatternDriver {
+                node: "tx",
+                model: &model,
+                rising,
+                falling,
+                bits,
+                ui_s,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    };
+    reject(&rising, &other, &bits, 1e-9, "same corner");
+    reject(
+        &falling,
+        &rising,
+        &bits,
+        1e-9,
+        "the rising and the falling edge",
+    );
+    reject(
+        &rising,
+        &rising,
+        &bits,
+        1e-9,
+        "the rising and the falling edge",
+    );
+    for ui_s in [0.0, -1e-9, f64::NAN, f64::INFINITY] {
+        reject(
+            &rising,
+            &falling,
+            &bits,
+            ui_s,
+            "ui_s must be finite and positive",
+        );
+    }
+    reject(&rising, &falling, &[], 1e-9, "at least one bit");
+    reject(
+        &rising,
+        &falling,
+        &vec![false; MAX_BITS + 1],
+        1e-9,
+        "more than",
+    );
+    let error = net
+        .drive_pattern(PatternDriver {
+            node: "pad",
+            model: &model,
+            rising: &rising,
+            falling: &falling,
+            bits: &bits,
+            ui_s: 1e-9,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown driver node"), "{error}");
+
+    // A pull-up that stops 2.0 V above ground at the pad: the edge into the
+    // open line still derives, but the pad leaves the tables once the first
+    // reflection returns. The sample is named with its midpoint time.
+    let mut short = kind.model(&[A], STEP);
+    short.pullup = Some(
+        [1.3, 1.8, 3.6, 7.2]
+            .iter()
+            .map(|&v| IvPoint {
+                voltage: v,
+                current: Corners::uniform(-v / R_UP),
+            })
+            .collect(),
+    );
+    let (step, samples) = (1e-11, 600);
+    let net = link_net(step, samples, 1e-9, node("rx"));
+    let rising = derive(&short, Corner::Typ, Edge::Rising).unwrap();
+    let falling = derive(&short, Corner::Typ, Edge::Falling).unwrap();
+    match net.drive_pattern(PatternDriver {
+        node: "tx",
+        model: &short,
+        rising: &rising,
+        falling: &falling,
+        bits: &[false, true],
+        ui_s: 1e-9,
+    }) {
+        Err(LinkError::NoSolution { sample, time_s }) => {
+            assert_eq!(time_s, (sample as f64 + 0.5) * step);
+            assert!((300..samples).contains(&sample), "{sample}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ngspice_agrees_on_a_fast_pattern_into_a_mismatched_line() {
+    // Twenty pseudo-random bits 0.5 ns apart, shorter than either lead-in,
+    // 0.8 and 1 ns, so every edge starts before the one before it has
+    // moved, into a 50 ohm, 1 ns line with 150 ohms at the far end.
+    let corner = Corner::Typ;
+    let model = Kind::PushPull.model(&[A, B], STEP);
+    let bits: Vec<bool> = Prbs::new(Polynomial::Prbs7, 1).unwrap().take(20).collect();
+    assert_eq!(
+        bits.iter().map(|&b| u8::from(b)).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0]
+    );
+    let ui_s = 0.5e-9;
+    let end = bits.len() as f64 * ui_s;
+    let net = link_net(
+        STEP,
+        (end / STEP) as usize,
+        1e-9,
+        Node {
+            r_ohm: Some(150.0),
+            ..node("rx")
+        },
+    );
+    let mut deck = pattern_deck(corner, &bits, ui_s);
+    deck.push_str(&format!(
+        "Bbuf tx 0 I = aa(time) - bb(time)*v(tx)\n\
+         Ccomp tx 0 {{ccomp}}\n\
+         Tlink tx 0 rx 0 Z0=50 TD=1n\n\
+         Rload rx 0 150\n\
+         .options reltol=1e-7 abstol=1e-15 vntol=1e-10\n\
+         .tran 0.25p {end:e} 0 0.25p\n"
+    ));
+    // Every 0.1 ns at the link's sample midpoints, clear of the 0.25 ps
+    // grid, through the run's last whole sample.
+    let points = ((end - 1e-10) / 1e-10) as usize + 1;
+    for i in 0..points {
+        let time = i as f64 * 1e-10 + 0.5 * STEP;
+        for name in ["tx", "rx"] {
+            deck.push_str(&format!(
+                ".measure tran {name}{i} find v({name}) at={time:e}\n"
+            ));
+        }
+    }
+    deck.push_str(".end\n");
+    let Some(stdout) = ngspice(
+        &deck,
+        "ngspice_agrees_on_a_fast_pattern_into_a_mismatched_line",
+    ) else {
+        return;
+    };
+
+    let rising = derive(&model, corner, Edge::Rising).unwrap();
+    let falling = derive(&model, corner, Edge::Falling).unwrap();
+    let wave = patterned(&net, &model, &rising, &falling, &bits, ui_s).unwrap();
+    let every = (1e-10 / STEP) as usize;
+    let mut worst = 0.0_f64;
+    for i in 0..points {
+        for name in ["tx", "rx"] {
+            let reference = measured(&stdout, &format!("{name}{i}"));
+            let sample = wave.volts[name][i * every];
+            worst = worst.max((sample - reference).abs());
+        }
+    }
+    // The measured worst disagreement is 2.4e-5 V at both ends, the same
+    // as the single edge's on this line.
+    assert!(worst < 1e-4, "{worst:e} V");
 }
