@@ -6,10 +6,9 @@
 //! frequency band. The residues are the least-squares solution of the
 //! function's samples on `s = jω`, with the value at DC held exactly.
 //! Both the constant and the DC value are known limits of the functions
-//! a line needs, so only the residues are unknown. Each term is a
-//! completely monotone kernel `cᵢ·e^{−ωᵢt}`, which keeps the convolution
-//! causal; whether the fitted two-port is passive is left to the fit's
-//! accuracy, which the caller bounds and reports.
+//! a line needs, so only the residues are unknown. Each kernel
+//! `cᵢ·e^{−ωᵢt}` decays causally. The solver checks passivity on the
+//! resulting discrete two-port, including its delay.
 //!
 //! The convolution of such a function with a signal held piecewise
 //! linear between samples is exact by recursion: A. Semlyen and A.
@@ -21,7 +20,7 @@
 //!
 //! ```text
 //! x(k) = eᶻ·x(k−1) + cᵢ·Δt·(A·v(k−1) + B·v(k))
-//! A = (eᶻ − 1 − z)/z²,   B = (eᶻ − (eᶻ − 1)/z)/z
+//! A = (eᶻ − (eᶻ − 1)/z)/z,   B = (eᶻ − 1 − z)/z²
 //! ```
 //!
 //! and for a constant `v` the term settles at `cᵢ·v/ωᵢ`, its share of
@@ -50,11 +49,14 @@ impl Cx {
         if self.re == 0.0 && self.im == 0.0 {
             return Self::new(0.0, 0.0);
         }
-        let magnitude = self.abs();
-        Self::new(
-            ((magnitude + self.re) / 2.0).sqrt(),
-            ((magnitude - self.re) / 2.0).sqrt().copysign(self.im),
-        )
+        // Compute the larger component first. For a low-loss line ZY
+        // is almost negative real, so |ZY| + Re(ZY) loses the attenuation.
+        let larger = (0.5 * self.abs() + 0.5 * self.re.abs()).sqrt();
+        if self.re >= 0.0 {
+            Self::new(larger, self.im / (2.0 * larger))
+        } else {
+            Self::new(self.im.abs() / (2.0 * larger), larger.copysign(self.im))
+        }
     }
 
     pub fn exp(self) -> Self {
@@ -154,6 +156,20 @@ pub(super) struct Fit {
     pub residues: f64,
 }
 
+impl Fit {
+    pub fn constant(value: f64) -> Self {
+        Self {
+            function: Rational {
+                direct: value,
+                poles: Vec::new(),
+                dc: Vec::new(),
+            },
+            error: 0.0,
+            residues: 0.0,
+        }
+    }
+}
+
 /// Poles per decade of frequency to try, in order, until a fit meets
 /// its tolerance.
 pub(super) const DENSITIES: [f64; 2] = [8.0, 16.0];
@@ -224,24 +240,22 @@ impl Rational {
 /// from `before` to `after` over the interval, in units of the interval.
 fn integrals(z: f64) -> (f64, f64) {
     if z.abs() < SMALL {
-        // Σ zᵐ/(m + 2)! and Σ zᵐ·(m + 1)/(m + 2)!, the series of
-        // (eᶻ − 1 − z)/z² and of eᶻ/z − (eᶻ − 1)/z².
-        let (mut a, mut b) = (0.0, 0.0);
+        let (mut before, mut after) = (0.0, 0.0);
         let (mut power, mut factorial) = (1.0, 2.0);
         for m in 0..6 {
-            a += power / factorial;
-            b += power * (m + 1) as f64 / factorial;
+            before += power * (m + 1) as f64 / factorial;
+            after += power / factorial;
             power *= z;
             factorial *= (m + 3) as f64;
         }
-        (a, b)
+        (before, after)
     } else {
-        let e = z.exp();
-        ((e - 1.0 - z) / (z * z), e / z - (e - 1.0) / (z * z))
+        let mean = z.exp_m1() / z;
+        ((z.exp() - mean) / z, (mean - 1.0) / z)
     }
 }
 
-/// Fit `function` over the band of angular frequencies `band` by the
+/// Fit `function` over the angular frequencies in `support` by the
 /// least-squares residues of a logarithmic pole grid of `density` poles
 /// per decade, with the constant `direct` and the value `dc` at DC
 /// held exactly. The error is the largest distance from the fitted
@@ -249,19 +263,14 @@ fn integrals(z: f64) -> (f64, f64) {
 /// function's largest magnitude there.
 pub(super) fn fit(
     band: (f64, f64),
+    support: (f64, f64),
     density: f64,
     function: impl Fn(f64) -> Cx,
     direct: f64,
     dc: f64,
 ) -> Fit {
-    let (low, high) = band;
+    let (low, high) = support;
     let decades = (high / low).log10();
-    let checks = ((decades * CHECK_PER_DECADE).ceil() as usize).max(8);
-    let mut peak = 0.0_f64;
-    for k in 0..=(checks * 4) {
-        let omega = low * (high / low).powf(k as f64 / (checks * 4) as f64);
-        peak = peak.max(function(omega).abs());
-    }
     let samples = ((decades * SAMPLES_PER_DECADE).ceil() as usize).max(4);
     let omegas: Vec<f64> = (0..samples)
         .map(|k| low * (high / low).powf(k as f64 / samples as f64))
@@ -276,18 +285,29 @@ pub(super) fn fit(
         dc: residues,
         direct,
     };
-    // Measured four times as densely as the fit was made, so that a fit
-    // swinging between its samples is caught.
+    // Measure on a denser grid in the requested band, including both ends.
+    let (low, high) = band;
+    let checks = (((high / low).log10() * CHECK_PER_DECADE).ceil() as usize).max(8) * 4;
+    let mut peak = 0.0_f64;
     let mut error = 0.0_f64;
-    for k in 0..=(checks * 4) {
-        let omega = low * (high / low).powf(k as f64 / (checks * 4) as f64);
-        error = error.max((function_fit.at(omega) - function(omega)).abs());
+    for k in 0..=checks {
+        let omega = low * (high / low).powf(k as f64 / checks as f64);
+        let exact = function(omega);
+        let magnitude = exact.abs();
+        let distance = (function_fit.at(omega) - exact).abs();
+        if !distance.is_finite() || !magnitude.is_finite() {
+            error = f64::INFINITY;
+            break;
+        }
+        peak = peak.max(magnitude);
+        error = error.max(distance);
     }
     let residues = function_fit.dc.iter().map(|dc| dc.abs()).sum::<f64>();
+    let relative = |value| if value == 0.0 { 0.0 } else { value / peak };
     Fit {
         function: function_fit,
-        error: if peak > 0.0 { error / peak } else { 0.0 },
-        residues: if peak > 0.0 { residues / peak } else { 0.0 },
+        error: relative(error),
+        residues: relative(residues),
     }
 }
 
@@ -405,4 +425,28 @@ fn least_squares(rows: &[f64], target: &[f64], unknowns: usize) -> Vec<f64> {
         x[i] = sum / diagonal;
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_pole_integrates_a_rising_ramp() {
+        let filter = Rational {
+            poles: vec![1.0],
+            dc: vec![1.0],
+            direct: 0.0,
+        };
+        for dt in [1.0, 0.001] {
+            let (gain, terms) = filter.terms(dt);
+            // x' + x = t/dt from rest. Only the new endpoint contributes.
+            let expected = 1.0 + (-dt).exp_m1() / dt;
+            assert!(
+                (gain - expected).abs() < 1e-14,
+                "{dt}: {gain} vs {expected}"
+            );
+            assert!((terms[0].before + gain + (-dt).exp_m1()).abs() < 1e-14);
+        }
+    }
 }

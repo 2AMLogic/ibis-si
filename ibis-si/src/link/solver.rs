@@ -366,13 +366,11 @@ impl<'a> Link<'a> {
             *draw += current;
         }
         for segment in &self.lines {
-            let Some((y_series, y_shunt)) = segment.dc() else {
-                continue;
-            };
             let [a, b] = segment.ends();
-            let current = y_series * (voltages[a] - voltages[b]);
-            draw[a] += y_shunt * voltages[a] + current;
-            draw[b] += y_shunt * voltages[b] - current;
+            if let Some([ia, ib]) = segment.dc_currents([voltages[a], voltages[b]]) {
+                draw[a] += ia;
+                draw[b] += ib;
+            }
         }
         // Root the tree at the sink, or else at the driver, so that each
         // line carries the draw of the node hanging off it and that node's
@@ -400,21 +398,13 @@ impl<'a> Link<'a> {
         }
         for segment in &mut self.lines {
             let [a, b] = segment.ends();
-            let current = match segment.dc() {
-                // A resistive line carries what its series branch passes
-                // between the voltages; its own draw is in the tree's.
-                Some((y_series, _)) => y_series * (voltages[a] - voltages[b]),
-                // A short carries the draw of the end hanging off the
-                // other, negative when that end is a.
-                None => {
-                    if parent[a] == b {
-                        -draw[a]
-                    } else {
-                        draw[b]
-                    }
-                }
-            };
-            segment.rest([voltages[a], voltages[b]], current);
+            let volts = [voltages[a], voltages[b]];
+            let currents = segment.dc_currents(volts).unwrap_or_else(|| {
+                // A short carries the draw of the subtree hanging off it.
+                let i = if parent[a] == b { -draw[a] } else { draw[b] };
+                [i, -i]
+            });
+            segment.rest(volts, currents);
         }
         Ok(())
     }
@@ -713,13 +703,11 @@ impl<'a> Link<'a> {
                 rounding[g] += term.abs();
             }
             for segment in &self.lines {
-                let Some((y_series, y_shunt)) = segment.dc() else {
+                let port_rows = segment.ends().map(row);
+                let Some(currents) = segment.dc_currents(port_rows.map(|j| v[j])) else {
                     continue;
                 };
-                let [a, b] = segment.ends();
-                let (p, q) = (row(a), row(b));
-                let series = y_series * (v[p] - v[q]);
-                for (g, term) in [(p, y_shunt * v[p] + series), (q, y_shunt * v[q] - series)] {
+                for (g, term) in port_rows.into_iter().zip(currents) {
                     if g != pinned {
                         residual[g] += term;
                         rounding[g] += term.abs();
@@ -1419,6 +1407,13 @@ impl Segment {
         }
     }
 
+    /// Currents into the two ports of the line's DC π network.
+    fn dc_currents(&self, volts: [f64; 2]) -> Option<[f64; 2]> {
+        let (series, shunt) = self.dc()?;
+        let i = series * (volts[0] - volts[1]);
+        Some([i + shunt * volts[0], -i + shunt * volts[1]])
+    }
+
     /// The fits of a lossy line: their band of angular frequencies, the
     /// larger error and the poles of each.
     fn fit(&self) -> Option<((f64, f64), f64, usize)> {
@@ -1434,33 +1429,28 @@ impl Segment {
                 delay.receive(nodes);
                 Ok(())
             }
-            Self::Lossy(lossy) => lossy.receive(nodes),
+            Self::Lossy(lossy) => {
+                let currents = lossy.receive()?;
+                for (i, current) in lossy.ends.into_iter().zip(currents) {
+                    nodes[i].incoming_i += current;
+                }
+                Ok(())
+            }
         }
     }
 
     fn send(&mut self, nodes: &[Junction]) -> Result<(), StepFailure> {
         match self {
             Self::Ideal(delay) => delay.send(nodes),
-            Self::Lossy(lossy) => lossy.send(nodes),
+            Self::Lossy(lossy) => lossy.send(lossy.ends.map(|i| nodes[i].v)),
         }
     }
 
-    /// The energy a lossy line has absorbed through both ports; zero
-    /// for an ideal one.
-    #[cfg(test)]
-    fn joules(&self) -> f64 {
+    /// Hold each port at its operating voltage and inward current.
+    fn rest(&mut self, voltages: [f64; 2], currents: [f64; 2]) {
         match self {
-            Self::Ideal(_) => 0.0,
-            Self::Lossy(lossy) => lossy.joules,
-        }
-    }
-
-    /// Hold the DC state: each end at its voltage, the line carrying
-    /// `current` from the first end to the second.
-    fn rest(&mut self, voltages: [f64; 2], current: f64) {
-        match self {
-            Self::Ideal(delay) => delay.rest(voltages, current),
-            Self::Lossy(lossy) => lossy.rest(voltages, current),
+            Self::Ideal(delay) => delay.rest(voltages, currents[0]),
+            Self::Lossy(lossy) => lossy.rest(voltages, currents),
         }
     }
 }
@@ -1538,10 +1528,9 @@ impl Delay {
 /// launched `f` of the far end, delayed by the transit time and
 /// interpolated like an ideal line's wave, with `A`. The run starts at
 /// the DC operating point, where both convolutions hold their settled
-/// value. The line also integrates the power it absorbs at both ends.
+/// value.
 struct Lossy {
     ends: [usize; 2],
-    dt: f64,
     /// The conductance each end's node sees: `Y₀`'s constant and the
     /// weights of the new sample.
     g: f64,
@@ -1568,8 +1557,6 @@ struct Lossy {
     fraction: f64,
     /// The DC two-port as a π network, or `None` for a short.
     dc: Option<(f64, f64)>,
-    /// The energy the line has absorbed through both ports.
-    joules: f64,
     /// The fits' band, the larger error and the poles of each.
     report: ((f64, f64), f64, usize),
 }
@@ -1605,27 +1592,41 @@ impl Lossy {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(Invalid("fit_tolerance must be finite and positive"));
         }
-        let fitted = exact.fit(dt, samples, tolerance);
-        if let Some((function, residues)) = fitted.unreliable() {
-            return Err(Error::UnreliableFit {
-                line: index,
-                function,
-                residues,
-            });
+        let high = std::f64::consts::PI / dt;
+        let band = (high / (5.0 * samples as f64), high);
+        if !(band.0 > 0.0 && high.is_finite()) {
+            return Err(Error::NonFinite);
         }
-        for (function, error) in [
-            ("characteristic admittance", fitted.admittance.error),
-            ("propagation function", fitted.propagation.error),
-        ] {
-            if error.is_nan() || error > tolerance {
-                return Err(Error::Fit {
-                    line: index,
-                    function,
-                    error,
-                    tolerance,
-                });
+        let candidate = |support| {
+            let fitted = exact.fit(band, support, tolerance);
+            fitted.validate(index, tolerance)?;
+            let mut line = Self::from_fit(&exact, &fitted, ends, dt, samples)?;
+            line.check_passivity(index, samples)?;
+            Ok(line)
+        };
+        match candidate(band) {
+            Err(first @ Error::Passivity { .. }) => {
+                // Piecewise-linear reconstruction also sees the fit's tails.
+                // Constrain two extra decades at each end and certify again.
+                // Keep the original diagnostic if neither candidate qualifies.
+                let support = (band.0 / 100.0, high * 100.0);
+                if support.0 > 0.0 && support.1.is_finite() {
+                    candidate(support).or(Err(first))
+                } else {
+                    Err(first)
+                }
             }
+            result => result,
         }
+    }
+
+    fn from_fit(
+        exact: &lossy::Exact,
+        fitted: &lossy::Fitted,
+        ends: [usize; 2],
+        dt: f64,
+        samples: usize,
+    ) -> Result<Self, Error> {
         let (g, admittance) = fitted.admittance.function.terms(dt);
         let (_, propagation) = fitted.propagation.function.terms(dt);
         let y_dc = fitted.admittance.function.at_dc();
@@ -1633,7 +1634,7 @@ impl Lossy {
         if ![g, y_dc, a_dc].iter().all(|x| x.is_finite()) {
             return Err(Error::NonFinite);
         }
-        // `Y₀(∞) = √(C/L) > 0`, so the fit's step conductance is positive.
+        // The Norton solve and its real wave reference need positive conductance.
         let g = positive(g, "invalid characteristic admittance")?;
         // No wave launched during the run can return from beyond its horizon.
         let mut steps = (exact.delay / dt).min(samples as f64);
@@ -1652,7 +1653,6 @@ impl Lossy {
         let poles = admittance.len();
         Ok(Self {
             ends,
-            dt,
             g,
             admittance,
             propagation,
@@ -1667,12 +1667,46 @@ impl Lossy {
             older: [0.0; 2],
             fraction: steps.fract(),
             dc: exact.dc,
-            joules: 0.0,
             report: (fitted.band, fitted.error(), poles),
         })
     }
 
-    fn receive(&mut self, nodes: &mut [Junction]) -> Result<(), StepFailure> {
+    /// With real reference conductance g, the voltage waves into and out
+    /// of a port are a = (v + i/g)/2 and b = (v − i/g)/2. Their difference
+    /// of squared norms times g is the power into the line. Since i = gv −
+    /// (j − h), `receive()` determines b before the new voltages are known.
+    ///
+    /// Launch a unit impulse at port 0, matching both ends thereafter.
+    /// Reciprocity and symmetry give the scattering matrix `[[r,t],[t,r]]`
+    /// from this one run. Its orthogonal sum and difference modes have
+    /// scalar impulse responses r+t and r−t. Both must be contractions.
+    fn check_passivity(&mut self, index: usize, samples: usize) -> Result<(), Error> {
+        // Constant admittance and propagation reduce to exchanging delayed
+        // waves with gain |A|. Fractional delay is a convex sum of two shifts.
+        if self.admittance.is_empty() && self.propagation.is_empty() && self.a_direct.abs() <= 1.0 {
+            return Ok(());
+        }
+        let mut even = Vec::with_capacity(samples);
+        let mut odd = Vec::with_capacity(samples);
+        for k in 0..samples {
+            let currents = self.receive().map_err(|_| Error::NonFinite)?;
+            let [r, t] = currents.map(|i| 0.5 * (i / self.g));
+            even.push(r + t);
+            odd.push(r - t);
+            let incident = if k == 0 { 1.0 } else { 0.0 };
+            self.send([incident + r, t]).map_err(|_| Error::NonFinite)?;
+        }
+        for response in [even, odd] {
+            let gain = super::passivity::gain_bound(&response);
+            if !gain.is_finite() || gain > 1.0 {
+                return Err(Error::Passivity { line: index, gain });
+            }
+        }
+        self.rest([0.0; 2], [0.0; 2]);
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<[f64; 2], StepFailure> {
         let next = self.history[self.head];
         // Convolve the delayed f with A, one sample on from the last one;
         // its constant part passes the delayed sample through unchanged.
@@ -1686,7 +1720,8 @@ impl Lossy {
         for (value, &launched) in arriving.iter_mut().zip(&next) {
             *value += self.a_direct * launched;
         }
-        for (p, &i) in self.ends.iter().enumerate() {
+        let mut currents = [0.0; 2];
+        for (p, current) in currents.iter_mut().enumerate() {
             let end = &mut self.state[p];
             let mut h = 0.0;
             for ((term, x), history) in self.admittance.iter().zip(&end.x).zip(&mut end.history) {
@@ -1697,20 +1732,18 @@ impl Lossy {
             if !(h.is_finite() && j.is_finite()) {
                 return Err(StepFailure::Numerical("line history overflow"));
             }
-            nodes[i].incoming_i += j - h;
+            *current = j - h;
             end.h = h;
             end.j = j;
         }
         self.arrived = arriving;
         self.older = next;
-        Ok(())
+        Ok(currents)
     }
 
-    fn send(&mut self, nodes: &[Junction]) -> Result<(), StepFailure> {
+    fn send(&mut self, volts: [f64; 2]) -> Result<(), StepFailure> {
         let mut launched = [0.0; 2];
-        let mut power = 0.0;
-        for (p, &i) in self.ends.iter().enumerate() {
-            let v = nodes[i].v;
+        for (p, v) in volts.into_iter().enumerate() {
             let end = &mut self.state[p];
             // Y₀·v at the interval's end: the new sample's weight and the history.
             for ((term, x), history) in self.admittance.iter().zip(&mut end.x).zip(&end.history) {
@@ -1726,15 +1759,13 @@ impl Lossy {
             end.v = v;
             // The wave travels to the other end, which reads its slot.
             launched[1 - p] = f;
-            power += v * current;
         }
-        self.joules += self.dt * power;
         self.history[self.head] = launched;
         self.head = (self.head + 1) % self.history.len();
         Ok(())
     }
 
-    fn rest(&mut self, voltages: [f64; 2], current: f64) {
+    fn rest(&mut self, voltages: [f64; 2], currents: [f64; 2]) {
         let mut launched = [0.0; 2];
         for (p, end) in self.state.iter_mut().enumerate() {
             for ((term, x), history) in self.admittance.iter().zip(&mut end.x).zip(&mut end.history)
@@ -1745,9 +1776,8 @@ impl Lossy {
             end.v = voltages[p];
             end.h = end.history.iter().sum();
             // At DC, Y₀·v = y_dc·v and the far end's wave brings the rest.
-            // The line carries `current` from its first end to its second.
             let through = self.y_dc * voltages[p];
-            let into = if p == 0 { current } else { -current };
+            let into = currents[p];
             end.j = through - into;
             launched[1 - p] = through + into;
         }
@@ -1756,6 +1786,7 @@ impl Lossy {
         }
         self.arrived = [self.a_dc * launched[0], self.a_dc * launched[1]];
         self.history.fill(launched);
+        self.head = 0;
         self.older = launched;
     }
 }
@@ -1873,10 +1904,12 @@ fn solve_linear(mut a: Vec<Vec<f64>>, b: &[f64]) -> Option<Vec<f64>> {
         }
         a.swap(k, pivot);
         x.swap(k, pivot);
-        for i in k + 1..n {
-            let factor = a[i][k] / a[k][k];
-            for j in k..n {
-                a[i][j] -= factor * a[k][j];
+        let (upper, below) = a.split_at_mut(k + 1);
+        let pivot_row = &upper[k];
+        for (i, row) in (k + 1..n).zip(below) {
+            let factor = row[k] / pivot_row[k];
+            for (entry, &coefficient) in row[k..].iter_mut().zip(&pivot_row[k..]) {
+                *entry -= factor * coefficient;
             }
             x[i] -= factor * x[k];
         }
@@ -1913,42 +1946,6 @@ mod tests {
                 + 0.5 * node.l_h.unwrap_or_default() * state.inductor_i.powi(2);
         }
         energy
-    }
-
-    /// A long run with a mismatched load and no further drive never
-    /// gains energy: the line absorbs what it passes. A 1 V, 1 ns pulse
-    /// through 50 ohms travels 0.1 m of 100 Ω/m into an open end for
-    /// 40 ns. At every step after the pulse the energy the line has
-    /// absorbed through both ports, summed over the intervals from each end's
-    /// voltage and current,
-    /// stays above −1e-15 J, rounding on the 2e-11 J the pulse delivers,
-    /// and ends positive: the open end's reflections all leave through
-    /// the line's resistance.
-    #[test]
-    fn lossy_line_never_gains_energy() {
-        let net: Netlist = serde_json::from_str(
-            r#"{
-            "step_s": 1e-11, "samples": 4000,
-            "nodes": [
-                {"name":"tx", "source":{"volts":1, "r_ohm":50, "stop":100}},
-                {"name":"rx"}
-            ],
-            "lines": [{"from":"tx", "to":"rx", "rlgc":{
-                "length_m":0.1, "r_ohm_per_m":100, "l_h_per_m":2.5e-7, "c_f_per_m":1e-10}}]
-        }"#,
-        )
-        .unwrap();
-        let delivered = 100.0 * net.step_s / 50.0;
-        let mut link = Link::new(&net, None, &[]).unwrap();
-        let mut joules = Vec::new();
-        for k in 0..net.samples {
-            link.step(k).unwrap().next().unwrap();
-            joules.push(link.lines[0].joules());
-        }
-        assert!(joules[0] > 0.0);
-        assert!(joules.iter().all(|&e| e >= -1e-15), "{joules:?}");
-        let last = joules[joules.len() - 1];
-        assert!(last > 0.0 && last < delivered, "{last:e} {delivered:e}");
     }
 
     #[test]

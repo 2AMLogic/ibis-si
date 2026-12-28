@@ -184,10 +184,11 @@ an RC-dominated line follows the diffusion solution and a low-loss line its
 wavefront attenuation, and that a pulse's spectrum matches the line
 equations with skin and dielectric loss. Both ends of a constant-RLC line
 are compared with `ngspice`'s `LTRA` element for matched and mismatched
-loads. Each fit's error and frequency band are reported, and a line whose
-fit misses its tolerance, or needs residues too large to convolve, is
-refused. A long run with a mismatched load never gives a line negative
-absorbed energy. Buffer tests recover closed-form coefficients from
+loads. Each fit's error and frequency band are reported. A line must meet
+its fit tolerance, residue limit and a passivity bound on the discrete
+two-port for the requested run. Tests measure the energy returned to the
+source from the pin voltage after a pulse into an open-ended line.
+Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
 corners, and compare a load that was not used in the derivation, and a buffer
 driving a mismatched line from its charged DC state, with `ngspice` decks of

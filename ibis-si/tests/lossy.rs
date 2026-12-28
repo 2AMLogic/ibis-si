@@ -194,7 +194,7 @@ fn lossless_rlgc_line_is_the_ideal_line() {
     assert!((fit.f_lo_hz / 5e7 - 1.0).abs() < 1e-9);
     assert!((fit.f_hi_hz / 5e10 - 1.0).abs() < 1e-9);
     assert!(fit.error < 1e-7, "{fit:?}");
-    assert!(fit.poles >= 40);
+    assert_eq!(fit.poles, 0);
 }
 
 /// The settled DC voltage at both ends of a line with 10 ohms of series
@@ -272,15 +272,16 @@ fn receiver_without_tables_behind_a_lossy_line_draws_nothing() {
 /// A driven link starts from the same operating point, buffer included.
 /// Before a falling edge the buffer is its 40 ohm pullup to 3.3 V, which
 /// drives 3.3/100 A through the line's 10 ohms into 50 ohms: 1.98 V at
-/// the pad and 1.65 V at rx. Both hold to 1e-9 V until the edge. Two
-/// clamps then draw 1 mA and 2 mA at any voltage through the same line
+/// the pad and 1.65 V at rx. With 0.01 S/m of shunt conductance the DC
+/// chain matrix sets both port voltages. Each holds to 1e-9 V until
+/// the edge. Two clamps then draw 1 mA and 2 mA through the same line
 /// from a 50 ohm source: tx sits at −0.15 V, rx a 20 mV drop lower, and
 /// the die behind 10 ohms 20 mV below that, to 1e-12 V.
 #[test]
 fn driven_link_starts_at_ohms_law_through_a_resistive_line() {
     let model = push_pull();
     let coefficients = derive(&model, Corner::Typ, Edge::Falling).unwrap();
-    let net = stepped(
+    let mut net = stepped(
         50.0,
         0.0,
         Node {
@@ -291,31 +292,32 @@ fn driven_link_starts_at_ohms_law_through_a_resistive_line() {
         1e-11,
         2000,
     );
-    let mut net = net;
     net.nodes[0].source = None;
-    let wave = net
-        .drive(Driver {
-            node: "tx",
-            model: &model,
-            coefficients: &coefficients,
-            start_s: 1e-8,
-            package: None,
-        })
-        .unwrap();
-    let current = 3.3 / 100.0;
-    eprintln!(
-        "driven tx {} (want {}) rx {} (want {})",
-        wave.volts["tx"][0],
-        3.3 - 40.0 * current,
-        wave.volts["rx"][0],
-        50.0 * current
-    );
-    for k in 0..900 {
-        assert!(
-            (wave.volts["tx"][k] - (3.3 - 40.0 * current)).abs() < 1e-9,
-            "{k}"
-        );
-        assert!((wave.volts["rx"][k] - 50.0 * current).abs() < 1e-9, "{k}");
+    for g in [0.0_f64, 0.01] {
+        net.lines[0].rlgc.as_mut().unwrap().g_s_per_m = g;
+        let wave = net
+            .drive(Driver {
+                node: "tx",
+                model: &model,
+                coefficients: &coefficients,
+                start_s: 1e-8,
+                package: None,
+            })
+            .unwrap();
+        // DC chain matrix with Vrx across 50 Ω and a 40 Ω driver to 3.3 V.
+        let (a, b, c) = if g == 0.0 {
+            (1.0, 10.0, 0.0)
+        } else {
+            let x = 0.1 * (100.0 * g).sqrt();
+            let z = (100.0 / g).sqrt();
+            (x.cosh(), z * x.sinh(), x.sinh() / z)
+        };
+        let rx = 3.3 / (a + b / 50.0 + 40.0 * (c + a / 50.0));
+        let tx = (a + b / 50.0) * rx;
+        for k in 0..1000 {
+            assert!((wave.volts["tx"][k] - tx).abs() < 1e-9, "g={g} tx[{k}]");
+            assert!((wave.volts["rx"][k] - rx).abs() < 1e-9, "g={g} rx[{k}]");
+        }
     }
     let net = stepped(
         50.0,
@@ -853,6 +855,60 @@ fn pulse_response_matches_the_line_equations_in_frequency() {
     }
     assert!(worst_m < 3e-3, "{worst_m:e}");
     assert!(worst_p < 3e-3, "{worst_p:e}");
+}
+
+/// With an open receiver the source pin gives the complete port-energy
+/// balance. The 1 ns pulse tests series R. The single 25 ps pulse
+/// deposits 0.500 pJ in the weak-skin line, which used to return more
+/// than that into 0.01 Ω over the following 400 ns.
+#[test]
+fn open_lines_cannot_return_more_energy_than_the_pulse_supplied() {
+    let mut weak_skin = rlgc(0.01, 0.001, L_PER_M, 0.0, C_PER_M);
+    weak_skin.skin = Some(Skin {
+        r_ohm_per_m: 0.01,
+        f_hz: 1e9,
+    });
+    let series_r = rlgc(0.1, 100.0, L_PER_M, 0.0, C_PER_M);
+    for (line, rs, dt, samples, stop) in [
+        (weak_skin, 0.01, 25e-12, 16000, 1),
+        (series_r, 50.0, 10e-12, 4000, 100),
+    ] {
+        let mut net = stepped(rs, 1.0, node("rx"), lossy("tx", "rx", line), dt, samples);
+        net.nodes[0].source.as_mut().unwrap().stop = Some(stop);
+        let wave = net.simulate().unwrap();
+        assert!(wave.lines[0].error <= DEFAULT_FIT_TOLERANCE);
+        let mut energy = 0.0;
+        let mut supplied = 0.0;
+        for (k, &v) in wave.volts["tx"].iter().enumerate() {
+            let source = if k < stop { 1.0 } else { 0.0 };
+            energy += dt * v * (source - v) / rs;
+            assert!(energy >= -1e-21, "sample {k}: {energy:e} J");
+            if k + 1 == stop {
+                supplied = energy;
+            }
+        }
+        if stop == 1 {
+            assert!((supplied - 0.5e-12).abs() < 1e-15, "{supplied:e}");
+        }
+        assert!(
+            0.0 < energy && energy < supplied,
+            "{energy:e} of {supplied:e} J"
+        );
+    }
+}
+
+/// Certification is independent of the excitation. Even a quiet source
+/// cannot hide the gain of this short, dispersive fit.
+#[test]
+fn uncertified_discrete_two_port_is_refused_before_the_run() {
+    let mut line = rlgc(0.05, 0.0, L_PER_M, 0.0, C_PER_M);
+    line.loss_tangent = Some(0.02);
+    let net = stepped(50.0, 0.0, node("rx"), lossy("tx", "rx", line), 25e-12, 20);
+    let err = net.simulate().unwrap_err();
+    assert!(
+        matches!(err, Error::Passivity { line: 0, gain } if gain.is_finite() && gain > 1.0),
+        "{err}"
+    );
 }
 
 /// The dielectric's extra delay over `length_m·√(LC)` is left to the

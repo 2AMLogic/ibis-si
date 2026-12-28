@@ -48,9 +48,10 @@
 //! characteristic admittance `Y₀ = 1/Z₀` and the propagation function
 //! `A = e^{−γd}`. The transit delay `T` leaves `A` as `e^{−jωT}·Ã`, and
 //! `Y₀` and `Ã` are bounded functions with known limits at DC and at
-//! infinite frequency; they are what gets fitted. The fit is made over
-//! the frequencies a run can resolve, from `1/(10·samples·step_s)` to
-//! the Nyquist frequency `1/(2·step_s)`.
+//! infinite frequency; they are what gets fitted. Fit error is measured
+//! from `1/(10·samples·step_s)` to the Nyquist frequency `1/(2·step_s)`.
+//! A retry can sample a wider range to constrain the tails seen by the
+//! discrete convolution.
 //!
 //! Only the front delay `d·√(LC)` is extracted. The dielectric's
 //! permittivity in the band is above `ε_∞`, and the extra delay that
@@ -74,8 +75,9 @@ const LOSS_TANGENT_LIMIT: f64 = 0.15;
 /// `ln((f_h + jf)/(f_l + jf)) = a − jb`.
 fn debye_terms(f: f64) -> (f64, f64) {
     let (low, high) = DIELECTRIC_BAND_HZ;
-    let a = ((high * high + f * f) / (low * low + f * f)).sqrt().ln();
-    let b = (f / low).atan() - (f / high).atan();
+    // log1p and the angle-difference identity retain the small tail for f ≫ high.
+    let a = 0.5 * (((high - low) * (high + low)) / (low * low + f * f)).ln_1p();
+    let b = ((high - low) * f).atan2(low * high + f * f);
     (a, b)
 }
 
@@ -96,7 +98,7 @@ pub(super) struct Exact {
     y_inf: f64,
     /// `Ã` at infinite frequency.
     a_inf: f64,
-    /// `Y₀` at DC, `√(G/R)`.
+    /// `Y₀` in the limit from positive frequencies.
     y_dc: f64,
     /// `Ã` at DC, `e^{−d√(RG)}`.
     a_dc: f64,
@@ -118,16 +120,31 @@ impl Fitted {
         self.admittance.error.max(self.propagation.error)
     }
 
-    /// The first of the two functions whose residues are too large to
-    /// convolve reliably, with their size.
-    pub fn unreliable(&self) -> Option<(&'static str, f64)> {
-        [
+    pub fn validate(&self, line: usize, tolerance: f64) -> Result<(), Error> {
+        let functions = [
             ("characteristic admittance", &self.admittance),
             ("propagation function", &self.propagation),
-        ]
-        .into_iter()
-        .find(|(_, fit)| fit.residues > RESIDUE_LIMIT)
-        .map(|(name, fit)| (name, fit.residues))
+        ];
+        for (function, fit) in functions {
+            if !fit.residues.is_finite() || fit.residues > RESIDUE_LIMIT {
+                return Err(Error::UnreliableFit {
+                    line,
+                    function,
+                    residues: fit.residues,
+                });
+            }
+        }
+        for (function, fit) in functions {
+            if !fit.error.is_finite() || fit.error > tolerance {
+                return Err(Error::Fit {
+                    line,
+                    function,
+                    error: fit.error,
+                    tolerance,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -181,12 +198,28 @@ impl Exact {
             ));
         }
         let delay = length * (l * c).sqrt();
-        let (y_dc, a_dc, dc) = Self::at_dc(length, r, g, (c / l).sqrt());
-        // The high-frequency attenuation per metre, R/2·√(C/L) + G/2·√(L/C), is that of a line whose loss does not grow with frequency.
-        let a_inf = if skin.is_some() || dielectric.is_some() {
+        let y_inf = (c / l).sqrt();
+        let (low, high) = DIELECTRIC_BAND_HZ;
+        let k = dielectric.unwrap_or(0.0);
+        let y_dc = if r > 0.0 {
+            (g / r).sqrt()
+        } else if skin.is_some() {
+            // G = 0 and Y/Z scales as ω/√ω.
             0.0
         } else {
-            let alpha = r / 2.0 * (c / l).sqrt() + g / 2.0 * (l / c).sqrt();
+            // Both the series impedance and shunt admittance scale as jω.
+            y_inf * (1.0 + k * (high / low).ln()).sqrt()
+        };
+        let x = length * (r * g).sqrt();
+        let a_dc = (-x).exp();
+        let dc = Self::dc_network(length, r, g, x);
+        let a_inf = if skin.is_some() {
+            0.0
+        } else {
+            // The finite Debye band adds ωCk·b → 2πCk(f_h − f_l)
+            // to the shunt conductance at the wavefront.
+            let g_inf = g + c * (std::f64::consts::TAU * k * (high - low));
+            let alpha = 0.5 * (r * y_inf + g_inf / y_inf);
             (-alpha * length).exp()
         };
         Ok(Self {
@@ -198,7 +231,7 @@ impl Exact {
             skin,
             dielectric,
             delay,
-            y_inf: (c / l).sqrt(),
+            y_inf,
             a_inf,
             y_dc,
             a_dc,
@@ -206,16 +239,11 @@ impl Exact {
         })
     }
 
-    /// `Y₀` and `Ã` at DC, and the π network of the line there. Without
-    /// series resistance `√(G/R)` has no limit; the line is then a short
-    /// with `G` zero by construction, and `Y₀` stays at `y_inf`.
-    fn at_dc(length: f64, r: f64, g: f64, y_inf: f64) -> (f64, f64, Option<(f64, f64)>) {
-        let x = length * (r * g).sqrt();
-        let a_dc = (-x).exp();
+    /// The DC π network for x = d√(RG), or a short when R = G = 0.
+    fn dc_network(length: f64, r: f64, g: f64, x: f64) -> Option<(f64, f64)> {
         if r == 0.0 {
-            return (y_inf, a_dc, None);
+            return None;
         }
-        let y_dc = (g / r).sqrt();
         // √(G/R)·csch(x) = (1/Rd)·(x/sinh x) and √(G/R)·tanh(x/2) = (Gd/2)·(tanh(x/2)/(x/2)).
         let (ratio_s, ratio_p) = if x < 1e-3 {
             (
@@ -225,11 +253,7 @@ impl Exact {
         } else {
             (x / x.sinh(), (x / 2.0).tanh() / (x / 2.0))
         };
-        (
-            y_dc,
-            a_dc,
-            Some((ratio_s / (r * length), g * length / 2.0 * ratio_p)),
-        )
+        Some((ratio_s / (r * length), g * length / 2.0 * ratio_p))
     }
 
     /// The series impedance per metre at `ω`.
@@ -265,20 +289,24 @@ impl Exact {
         (-gamma * self.length + Cx::new(0.0, omega * self.delay)).exp()
     }
 
-    /// Fit both functions over the band a run of `samples` steps of `dt`
-    /// resolves, from `1/(10·samples·dt)` to the Nyquist frequency
-    /// `1/(2·dt)`: at each pole density in turn until both are within
-    /// `tolerance`, keeping the better fit otherwise. The error is the
-    /// larger of the two.
-    pub fn fit(&self, dt: f64, samples: usize, tolerance: f64) -> Fitted {
-        let low = 2.0 * std::f64::consts::PI / (10.0 * samples as f64 * dt);
-        let high = std::f64::consts::PI / dt;
-        let band = (low, high);
+    /// Sample both functions on `support` and measure their errors on the
+    /// run's `band`, keeping the best pole density tried.
+    pub fn fit(&self, band: (f64, f64), support: (f64, f64), tolerance: f64) -> Fitted {
+        if self.r == 0.0 && self.g == 0.0 && self.skin.is_none() && self.dielectric.is_none() {
+            // The two exact constant functions leave just the passive
+            // (possibly interpolated) delay. There are no poles to fit.
+            return Fitted {
+                admittance: Fit::constant(self.y_inf),
+                propagation: Fit::constant(1.0),
+                band,
+            };
+        }
         let mut best: Option<Fitted> = None;
         for density in DENSITIES {
             let fitted = Fitted {
                 admittance: fit(
                     band,
+                    support,
                     density,
                     |omega| self.admittance(omega),
                     self.y_inf,
@@ -286,6 +314,7 @@ impl Exact {
                 ),
                 propagation: fit(
                     band,
+                    support,
                     density,
                     |omega| self.propagation(omega),
                     self.a_inf,
@@ -343,5 +372,39 @@ mod tests {
         }
         assert!((realized(0.02, 1e9) - 0.0209).abs() < 5e-5);
         assert!((realized(0.02, 1e10) - 0.0214).abs() < 5e-5);
+    }
+
+    #[test]
+    fn fitted_endpoints_match_the_limits_of_the_line_equations() {
+        let mut line = Rlgc {
+            length_m: 0.1,
+            r_ohm_per_m: 0.0,
+            l_h_per_m: 250e-9,
+            g_s_per_m: 0.0,
+            c_f_per_m: 100e-12,
+            skin: None,
+            loss_tangent: Some(1e-4),
+            fit_tolerance: None,
+        };
+        let exact = Exact::new(&line).unwrap();
+        assert!((exact.a_inf - 0.904774).abs() < 1e-6, "{}", exact.a_inf);
+        let omega = std::f64::consts::TAU * 1e16;
+        assert!((exact.propagation(omega).abs() - exact.a_inf).abs() < 1e-6);
+
+        line.loss_tangent = Some(0.02);
+        let exact = Exact::new(&line).unwrap();
+        assert!((exact.y_dc - 0.0228383).abs() < 1e-7, "{}", exact.y_dc);
+        assert!((exact.admittance(1e-5).re - exact.y_dc).abs() < 1e-12);
+
+        line.skin = Some(Skin {
+            r_ohm_per_m: 1.0,
+            f_hz: 1e9,
+        });
+        let exact = Exact::new(&line).unwrap();
+        assert_eq!(exact.y_dc, 0.0);
+        // With skin impedance ∝ √ω the admittance vanishes as ω^(1/4).
+        let y = exact.admittance(1e-16).abs();
+        assert!((exact.admittance(1e-20).abs() / y - 0.1).abs() < 1e-10);
+        assert_eq!(exact.a_inf, 0.0);
     }
 }

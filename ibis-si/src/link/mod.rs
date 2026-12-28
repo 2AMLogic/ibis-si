@@ -99,10 +99,17 @@
 //! is refused with the error, and produces no waveform; so is one whose
 //! fit needs residues more than [`RESIDUE_LIMIT`] times its function,
 //! which no tolerance covers: such residues cancel on the frequency axis
-//! but not under a step, and the convolution rings. The fits are causal
-//! but passivity is not enforced: the energy a line absorbs through its
-//! ports is not checked to stay nonnegative, although it does to
-//! rounding in the tests.
+//! but not under a step, and the convolution rings.
+//!
+//! Before the run, the solver bounds the energy gain of the discrete
+//! two-port, including the convolution weights and fractional delay.
+//! The sum and difference of its port waves must each return at most
+//! the energy supplied, for every excitation from rest over the run.
+//! At a biased operating point this applies to deviations from DC.
+//! If the bound exceeds one, the solver retries with fitting samples
+//! two decades beyond each edge of the band, keeping the same in-band
+//! tolerance. If it cannot certify a fit, [`Error::Passivity`] names the
+//! line and no waveform is returned. The bound is conservative.
 //!
 //! At DC an ideal line is a short and a lossy one is a resistive
 //! two-port, so a driven link with a lossy line does not share one pin
@@ -385,6 +392,7 @@
 
 mod fit;
 mod lossy;
+mod passivity;
 mod solver;
 
 use solver::Placed;
@@ -639,15 +647,14 @@ pub struct LineFit {
     /// The line's ends, by node name.
     pub from: String,
     pub to: String,
-    /// The lowest and the highest frequency in hertz over which the
-    /// characteristic admittance and the propagation function were
-    /// fitted and their error measured.
+    /// The lowest and highest frequencies in hertz used to measure fit
+    /// error. The solver can also use fitting samples outside this band.
     pub f_lo_hz: f64,
     pub f_hi_hz: f64,
     /// The larger of the two functions' largest errors over that band,
     /// each relative to that function's largest magnitude there.
     pub error: f64,
-    /// The poles of each fitted function.
+    /// The number of poles in each fitted function, zero for a lossless RLGC line.
     pub poles: usize,
 }
 
@@ -803,6 +810,12 @@ pub enum Error {
         function: &'static str,
         residues: f64,
     },
+    /// The discrete two-port could not be certified passive for the run.
+    /// `gain` bounds the outgoing/incident wave norm of a scattering mode.
+    Passivity {
+        line: usize,
+        gain: f64,
+    },
     /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
@@ -845,6 +858,10 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "the fit of line {line}'s {function} needs residues {residues:.1e} times its own size, too large to convolve reliably: shorten the line, or raise step_s"
+            ),
+            Self::Passivity { line, gain } => write!(
+                f,
+                "cannot certify passivity of line {line} over the run: discrete wave gain bound {gain} exceeds one"
             ),
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }
