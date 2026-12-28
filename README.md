@@ -7,9 +7,11 @@ tables. It checks I-V coverage, voltage ordering and monotonicity, and
 compares V-T waveform endpoints with the DC levels for each fixture.
 `ibis-si inspect` runs it on every `[Model]` of a file.
 
-The Rust library now simulates lossless transmission lines with Thévenin
-drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
-includes a runnable JSON example. A report holds up to 1,000,000 voltage
+The Rust library now simulates ideal and lossy transmission lines with
+Thévenin drivers and lumped R, L and C loads. A lossy line is given by
+its per-length R, L, G and C and its length, with an optional skin effect
+and dielectric loss tangent, both causal. The [link module](ibis-si/src/link/mod.rs)
+includes runnable JSON examples. A report holds up to 1,000,000 voltage
 values across all pins and the dies behind packages. Larger requests
 return an error. From Rust, a buffer's derived coefficients can drive one
 node with a single edge or a pattern of up to 1,000,000 bits at a unit
@@ -175,7 +177,18 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
-external `ngspice` run. Buffer tests recover closed-form coefficients from
+external `ngspice` run. Lossy-line tests check that a line without loss is
+the ideal line, that series resistance and shunt conductance settle by Ohm's
+law and the line equations, including as the start of a driven link, that
+an RC-dominated line follows the diffusion solution and a low-loss line its
+wavefront attenuation, and that a pulse's spectrum matches the line
+equations with skin and dielectric loss. Both ends of a constant-RLC line
+are compared with `ngspice`'s `LTRA` element for matched and mismatched
+loads. Each fit's error and frequency band are reported. A line must meet
+its fit tolerance, residue limit and a passivity bound on the discrete
+two-port for the requested run. Tests measure the energy returned to the
+source from the pin voltage after a pulse into an open-ended line.
+Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
 corners, and compare a load that was not used in the derivation, and a buffer
 driving a mismatched line from its charged DC state, with `ngspice` decks of
