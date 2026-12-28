@@ -51,6 +51,15 @@ and main cursor at every sampling phase, width at a threshold, and the two
 bit patterns behind the worst case. A report holds at most 4,096 phases and
 10,000 cursors per phase. Larger requests return an error.
 
+For independent, equiprobable bits, `Request::statistical` reports a BER
+bathtub at the receiver threshold and a height, width and contour for
+each requested BER. It models Gaussian voltage noise, Gaussian sampling
+jitter and two equally likely bounded timing offsets. Both conditional
+error probabilities must meet the target for a phase to be open. The
+JSON report includes the voltage binning error bound and accepts a point
+cap per contour. The [statistical eye example](ibis-si/src/eye/statistical.rs)
+shows the Rust API and documents its timing and voltage resolution.
+
 ## Inspect an IBIS file
 
 Run `ibis-si inspect <file>` or try the synthetic example from the workspace root.

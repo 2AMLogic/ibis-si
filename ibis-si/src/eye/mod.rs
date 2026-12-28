@@ -1,5 +1,6 @@
 //! Worst-case eye of a two-level link from one pulse response, by
-//! peak-distortion analysis.
+//! peak-distortion analysis. The [statistical] module computes openings at a
+//! specified bit-error rate on the same pulse and phase grid.
 //!
 //! Implemented from B. Casper, M. Haycock and R. Mooney, "An accurate and
 //! efficient analysis method for multi-Gb/s chip-to-chip signaling schemes",
@@ -80,6 +81,8 @@
 //! at each. Exceeding either is [`Error::PhaseLimit`] or
 //! [`Error::CursorLimit`], never a truncated result, so a pattern has at
 //! most `MAX_CURSORS` bits. The same input gives the same report.
+
+pub mod statistical;
 
 use std::fmt;
 
@@ -259,9 +262,57 @@ impl Pulse<'_> {
     }
 }
 
+struct Grid {
+    main: i64,
+    reach: i64,
+    step: f64,
+}
+
+impl Grid {
+    fn len(&self) -> usize {
+        (2 * self.reach + 1) as usize
+    }
+
+    fn time(&self, i: usize) -> f64 {
+        (self.main + i as i64 - self.reach) as f64 * self.step
+    }
+
+    fn offset(&self, i: usize) -> f64 {
+        (i as i64 - self.reach) as f64 * self.step
+    }
+
+    fn best(&self, heights: impl Iterator<Item = f64>) -> usize {
+        heights
+            .enumerate()
+            .max_by(|(i, a), (j, b)| {
+                a.total_cmp(b)
+                    .then_with(|| self.offset(*j).abs().total_cmp(&self.offset(*i).abs()))
+                    .then_with(|| j.cmp(i))
+            })
+            .unwrap()
+            .0
+    }
+
+    fn width(&self, threshold_v: f64, open: impl Iterator<Item = bool>) -> Width {
+        let mut widest = None;
+        let mut start = None;
+        for (i, open) in open.chain([false]).enumerate() {
+            if open {
+                start.get_or_insert(i);
+            } else if let Some(s) = start.take() {
+                widest = wider(widest, (s, i - 1));
+            }
+        }
+        Width {
+            threshold_v,
+            width_s: widest.map_or(0.0, |(s, e)| (e - s) as f64 * self.step),
+            open: widest.map(|(s, e)| (self.offset(s), self.offset(e))),
+        }
+    }
+}
+
 impl Request<'_> {
-    /// Worst-case eye over the phase window. See the module documentation.
-    pub fn analyse(&self) -> Result<Report, Error> {
+    fn prepare(&self) -> Result<(Pulse<'_>, Grid), Error> {
         let n = self.samples.len();
         if n == 0 {
             return Err(Invalid("expected at least one pulse sample"));
@@ -294,82 +345,72 @@ impl Request<'_> {
             return Err(Invalid("the pulse response must have a finite duration"));
         }
 
-        let main = pulse.main_sample();
-        let reach = pulse.reach(self.ui_s)?;
-        let step = pulse.step_s;
-        let mut phases = Vec::with_capacity(2 * reach + 1);
-        for j in -(reach as i64)..=(reach as i64) {
-            let time = (main as i64 + j) as f64 * step;
-            if !time.is_finite() {
-                return Err(Invalid("the phase window must have finite times"));
+        let grid = Grid {
+            main: pulse.main_sample() as i64,
+            reach: pulse.reach(self.ui_s)? as i64,
+            step: self.step_s,
+        };
+        if !grid.time(grid.len() - 1).is_finite() {
+            return Err(Invalid("the phase window must have finite times"));
+        }
+        Ok((pulse, grid))
+    }
+
+    fn phase(
+        &self,
+        pulse: &Pulse<'_>,
+        time: f64,
+        offset_s: f64,
+        mut side_cursor: impl FnMut(f64),
+    ) -> Result<Phase, Error> {
+        let swing = self.high_v - self.low_v;
+        let (mut cursor, mut negative, mut positive) = (0.0, 0.0, 0.0);
+        pulse.cursors(time, self.ui_s, |k, p| {
+            if k != 0 && p != 0.0 {
+                side_cursor(p);
             }
-            let (mut cursor, mut negative, mut positive) = (0.0, 0.0, 0.0);
-            pulse.cursors(time, self.ui_s, |k, p| match k {
+            match k {
                 0 => cursor = p,
                 _ if p < 0.0 => negative -= p,
                 _ if p > 0.0 => positive += p,
                 _ => {}
-            })?;
-            let cursor_v = swing * cursor;
-            let worst_one_v = self.low_v + swing * (cursor - negative);
-            let worst_zero_v = self.low_v + swing * positive;
-            let height_v = worst_one_v - worst_zero_v;
-            if ![cursor_v, worst_one_v, worst_zero_v, height_v]
-                .iter()
-                .all(|v| v.is_finite())
-            {
-                return Err(Invalid(
-                    "the pulse response overflows the signalling levels",
-                ));
             }
-            phases.push(Phase {
-                offset_s: j as f64 * step,
-                cursor_v,
-                worst_one_v,
-                worst_zero_v,
-                height_v,
-            });
-        }
-
-        let best = phases
+        })?;
+        let cursor_v = swing * cursor;
+        let worst_one_v = self.low_v + swing * (cursor - negative);
+        let worst_zero_v = self.low_v + swing * positive;
+        let height_v = worst_one_v - worst_zero_v;
+        if ![cursor_v, worst_one_v, worst_zero_v, height_v]
             .iter()
-            .enumerate()
-            .max_by(|(i, a), (j, b)| {
-                a.height_v
-                    .total_cmp(&b.height_v)
-                    .then_with(|| b.offset_s.abs().total_cmp(&a.offset_s.abs()))
-                    .then_with(|| j.cmp(i))
-            })
-            .map_or(0, |(i, _)| i);
-
-        let is_open =
-            |p: &Phase| p.worst_one_v > self.threshold_v && self.threshold_v > p.worst_zero_v;
-        let mut widest: Option<(usize, usize)> = None;
-        let mut start: Option<usize> = None;
-        for (i, p) in phases.iter().enumerate() {
-            if is_open(p) {
-                start.get_or_insert(i);
-            } else if let Some(s) = start.take() {
-                widest = wider(widest, (s, i - 1));
-            }
+            .all(|v| v.is_finite())
+        {
+            return Err(Invalid(
+                "the pulse response overflows the signalling levels",
+            ));
         }
-        if let Some(s) = start {
-            widest = wider(widest, (s, phases.len() - 1));
-        }
-        let width = match widest {
-            Some((s, e)) => Width {
-                threshold_v: self.threshold_v,
-                width_s: (e - s) as f64 * step,
-                open: Some((phases[s].offset_s, phases[e].offset_s)),
-            },
-            None => Width {
-                threshold_v: self.threshold_v,
-                width_s: 0.0,
-                open: None,
-            },
-        };
+        Ok(Phase {
+            offset_s,
+            cursor_v,
+            worst_one_v,
+            worst_zero_v,
+            height_v,
+        })
+    }
 
-        let best_time = (main as i64 + best as i64 - reach as i64) as f64 * step;
+    /// Worst-case eye over the phase window. See the module documentation.
+    pub fn analyse(&self) -> Result<Report, Error> {
+        let (pulse, grid) = self.prepare()?;
+        let phases: Vec<_> = (0..grid.len())
+            .map(|i| self.phase(&pulse, grid.time(i), grid.offset(i), |_| {}))
+            .collect::<Result<_, _>>()?;
+        let best = grid.best(phases.iter().map(|p| p.height_v));
+        let width = grid.width(
+            self.threshold_v,
+            phases
+                .iter()
+                .map(|p| p.worst_one_v > self.threshold_v && self.threshold_v > p.worst_zero_v),
+        );
+        let best_time = grid.time(best);
         let mut one_bits = Vec::new();
         let mut zero_bits = Vec::new();
         pulse.cursors(best_time, self.ui_s, |k, p| {
@@ -381,7 +422,7 @@ impl Request<'_> {
         })?;
 
         Ok(Report {
-            peak_time_s: main as f64 * step,
+            peak_time_s: grid.main as f64 * grid.step,
             phases,
             best,
             width,
