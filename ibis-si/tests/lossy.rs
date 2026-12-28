@@ -770,15 +770,15 @@ impl std::ops::Div for Z {
     }
 }
 
-/// The line equations at `ω` for the 0.2 m skin-and-dielectric line of
-/// the test below, written out from the module's definitions: `Z`, `Y`,
-/// `γ = √(ZY)`, `Y₀ = √(Y/Z)`, and the voltage transfer from the near
-/// end to a 50 ohm load at the far end,
-/// `Y₀·csch(γd)/(Y₀·coth(γd) + 1/50)`, with
-/// `csch(x) = 2e^{−x}/(1 − e^{−2x})` and `coth(x) = (1 + e^{−2x})/(1 − e^{−2x})`.
-fn loaded_end_response(omega: f64) -> Z {
-    let (r, l, c, length) = (0.05, 250e-9, 100e-12, 0.2);
-    let (dr, w1) = (20.0, 2.0 * PI * 1e9);
+/// The line equations at `ω` for 250 nH/m and 100 pF/m line with a loss
+/// tangent of 0.02, and with `full` 0.05 Ω/m of series and 20 Ω/m of skin
+/// resistance at 1 GHz, written out from the module's definitions: `Z`,
+/// `Y`, `γ = √(ZY)`, `Y₀ = √(Y/Z)`, and the two-port's admittances
+/// `Y₀·coth(γd)` and `−Y₀·csch(γd)`, with `csch(x) = 2e^{−x}/(1 − e^{−2x})`
+/// and `coth(x) = (1 + e^{−2x})/(1 − e^{−2x})`.
+fn line_admittances(omega: f64, length: f64, full: bool) -> (Z, Z) {
+    let (r, dr) = if full { (0.05, 20.0) } else { (0.0, 0.0) };
+    let (l, c, w1) = (250e-9, 100e-12, 2.0 * PI * 1e9);
     let (tangent, low, high) = (0.02, 1e3, 1e12);
     // The tangent is ε″/ε′ = k·b/(1 + k·a) at the band's centre.
     let terms = |f: f64| {
@@ -797,7 +797,14 @@ fn loaded_end_response(omega: f64) -> Z {
     let q = (gamma * -2.0).exp();
     let csch = (gamma * -1.0).exp() * 2.0 / (Z(1.0, 0.0) - q);
     let coth = (Z(1.0, 0.0) + q) / (Z(1.0, 0.0) - q);
-    y0 * csch / (y0 * coth + Z(1.0 / 50.0, 0.0))
+    (y0 * coth, y0 * csch * -1.0)
+}
+
+/// The voltage transfer from the near end of the 0.2 m line of the test
+/// below to a 50 ohm load at its far end.
+fn loaded_end_response(omega: f64) -> Z {
+    let (y11, y12) = line_admittances(omega, 0.2, true);
+    y12 * -1.0 / (y11 + Z(1.0 / 50.0, 0.0))
 }
 
 /// A pulse through a line with skin effect and dielectric loss has the
@@ -911,23 +918,155 @@ fn uncertified_discrete_two_port_is_refused_before_the_run() {
     );
 }
 
-/// The dielectric's extra delay over `length_m·√(LC)` is left to the
-/// fit's poles, so a long enough line is refused, not simulated: 0.3 m
-/// at a loss tangent of 0.02 and a 25 ps step needs residues over the
-/// limit.
+/// The voltages at both ends of a line of the issue's kind between 50 ohm
+/// ends, for a source that is piecewise linear through `samples` values:
+/// 1 V from sample `start` to sample `stop`. This inverts the line
+/// equations numerically and uses no part of the solver. The source's
+/// spectrum is its samples' times that of the linear interpolation,
+/// `dt·sinc²(f·dt)`; the integral runs over a period of four runs, to 8
+/// times the sample rate, past which the sinc and the line's loss leave
+/// under 1e-5 V.
+fn inverted_line_equations(
+    (length, full): (f64, bool),
+    dt: f64,
+    samples: usize,
+    (start, stop): (usize, usize),
+) -> Vec<[f64; 2]> {
+    let period = 4.0 * samples as f64 * dt;
+    let bins = (8.0 / dt * period) as usize;
+    let mut volts = vec![[0.0; 2]; samples];
+    // At DC the line is its series resistance.
+    let r = if full { 0.05 * length } else { 0.0 };
+    for k in 0..=bins {
+        let f = k as f64 / period;
+        let (ends, weight) = if k == 0 {
+            let through = 50.0 / (100.0 + r);
+            ([Z(1.0 - through, 0.0), Z(through, 0.0)], 1.0)
+        } else {
+            let (y11, y12) = line_admittances(2.0 * PI * f, length, full);
+            let (rs, load) = (50.0, Z(1.0 / 50.0, 0.0));
+            // The load's current balance gives the near end per volt at the far.
+            let near = (y11 + load) / y12 * -1.0;
+            let source = near * (Z(1.0, 0.0) + y11 * rs) + y12 * rs;
+            ([near / source, Z(1.0, 0.0) / source], 2.0)
+        };
+        let x = PI * f * dt;
+        let sinc = if k == 0 { 1.0 } else { x.sin() / x };
+        // The sum of e^{−jωn·dt} over the samples at 1 V.
+        let step = Z(0.0, -2.0 * PI * f * dt);
+        let pulse = (start..stop).fold(Z(0.0, 0.0), |sum, n| sum + (step * n as f64).exp());
+        let spectrum = pulse * (weight * dt * sinc * sinc / period);
+        let [near, far] = ends.map(|h| h * spectrum);
+        let turn = Z(0.0, 2.0 * PI * f * dt).exp();
+        let mut phase = Z(1.0, 0.0);
+        for sample in &mut volts {
+            sample[0] += (near * phase).0;
+            sample[1] += (far * phase).0;
+            phase = phase * turn;
+        }
+    }
+    volts
+}
+
+/// Lines whose dielectric delay one fit cannot follow, with series and
+/// skin resistance or with the dielectric's loss alone, simulate at the
+/// default tolerance and agree with the line equations at both ends at
+/// every sample: before the wavefront, through it and after it. A 1 ns
+/// pulse starts at sample 40 from 50 ohms into 50 ohms. Nothing may reach
+/// the far end before the front's `d·√(LC)`, to 1e-9 V. The far end is
+/// within 1e-3 V of the reference, whose pulse is under 0.5 V. The near
+/// end is within 4e-3 V: at its own edges, one step long, it holds the
+/// line's current linear between samples, which leaves 3.3e-3 V however
+/// long the line.
 #[test]
-fn long_dielectric_line_is_refused_as_unreliable() {
-    let mut line = rlgc(0.3, 0.05, L_PER_M, 0.0, C_PER_M);
-    line.skin = Some(Skin {
-        r_ohm_per_m: 20.0,
-        f_hz: 1e9,
-    });
+fn long_dielectric_lines_match_the_line_equations_in_time() {
+    for (length, dt) in [(0.3_f64, 2.5e-11_f64), (1.0, 2.5e-11), (0.2, 5e-12)] {
+        for full in [true, false] {
+            let pulse = (1e-9 / dt).round() as usize;
+            let front = (length * (L_PER_M * C_PER_M).sqrt() / dt).round() as usize;
+            let (start, stop) = (40, 40 + pulse);
+            let samples = stop + front + 3 * pulse;
+            let mut line = rlgc(length, 0.0, L_PER_M, 0.0, C_PER_M);
+            if full {
+                line.r_ohm_per_m = 0.05;
+                line.skin = Some(Skin {
+                    r_ohm_per_m: 20.0,
+                    f_hz: 1e9,
+                });
+            }
+            line.loss_tangent = Some(0.02);
+            let load = Node {
+                r_ohm: Some(50.0),
+                ..node("rx")
+            };
+            let mut net = stepped(50.0, 1.0, load, lossy("tx", "rx", line), dt, samples);
+            let source = net.nodes[0].source.as_mut().unwrap();
+            (source.start, source.stop) = (start, Some(stop));
+            let wave = net.simulate().unwrap();
+            assert!(wave.lines[0].error <= DEFAULT_FIT_TOLERANCE);
+            let expected = inverted_line_equations((length, full), dt, samples, (start, stop));
+            // The source starts to rise one step before sample `start`.
+            let arrival = start - 1 + front;
+            let early = &wave.volts["rx"][..=arrival];
+            assert!(early.iter().all(|v| v.abs() < 1e-9), "{length} {dt:e}");
+            for (end, name) in ["tx", "rx"].into_iter().enumerate() {
+                let reference: Vec<f64> = expected.iter().map(|v| v[end]).collect();
+                let error = gap(&wave.volts[name], &reference);
+                let tolerance = [4e-3, 1e-3][end];
+                assert!(
+                    error < tolerance,
+                    "{length} {dt:e} {full} {name}: {error:e}"
+                );
+            }
+            // The comparison sees the pulse arrive.
+            assert!(expected.iter().any(|v| v[1] > 0.2), "{expected:?}");
+        }
+    }
+}
+
+/// A line split into sections starts at its DC operating point too: the
+/// 40 ohm pullup to 3.3 V drives 1 m of line, 10 ohms of series
+/// resistance with a loss tangent of 0.02, into 50 ohms, for 1.98 V at
+/// the pad and 1.65 V at rx until the falling edge, to 1e-9 V. One fit
+/// cannot follow this line's delay at a 25 ps step.
+#[test]
+fn split_line_starts_at_its_operating_point() {
+    let model = push_pull();
+    let coefficients = derive(&model, Corner::Typ, Edge::Falling).unwrap();
+    let mut line = rlgc(1.0, 10.0, L_PER_M, 0.0, C_PER_M);
     line.loss_tangent = Some(0.02);
     let load = Node {
         r_ohm: Some(50.0),
         ..node("rx")
     };
-    let net = stepped(0.0, 1.0, load, lossy("tx", "rx", line), 2.5e-11, 800);
+    let mut net = stepped(50.0, 0.0, load, lossy("tx", "rx", line), 2.5e-11, 800);
+    net.nodes[0].source = None;
+    let wave = net
+        .drive(Driver {
+            node: "tx",
+            model: &model,
+            coefficients: &coefficients,
+            start_s: 1e-8,
+            package: None,
+        })
+        .unwrap();
+    for k in 0..400 {
+        assert!((wave.volts["tx"][k] - 1.98).abs() < 1e-9, "tx[{k}]");
+        assert!((wave.volts["rx"][k] - 1.65).abs() < 1e-9, "rx[{k}]");
+    }
+}
+
+/// Splitting has a limit: the most sections tried still leave 6 m of this
+/// line, 1200 steps of delay, with too much dielectric delay each.
+#[test]
+fn very_long_dielectric_line_is_refused_as_unreliable() {
+    let mut line = rlgc(6.0, 0.0, L_PER_M, 0.0, C_PER_M);
+    line.loss_tangent = Some(0.02);
+    let load = Node {
+        r_ohm: Some(50.0),
+        ..node("rx")
+    };
+    let net = stepped(50.0, 1.0, load, lossy("tx", "rx", line), 2.5e-11, 800);
     let error = net.simulate().unwrap_err();
     assert!(matches!(error, Error::UnreliableFit { .. }), "{error}");
 }
