@@ -10,8 +10,21 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #50**: feat(link): drive a link with a bit pattern of both edges
+- **PR #42**: feat(link): drive a link node with a buffer's switching coefficients
+- **Issue #43** (closed): Drive a link with a bit pattern, not only one edge
+- **Issue #41** (closed): Drive a transmission-line link with an IBIS buffer's switching coefficients
+
 ### 2026-12-27
 
+- **PR #39**: refactor(parse): select each I-V table's field once to reject and store it
+- **PR #38**: refactor(parse): share four-column row parsing across I-V and waveform tables
+- **PR #35**: feat(buffer): derive switching coefficients from V-T waveforms and replay the edge
+- **Issue #37** (closed): Use one field lookup to reject and store each IBIS I-V table
+- **Issue #36** (closed): Share four-column row parsing across I-V and waveform tables
+- **Issue #32** (closed): Derive switching coefficients from V-T waveforms and reproduce the waveforms
 - **PR #33**: feat(parse): read I-V, ramp and waveform tables and check them from inspect
 - **Issue #31** (closed): Read I-V, ramp and waveform tables into the model the checker already accepts
 

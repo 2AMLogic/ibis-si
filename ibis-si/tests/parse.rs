@@ -1084,6 +1084,179 @@ fn an_na_fixture_value_is_a_declaration_and_an_invalid_one_is_not() {
 }
 
 #[test]
+fn na_is_case_insensitive_in_every_numeric_column() {
+    let text = format!(
+        "{}[End]\n",
+        MODEL.replace(
+            "[Voltage Range] 3.3 3.0 3.6\n",
+            "[Voltage Range] 3.3 na nA\n"
+        )
+    );
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    assert_eq!(
+        file.models[0].voltage_range,
+        Some(Corners {
+            typ: Some(3.3),
+            min: None,
+            max: None
+        })
+    );
+
+    let text = format!("{MODEL}[Ramp]\ndV/dt_r 1/1n na Na\ndV/dt_f 2/1n 1/1n nA\n[End]\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let ramp = file.models[0].ramp.as_ref().unwrap();
+    assert_eq!(
+        (ramp.dv_dt_r.value, ramp.dv_dt_f.value),
+        (
+            Corners {
+                typ: Some(1.0 / N),
+                min: None,
+                max: None
+            },
+            Corners {
+                typ: Some(2.0 / N),
+                min: Some(1.0 / N),
+                max: None
+            }
+        )
+    );
+
+    let text = format!(
+        "{MODEL}[Pulldown]\n-1 na Na nA\n0 0 1m 2m\n[Rising Waveform]\nR_fixture = 50\n\
+         V_fixture = 0\nV_fixture_min = na\nV_fixture_max = Na\nR_dut = nA\nC_dut = NA\n\
+         L_dut = na\nC_fixture = Na\nL_fixture = nA\n0 0 0 na\n1n 1 1 nA\n[End]\n"
+    );
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let model = &file.models[0];
+    let rows = &model.pulldown.as_ref().unwrap().rows;
+    assert_eq!(
+        (rows[0].current, rows[1].current),
+        (
+            Corners {
+                typ: None,
+                min: None,
+                max: None
+            },
+            Corners::new(0.0, 1e-3, 2e-3)
+        )
+    );
+    let rising = &model.rising[0];
+    assert_eq!(
+        rising.fixture,
+        FixtureSection {
+            r_fixture: Located {
+                line: 10,
+                value: 50.0
+            },
+            v_fixture: Located {
+                line: 11,
+                value: 0.0
+            },
+            v_fixture_min: None,
+            v_fixture_max: None,
+            r_dut: None,
+            c_dut: None,
+            l_dut: None,
+            c_fixture: None,
+            l_fixture: None,
+        }
+    );
+    let points = &rising.points;
+    assert_eq!(
+        (points[0].voltage, points[1].voltage),
+        (
+            Corners {
+                typ: Some(0.0),
+                min: Some(0.0),
+                max: None
+            },
+            Corners {
+                typ: Some(1.0),
+                min: Some(1.0),
+                max: None
+            }
+        )
+    );
+
+    let input = b"[IBIS Ver] 7.2\n[Component] Port\n\
+                  [Pin] signal_name model_name R_pin L_pin C_pin\n\
+                  A A GND na 1 nA\nB B GND 2 3 4p\n[End]\n";
+    let file = parse(input).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let pins = &file.components[0].pins;
+    assert_eq!(
+        (
+            (pins[0].r_pin, pins[0].l_pin, pins[0].c_pin),
+            (pins[1].r_pin, pins[1].l_pin, pins[1].c_pin)
+        ),
+        ((None, Some(1.), None), (Some(2.), Some(3.), Some(4e-12)))
+    );
+
+    for (body, line, keyword, reason) in [
+        (
+            "[Temperature Range] 0 x 85\n",
+            6,
+            "Temperature Range",
+            "expected a finite number",
+        ),
+        (
+            "[Temperature Range] na 40 85\n",
+            6,
+            "Temperature Range",
+            "expected a numeric typ value",
+        ),
+        (
+            "[Ramp]\ndV/dt_r 1/1n x NA\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a positive voltage/time",
+        ),
+        (
+            "[Ramp]\ndV/dt_r na 1/1n 2/1n\ndV/dt_f 1/1n NA NA\n",
+            7,
+            "Ramp",
+            "expected a numeric typ value",
+        ),
+        (
+            "[Pulldown]\n0 x NA NA\n1 1 1m 1m\n",
+            7,
+            "Pulldown",
+            "expected a finite number",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\nV_fixture_min = x\n0 0 0 0\n\
+             1n 1 1 1\n",
+            9,
+            "Rising Waveform",
+            "expected a finite number",
+        ),
+        (
+            "[Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 x NA\n1n 1 1 1\n",
+            9,
+            "Rising Waveform",
+            "expected a finite number",
+        ),
+    ] {
+        let text = format!("{MODEL}{body}[End]\n");
+        assert_error(text.as_bytes(), line, keyword, reason);
+    }
+
+    let text = format!("{MODEL}[Pulldown]\n0 x NA\n1 1 1m 1m\n[End]\n");
+    let file = parse(text.as_bytes()).unwrap_err().partial;
+    assert_eq!(
+        diagnostic_details(&file),
+        [(
+            7,
+            "Pulldown",
+            "expected a voltage and typ, min and max currents"
+        )]
+    );
+}
+
+#[test]
 fn a_finding_reports_the_line_of_its_row_or_keyword() {
     let file = parse(TABLES.as_bytes()).unwrap();
     let model = &file.models[0];
