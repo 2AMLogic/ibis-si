@@ -47,6 +47,11 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    ```bash
    if [ "$APPLY" != "$LAND" ]; then
      # Staged Loom: a fresh checkout, so its own status is the whole footprint.
+     # Unless something (a checkout hook) already staged content there: Loom
+     # then withholds its commit recipe, and a `git add` would overwrite that
+     # index entry for good. Stop before the first one.
+     git -C "$APPLY" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- \
+       || { echo "ERROR: $APPLY already has staged content (or it could not be read) — nothing was staged or committed; review git -C $APPLY diff --cached and git -C $APPLY diff, and keep that worktree." >&2; exit 1; }
      git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-changed.txt
    else
      git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-post.txt
@@ -202,6 +207,10 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        fi
        echo "already current — the updater changed nothing in $APPLY; nothing to commit."
      else
+       # $LAND must still be on the selected branch: a switch since step 4 would
+       # commit or fast-forward some other branch and still report success.
+       [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "refs/heads/$BRANCH" ] \
+         || { echo "ERROR: $LAND is no longer on '$BRANCH' — nothing was committed or landed, and $APPLY is kept. Check out '$BRANCH' there, then re-run this block." >&2; exit 1; }
        # $APPLY, not $LAND: Loom's update was written into its --output staging
        # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
        # A refused commit STOPS the run (repo#1614): the update is intact in
@@ -218,6 +227,9 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        if [ "$APPLY" != "$LAND" ]; then
          git -C "$LAND" merge --ff-only --no-autostash --no-overwrite-ignore "$(git -C "$APPLY" rev-parse HEAD)" \
            || { echo "ERROR: '$BRANCH' refused the fast-forward. Nothing was lost: $LAND keeps its own uncommitted changes — an ignored file too — and the complete update commit is in $APPLY (git -C $APPLY show --stat HEAD). Inspect it (git -C $APPLY status --untracked-files=all), resolve $LAND's edits (commit or stash them, or move an ignored file aside), then retry the merge (keep --no-autostash --no-overwrite-ignore) or cherry-pick that commit by sha. Do not remove $APPLY until the update has landed." >&2; exit 1; }
+         # Verify the branch itself holds the commit before removing anything.
+         git -C "$LAND" merge-base --is-ancestor "$(git -C "$APPLY" rev-parse HEAD)" "refs/heads/$BRANCH" \
+           || { echo "ERROR: '$BRANCH' does not contain the update commit — $LAND changed branch during the landing. $APPLY is kept; cherry-pick its HEAD onto '$BRANCH'." >&2; exit 1; }
          # A PLAIN remove: the worktree is clean once its commit is on the branch.
          # Never --force here — that is what discarded a refused commit.
          # -c status.showUntrackedFiles=normal: the remove's clean check must
