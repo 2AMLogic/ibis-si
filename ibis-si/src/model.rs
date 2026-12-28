@@ -6,10 +6,10 @@
 //! and every `NA` is `None`. All quantities are in volts, amperes, ohms,
 //! farads and seconds.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One of the three IBIS columns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Corner {
     Typ,

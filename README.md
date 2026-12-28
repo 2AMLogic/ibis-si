@@ -7,8 +7,9 @@ tables. It checks I-V coverage, voltage ordering and monotonicity, and
 compares V-T waveform endpoints with the DC levels for each fixture.
 `ibis-si inspect` runs it on every `[Model]` of a file.
 
-The Rust library now simulates lossless transmission lines with Thévenin
-drivers and lumped R, L and C loads. The [link module](ibis-si/src/link/mod.rs)
+The library simulates lossless transmission lines with Thévenin
+drivers and lumped R, L and C loads, and `ibis-si simulate` runs one from a
+JSON request. The [link module](ibis-si/src/link/mod.rs)
 includes a runnable JSON example. A report holds up to 1,000,000 voltage
 values across all pins and the dies behind packages. Larger requests
 return an error. From Rust, a buffer's derived coefficients can drive one
@@ -99,6 +100,159 @@ message.
 | 0 | `ok` is true: the reader reports no error and the checker no finding. The file may have warnings and skipped checks. |
 | 1 | `ok` is false. The report includes partial results, even if an error falls beyond the preview. |
 | 2 | Command or I/O error, reported on stderr. |
+
+## Simulate a link
+
+`ibis-si simulate <request.json>` runs a link from a JSON request: an IBIS buffer drives one node with one edge or a bit pattern, other buffers load nodes in their non-driving state, and the command prints what the [link](ibis-si/src/link/mod.rs) and [buffer](ibis-si/src/buffer/mod.rs) modules saw. No Rust is needed to get a waveform. The committed example drives a 50 ohm line from one port of [a synthetic device](ibis-si/examples/link.ibs) into the same port as a receiver. Run it from the workspace root:
+
+```sh
+cargo run --quiet -- simulate ibis-si/examples/simulate.json
+```
+
+```json
+{
+  "files": ["link.ibs"],
+  "driver": {
+    "component": "Port", "pin": "A", "corner": "typ", "node": "tx",
+    "pattern": {"ui_s": 2e-9, "prbs": {"polynomial": "prbs7", "seed": 1, "length": 16}}
+  },
+  "receivers": [
+    {"component": "Port", "pin": "A", "corner": "typ", "node": "rx"}
+  ],
+  "netlist": {
+    "step_s": 10e-12, "samples": 3400,
+    "nodes": [{"name": "tx"}, {"name": "rx"}],
+    "lines": [{"from": "tx", "to": "rx", "z_ohm": 50, "delay_s": 1e-9}]
+  },
+  "waveform_file": "waveform.json"
+}
+```
+
+The [request module](ibis-si/src/request.rs) documents every field. In short:
+
+- `files` names the `.ibs` files, relative to the directory of the request unless absolute.
+- The `driver` and each of the `receivers` name their model by a `component` and the `pin` whose model it uses, which also gives the package of that pin in the `corner` named, or by a `model` alone, with no package. A pin or model that is a `[Model Selector]` needs `select` to name the entry: a missing or unknown choice is an error that lists the entries. A driver needs an output, I/O, three-state or open model, a receiver an input, I/O, three-state or open I/O model.
+- The driver plays one `edge` from `start_s`, or a `pattern` at a unit interval `ui_s`: its `bits` in order, written as `0` and `1`, or a `prbs` of `length` bits from a `polynomial` of the [pattern module](ibis-si/src/pattern.rs) and a `seed`.
+- `netlist` is the JSON of the link module: `step_s`, `samples`, `nodes` and `lines`.
+- `waveform_file` writes the complete waveform there, relative to the request as well and as the library serializes it, before anything is printed. Stdout holds no trace, only how many samples and traces the waveform has.
+
+Stdout is one JSON object on one line, here spread out:
+
+```text
+{
+  "ok": true,
+  "driver": {
+    "file": "link.ibs",
+    "node": "tx",
+    "model": "PushPull",
+    "corner": "typ",
+    "package": {
+      "r_ohm": 0.05,
+      "l_h": 3e-10,
+      "c_f": 3e-13
+    },
+    "stimulus": {
+      "pattern": {
+        "ui_s": 2e-09,
+        "bits": 16,
+        "prbs": {
+          "polynomial": "prbs7",
+          "seed": 1,
+          "length": 16
+        }
+      }
+    },
+    "derivation": [
+      {
+        "edge": "rising",
+        "method": "two_waveforms",
+        "interpolated": 0
+      },
+      {
+        "edge": "falling",
+        "method": "two_waveforms",
+        "interpolated": 0
+      }
+    ]
+  },
+  "receivers": {
+    "rx": {
+      "file": "link.ibs",
+      "model": "PushPull",
+      "corner": "typ",
+      "package": {
+        "r_ohm": 0.05,
+        "l_h": 3e-10,
+        "c_f": 3e-13
+      },
+      "overshoot": {
+        "above_high_rail": 0.2614482788124408,
+        "below_low_rail": 0.63788454244513
+      },
+      "clamp_peak_a": 0.010682681366769512,
+      "vinl": {
+        "threshold_v": 0.8,
+        "total": 4,
+        "limit": 4096,
+        "times_s": [
+          {
+            "time_s": 1.3570239354952196e-08,
+            "rising": true
+          },
+          {
+            "time_s": 2.7899128313197548e-08,
+            "rising": false
+          },
+          {
+            "time_s": 2.972073342634172e-08,
+            "rising": true
+          },
+          {
+            "time_s": 3.1990047947921184e-08,
+            "rising": false
+          }
+        ]
+      },
+      "vinh": {
+        "threshold_v": 2.0,
+        "total": 4,
+        "limit": 4096,
+        "times_s": [
+          {
+            "time_s": 1.3828373260606241e-08,
+            "rising": true
+          },
+          {
+            "time_s": 2.7690276116154734e-08,
+            "rising": false
+          },
+          {
+            "time_s": 2.990108262465206e-08,
+            "rising": true
+          },
+          {
+            "time_s": 3.1805368655512535e-08,
+            "rising": false
+          }
+        ]
+      }
+    }
+  },
+  "waveform": {
+    "samples": 3400,
+    "traces": 4,
+    "file": "waveform.json"
+  }
+}
+```
+
+It gives the derivation method of each edge the driver played, the model, corner and package of each buffer, and each receiver's report. Every file is read and checked as `inspect` does before anything runs: a reader error or a checker finding stops the run with its line number, unless the request sets `ignore_findings`. Warnings are left to `inspect`. Every field the request does not name is refused with its path, so that lossy lines, the statistical eye and equalization can add theirs later without a guess. A request is at most 4 MiB and names at most 64 files and 64 receivers; a pattern has at most 1,000,000 bits and the waveform 1,000,000 voltage values, as the library limits them. A request over a limit fails.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The link ran. The report is on stdout. |
+| 1 | A file the request names is not OK: the reader reports an error or the checker a finding. The report on stdout says which file, with the lines. |
+| 2 | Command or I/O error, or a request the files or the link refuse, reported on stderr with the path of the field or the buffer it is about. |
 
 ## Why build this
 

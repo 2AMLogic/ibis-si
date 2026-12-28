@@ -1,0 +1,121 @@
+| Synthetic 3.3 V push-pull port with diode clamps and two waveforms per
+| edge, written from IBIS 7.2 for the simulate example.
+[IBIS Ver]    7.2
+[File Name]   link.ibs
+[File Rev]    1.0
+[Component]   Port
+[Manufacturer] Example Lab
+[Package]
+|              typ    min    max
+R_pkg         50m    NA     NA
+L_pkg         0.3n   NA     NA
+C_pkg         0.3p   NA     NA
+[Pin] signal_name model_name
+A              A       PushPull
+|
+[Model]       PushPull
+Model_type    I/O
+Polarity      Non-Inverting
+Vinl =        0.8V
+Vinh =        2.0V
+Vmeas =       1.5
+C_comp        2p     NA     NA
+|
+[Voltage Range] 3.3   NA     NA
+|
+| The outputs are 40 ohms to Vcc and 25 ohms to ground.
+| Voltages are relative to the table's reference, currents into the die.
+[Pulldown]
+| V            typ    min    max
+-3.3          -132m  NA     NA
+0             0      NA     NA
+1.65          66m    NA     NA
+3.3           132m   NA     NA
+6.6           264m   NA     NA
+|
+[Pullup]
+| V            typ    min    max
+-3.3          82.5m  NA     NA
+0             0      NA     NA
+1.65          -41.25m NA    NA
+3.3           -82.5m NA     NA
+6.6           -165m  NA     NA
+|
+| The clamps turn on half a volt beyond their rail.
+[GND Clamp]
+| V            typ    min    max
+-3.3          -0.8   NA     NA
+-1.5          -0.3   NA     NA
+-0.9          -80m   NA     NA
+-0.7          -20m   NA     NA
+-0.6          -5m    NA     NA
+-0.5          0      NA     NA
+0             0      NA     NA
+3.3           0      NA     NA
+|
+[POWER Clamp]
+| V            typ    min    max
+0             0      NA     NA
+-0.6          5m     NA     NA
+-0.7          20m    NA     NA
+-0.9          80m    NA     NA
+-1.5          0.3    NA     NA
+-3.3          0.8    NA     NA
+|
+[Ramp]
+| variable      typ    min    max
+dV/dt_r        2.0/1n NA     NA
+dV/dt_f        2.0/1n NA     NA
+R_load =       50
+|
+| Into 50 ohms to ground the buffer rests at 0 V and 1.833 V; into
+| 50 ohms to Vcc, at 1.1 V and 3.3 V.
+[Rising Waveform]
+R_fixture =     50
+V_fixture =     0
+| time          V(typ) min    max
+0               0   NA     NA
+0.25n           0.02   NA     NA
+0.5n            0.4   NA     NA
+0.75n           1.2   NA     NA
+1n              1.65   NA     NA
+1.5n            1.82   NA     NA
+2n              1.833   NA     NA
+|
+[Rising Waveform]
+R_fixture =     50
+V_fixture =     3.3
+| time          V(typ) min    max
+0               1.1   NA     NA
+0.25n           1.12   NA     NA
+0.5n            1.5   NA     NA
+0.75n           2.5   NA     NA
+1n              3.0   NA     NA
+1.5n            3.27   NA     NA
+2n              3.3   NA     NA
+|
+[Falling Waveform]
+R_fixture =     50
+V_fixture =     0
+| time          V(typ) min    max
+0               1.833   NA     NA
+0.25n           1.82   NA     NA
+0.5n            1.6   NA     NA
+0.75n           0.9   NA     NA
+1n              0.3   NA     NA
+1.5n            0.02   NA     NA
+2n              0   NA     NA
+|
+[Falling Waveform]
+R_fixture =     50
+V_fixture =     3.3
+| time          V(typ) min    max
+0               3.3   NA     NA
+0.25n           3.28   NA     NA
+0.5n            3.0   NA     NA
+0.75n           2.1   NA     NA
+1n              1.4   NA     NA
+1.5n            1.12   NA     NA
+2n              1.1   NA     NA
+|
+[End]

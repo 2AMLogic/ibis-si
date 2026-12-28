@@ -98,7 +98,7 @@ pub(crate) mod curve;
 
 use crate::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform};
 use curve::{Combined, Curve, VOLTAGE_EPS};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Most entries kept in [`Report::findings`], and in [`Report::skipped`].
 pub const MAX_FINDINGS: usize = 100;
@@ -190,7 +190,7 @@ pub enum DrivenState {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {
     Rising,

@@ -21,10 +21,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// A maximal-length polynomial `x^n + x^k + 1`, and the register it drives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Polynomial {
     /// `x^7 + x^6 + 1`, of period 127.
     Prbs7,
