@@ -110,46 +110,44 @@
 //! same tables under the coefficients of both edges of one corner, switched
 //! by a bit pattern at a unit interval. The run starts from the DC
 //! operating point of the first bit's state, solved as above. Bit `k`
-//! occupies `[k · ui_s, (k + 1) · ui_s)`, and where it differs from the bit
-//! before, that edge's trace begins at the boundary `k · ui_s` with its own
-//! reference time [`Coefficients::start_s`] there, exactly as the single
-//! edge's does at [`Driver::start_s`]. IBIS 7.2 §6.1 asks for this
-//! alignment: the waveform tables of an edge are time-correlated to "a
-//! single point in time when the input stimulus is assumed to have
-//! initiated a logic transition", their first row is that point, and the
-//! buffer's lead-in delay is part of the table.
+//! occupies `[k · ui_s, (k + 1) · ui_s)`. At each change of bit, the
+//! boundary is the stimulus time and corresponds to that edge's own
+//! [`Coefficients::start_s`]. [IBIS 7.2 §6.1] uses the first row of each
+//! waveform table as the stimulus reference, allows a lead-in delay, and
+//! calls for the first and last voltages to represent the DC values before
+//! and after switching.
 //!
-//! An edge that starts before the previous trace has ended **adds its whole
-//! trace to what is still running**. With `E_i` the trace of the `i`th
-//! transition and `K_i` the ideal state its edge starts in, the low state
-//! for a rising edge and the high state for a falling one:
+//! The first edge plays exactly as it does with [`Netlist::drive`]. When
+//! the previous trace has ended by the next bit boundary, its last value
+//! is held up to that boundary and the new trace plays from its reference
+//! time. The coefficients jump by the new first value minus the old last
+//! value if those values differ. Before the first edge, the comparison is
+//! with the ideal coefficients of the starting bit.
 //!
-//! ```text
-//! K(t) = E₁(t − t₁ + start_s₁) + Σᵢ ≥ 2 [ Eᵢ(t − tᵢ + start_sᵢ) − Kᵢ ]
-//! ```
+//! If the previous trace is still playing at the boundary, it continues
+//! through the new edge's lead-in. The lead-in ends at the last initial
+//! midpoint before either coefficient departs from its ideal starting
+//! value by more than `1e-9`. With fewer than two such initial midpoints,
+//! or a wholly flat trace, the reference time is used. Switches occur in
+//! bit order. If unequal lead-ins would reverse their order, the later
+//! switch occurs at the earlier switch's time.
 //!
-//! The first transition is the single-edge call. A later one is counted
-//! from its ideal state, so during its lead-in it changes nothing: the
-//! output keeps moving as it was until the new edge's delay has passed, then
-//! turns around from where it is, and no transition is dropped when the unit
-//! interval is shorter than the trace or than the delay. This is what the
-//! pre-driver of a transistor-level buffer does when a transition is
-//! retriggered before it completes (A. Muranyi, “An algorithm to model
-//! over-clocking more accurately”, IBIS Summit at DesignConEast, Marlborough,
-//! MA, June 2003, <https://ibis.org/summits/jun03b/muranyi2.pdf>). The same
-//! presentation records that the specification assumes a completed
-//! transition and does not address over-clocking, and that restarting the
-//! trace at a retrigger, as the simplest rule does, jumps where the
-//! transistor-level model does not. The rule is a superposition of
-//! coefficients, not of voltages: the tables are nonlinear in the pad.
+//! At that switch, playback continues from the reached coefficient pair.
+//! The solver finds the first matching level on the new trace after its
+//! lead-in, using `(Ku − Kd)/2` as the level for rising and `(Kd − Ku)/2`
+//! for falling. A level below the start of the new trace uses the end of
+//! its lead-in. Any difference between the reached pair and the matched
+//! pair is faded linearly to zero by [`Coefficients::end_s`]. If the new
+//! trace never reaches the level with playback time remaining, the solver
+//! interpolates from the reached pair to the new trace's last pair over
+//! its post-delay duration. This keeps the coefficients continuous at an
+//! overlapping switch and lets the new edge settle at its measured end.
 //!
-//! The coefficients are continuous at a boundary exactly when the new trace's
-//! first value is its ideal state, which §6.1 asks of the waveform's first
-//! entry. Where a derivation does not give that, the coefficients jump by
-//! the difference at each of that edge's boundaries, the seam the single-edge
-//! call has at `start_s`; and an edge whose last value is not the ideal
-//! state of the edge after it leaves that difference in every later
-//! coefficient. [`Coefficients::end_s`] is where a trace is held from.
+//! The overlap rule adapts A. Muranyi's [over-clocking algorithm], which
+//! separates the buffer delay and resumes the opposite V-T curve at the
+//! reached voltage (slides 6, 9 and 14). Here the matching and interpolation
+//! are performed in coefficient space so each sample can solve its pad
+//! voltage against the actual link and the nonlinear output tables.
 //!
 //! ```
 //! # use ibis_si::buffer::derive;
@@ -191,7 +189,7 @@
 //! })?;
 //! let single = netlist.drive(Driver { node: "tx", model: &model, coefficients: &rising, start_s: 2e-9 })?;
 //! assert_eq!(wave.volts["tx"], single.volts["tx"]);
-//! // Edges a nanosecond apart, inside the trace's lead-in, superpose.
+//! // Closely spaced edges can switch direction before a trace ends.
 //! let bits = [false, true, false, true];
 //! let wave = netlist.drive_pattern(PatternDriver {
 //!     node: "tx", model: &model, rising: &rising, falling: &falling, bits: &bits, ui_s: 1e-9,
@@ -203,8 +201,11 @@
 //!
 //! The pattern has 1 to [`MAX_BITS`] bits and a finite, positive unit
 //! interval; the coefficients share a corner and are the rising and the
-//! falling edge. A sample outside the output tables fails as above.
+//! falling edge. Output-table and numerical failures during a sample report
+//! its index and midpoint time.
 //!
+//! [IBIS 7.2 §6.1]: https://ibis.org/ver7.2/ver7_2.pdf#page=105
+//! [over-clocking algorithm]: https://ibis.org/summits/jun03b/muranyi2.pdf
 //! [`Coefficients::start_s`]: crate::buffer::Coefficients::start_s
 //! [`Coefficients::end_s`]: crate::buffer::Coefficients::end_s
 
@@ -283,8 +284,8 @@ pub struct Driver<'a> {
 
 /// An IBIS buffer driving one node with a bit pattern: the model's tables
 /// under the switching coefficients of both edges of one corner that
-/// [`crate::buffer::derive`] solved. See the module documentation for the
-/// rule at each bit boundary and for where the coefficients jump.
+/// [`crate::buffer::derive`] solved. The module documentation describes
+/// playback for separated and overlapping edges.
 #[derive(Clone, Copy, Debug)]
 pub struct PatternDriver<'a> {
     /// The driven node, by name.
@@ -344,7 +345,14 @@ pub enum Error {
         sample: usize,
         time_s: f64,
     },
-    /// An intermediate value is not finite.
+    /// A numerical failure during a sample, with the same meaning for
+    /// `sample` and `time_s` as [`Self::NoSolution`].
+    NumericalFailure {
+        sample: usize,
+        time_s: f64,
+        reason: &'static str,
+    },
+    /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
 
@@ -367,6 +375,9 @@ impl fmt::Display for Error {
                 f,
                 "the driver's node has several pad voltages at sample {sample}, time {time_s} s"
             ),
+            Self::NumericalFailure { sample, time_s, reason } => {
+                write!(f, "{reason} at sample {sample}, time {time_s} s")
+            }
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }
     }

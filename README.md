@@ -14,11 +14,10 @@ values across all nodes. Larger requests return an error. From Rust, a
 buffer's derived coefficients can drive one node of a link for a single
 edge, from the link's DC operating point, with the node solved at each step
 against the incoming waves as the replay above solves a load. They can also
-drive it with a bit pattern of up to 1,000,000 bits at a unit interval: each
-transition plays its edge's coefficients from its bit boundary, and an edge
-that starts before the previous one has ended adds its trace to what is
-still running, so the output turns around from where it is and nothing is
-dropped when the unit interval is shorter than the buffer's delay.
+drive it with a bit pattern of up to 1,000,000 bits at a unit interval.
+Separated transitions play their measured traces from the bit boundary.
+On overlap, the previous trace keeps running through the new edge's delay,
+then the new trace continues from the reached coefficients.
 
 The [pattern module](ibis-si/src/pattern.rs) generates pseudo-random bit
 patterns from maximal-length feedback registers of stated polynomials,

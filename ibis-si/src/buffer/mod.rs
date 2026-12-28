@@ -392,7 +392,7 @@ impl Coefficients {
 }
 
 /// Position of a time within a finite, increasing pair of endpoints.
-fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
+pub(crate) fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
     let width = end - start;
     if width.is_finite() {
         (time - start) / width
