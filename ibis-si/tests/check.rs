@@ -211,7 +211,7 @@ fn absent_reference_is_reported() {
 fn ecl_outputs_share_the_supply_at_zero_and_positive_vcc() {
     for vcc in [0.0, 3.3] {
         let mut model = Model {
-            ecl: true,
+            model_type: ModelType::Ecl,
             voltage_range: Some(Corners::uniform(vcc)),
             pullup: Some(table(&[0.0, 2.2], |v| (0.8 - v) / R_UP)),
             pulldown: Some(table(&[0.0, 2.2], |v| (1.5 - v) / R_UP)),

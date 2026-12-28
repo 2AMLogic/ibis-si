@@ -46,6 +46,18 @@ on the derivation grid. Other replay grids and undetermined intervals affect
 that agreement. Derivation accepts up to 1,000,000 input rows across the
 waveforms it uses, and replay produces up to 1,000,000 samples.
 
+An edge with no waveform can instead take its rate from the model's
+`[Ramp]`, when the caller allows it. The pad is taken to swing linearly
+between the DC levels the I-V tables give into `R_load`, 50 Ω when absent,
+at the stated 20%-to-80% rate, under the same complementary or
+single-table assumption, and the result says the ramp was used. Waveforms
+are preferred whenever present, and a present but unusable one is an error,
+not a fallback. The method has limits the module documentation states. The
+load's voltage follows `Model_type`, because `[Ramp]` cannot state a
+vendor's suggested termination voltage. The given rate already includes
+the die capacitance, which is counted once. A rate the die capacitance
+cannot plausibly produce is refused rather than driven.
+
 ## Measure an eye opening
 
 Use `eye::WaveformRequest` to measure the opening exercised by a particular
@@ -310,7 +322,11 @@ external `ngspice` run. Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
 corners, and compare a load that was not used in the derivation, and a buffer
 driving a mismatched line from its charged DC state, with `ngspice` decks of
-the same buffer, behind its package too. Receiver tests check linear clamps
+the same buffer, behind its package too. Ramp tests replay each model type's
+edge into its `[Ramp]` load for the stated rate and DC levels, check that
+the die capacitance is taken once and that two waveforms of a linear edge
+give the same coefficients, and compare a ramp-only buffer driving a
+mismatched line with an `ngspice` deck of its coefficients. Receiver tests check linear clamps
 against resistors, the DC state with dies at both ends, hand-computed
 crossings, and an overdriven line into diode-like clamps and a package at
 the receiver against `ngspice`. Driven-link tests also check the DC state

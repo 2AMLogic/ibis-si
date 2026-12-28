@@ -48,7 +48,9 @@ mod lexer;
 mod reader;
 
 use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
-use crate::model::{Corner, Corners, Fixture, IvPoint, Model, Waveform, WaveformPoint};
+use crate::model::{
+    Corner, Corners, Fixture, IvPoint, Model, ModelType, Ramp, Waveform, WaveformPoint,
+};
 use serde::{Serialize, Serializer};
 use std::fmt;
 
@@ -466,8 +468,8 @@ pub struct Selection<'a> {
 }
 
 /// Attributes and tables from §6.1 in base units and degrees Celsius. No
-/// defaults applied. The `C_comp_*` values and `[Ramp]` are not read by
-/// the checker.
+/// defaults applied. The checker reads neither the `C_comp_*` values nor
+/// `[Ramp]`; the buffer module reads `[Ramp]` through [`ModelSection::model`].
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct ModelSection<'a> {
     pub line: usize,
@@ -505,8 +507,7 @@ pub struct ModelSection<'a> {
 
 impl ModelSection<'_> {
     /// The [`Model`] used by the checker and buffer solver, with attributes,
-    /// tables and waveform fixtures as stated in the file. `ecl` is set for
-    /// the `*_ECL` model types.
+    /// tables, waveform fixtures and the `[Ramp]` as stated in the file.
     pub fn model(&self) -> Model {
         let table = |section: &Option<IvSection>| {
             section.as_ref().map(|table| {
@@ -547,7 +548,7 @@ impl ModelSection<'_> {
         };
         Model {
             name: self.name.to_owned(),
-            ecl: self.model_type.is_some_and(|kind| kind.ends_with("_ECL")),
+            model_type: ModelType::of(self.model_type),
             c_comp: self.c_comp,
             c_comp_pullup: self.c_comp_pullup,
             c_comp_pulldown: self.c_comp_pulldown,
@@ -562,6 +563,11 @@ impl ModelSection<'_> {
             pullup: table(&self.pullup),
             gnd_clamp: table(&self.gnd_clamp),
             power_clamp: table(&self.power_clamp),
+            ramp: self.ramp.as_ref().map(|ramp| Ramp {
+                dv_dt_r: ramp.dv_dt_r.value,
+                dv_dt_f: ramp.dv_dt_f.value,
+                r_load: ramp.r_load.map(|load| load.value),
+            }),
             rising: self.rising.iter().map(waveform).collect(),
             falling: self.falling.iter().map(waveform).collect(),
         }

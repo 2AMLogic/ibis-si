@@ -133,7 +133,7 @@ impl TableKind {
     /// The pad voltage of a table row, from the reference of `corner`.
     pub fn pad_voltage(self, model: &Model, reference: f64, voltage: f64) -> f64 {
         match self {
-            TableKind::Pulldown if !model.ecl => reference + voltage,
+            TableKind::Pulldown if !model.ecl() => reference + voltage,
             TableKind::GndClamp => reference + voltage,
             _ => reference - voltage,
         }
@@ -152,7 +152,7 @@ impl TableKind {
     /// The reference keyword in force, or `None` if there is none.
     fn keyword(self, model: &Model) -> Option<Corners> {
         match self {
-            TableKind::Pulldown if model.ecl => model.pullup_reference.or(model.voltage_range),
+            TableKind::Pulldown if model.ecl() => model.pullup_reference.or(model.voltage_range),
             TableKind::Pulldown => model
                 .pulldown_reference
                 .or(model.voltage_range.map(|_| ZERO)),
@@ -493,7 +493,7 @@ impl Checker<'_> {
     /// Table 17 of section 9, in ground-referenced pad volts.
     fn required_range(&mut self, kind: TableKind, corner: Corner, own: f64) -> Option<(f64, f64)> {
         use TableKind::*;
-        if self.model.ecl && matches!(kind, Pulldown | Pullup) {
+        if self.model.ecl() && matches!(kind, Pulldown | Pullup) {
             return Some((own - ECL_SPAN, own));
         }
         let opposite = match kind {
@@ -659,7 +659,7 @@ impl Checker<'_> {
             self.skip(at, subject, SkipReason::NotDriven);
             return;
         }
-        let span = if self.model.ecl {
+        let span = if self.model.ecl() {
             Some(ECL_SPAN)
         } else {
             TableKind::Pullup

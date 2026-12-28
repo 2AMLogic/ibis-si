@@ -6,13 +6,14 @@ use crate::check::Edge;
 use crate::model::{Corner, Fixture, Model, Waveform};
 use std::ops::RangeInclusive;
 
-/// One waveform of the edge in the corner's column, with its fixture.
-struct Sampled {
-    times: Vec<f64>,
-    volts: Vec<f64>,
-    load: Load,
+/// One waveform of the edge in the corner's column, with its fixture; or
+/// the swing a `[Ramp]` assumes, with its load.
+pub(super) struct Sampled {
+    pub(super) times: Vec<f64>,
+    pub(super) volts: Vec<f64>,
+    pub(super) load: Load,
     /// The fixture's capacitance at the pad together with the die capacitance.
-    c_pad: f64,
+    pub(super) c_pad: f64,
 }
 
 impl Sampled {
@@ -118,9 +119,28 @@ fn fixture_load(fixture: &Fixture, corner: Corner, index: usize) -> Result<Load,
     })
 }
 
+/// Which equations the coefficients of an interval solve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum System {
+    TwoWaveforms,
+    Complementary,
+    OneTable,
+}
+
+impl System {
+    /// The [`Method`] that states this system when waveforms give it.
+    fn method(self) -> Method {
+        match self {
+            Self::TwoWaveforms => Method::TwoWaveforms,
+            Self::Complementary => Method::Complementary,
+            Self::OneTable => Method::OneTable,
+        }
+    }
+}
+
 /// The coefficients at one interval, or `None` where the system is singular
 /// or badly conditioned.
-fn solve(method: Method, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64)> {
+fn solve(system: System, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64)> {
     let eps = CONDITION_EPS;
     // A 2x2 determinant counts when it is not the rounding of its own
     // terms and the two rows are not nearly parallel: |det| against the
@@ -136,8 +156,8 @@ fn solve(method: Method, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64
             .filter(|k| k.is_finite())
     };
     let c = &currents[0];
-    match method {
-        Method::TwoWaveforms => {
+    match system {
+        System::TwoWaveforms => {
             let [[a11, a12], [a21, a22]] = [
                 [c.pullup?, c.pulldown?],
                 [currents[1].pullup?, currents[1].pulldown?],
@@ -156,7 +176,7 @@ fn solve(method: Method, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64
             let pulldown = (a11 * rhs[1] - a21 * rhs[0]) / det;
             (pullup.is_finite() && pulldown.is_finite()).then_some((pullup, pulldown))
         }
-        Method::Complementary => {
+        System::Complementary => {
             let (pullup_table, pulldown_table) = (c.pullup?, c.pulldown?);
             let denominator = pullup_table - pulldown_table;
             let numerator = rhs[0] - pulldown_table;
@@ -167,7 +187,7 @@ fn solve(method: Method, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64
             let pullup = numerator / denominator;
             (pullup.is_finite() && (1.0 - pullup).is_finite()).then_some((pullup, 1.0 - pullup))
         }
-        Method::OneTable => match (c.pullup, c.pulldown) {
+        System::OneTable => match (c.pullup, c.pulldown) {
             (Some(current), _) => scaled(current, rhs[0]).map(|pullup| (pullup, 0.0)),
             (None, Some(current)) => scaled(current, rhs[0]).map(|pulldown| (0.0, pulldown)),
             (None, None) => None,
@@ -220,8 +240,12 @@ fn interpolate(
     Ok(count)
 }
 
-pub(super) fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coefficients, Error> {
-    let tables = Tables::new(model, corner)?;
+pub(super) fn derive(
+    model: &Model,
+    tables: &Tables,
+    corner: Corner,
+    edge: Edge,
+) -> Result<Coefficients, Error> {
     let waveforms = match edge {
         Edge::Rising => &model.rising,
         Edge::Falling => &model.falling,
@@ -229,15 +253,15 @@ pub(super) fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coeffi
     if waveforms.is_empty() {
         return Err(Error::NoWaveform);
     }
-    let method = match (
+    let system = match (
         tables.pullup.is_some() && tables.pulldown.is_some(),
         waveforms.len() >= 2,
     ) {
-        (true, true) => Method::TwoWaveforms,
-        (true, false) => Method::Complementary,
-        (false, _) => Method::OneTable,
+        (true, true) => System::TwoWaveforms,
+        (true, false) => System::Complementary,
+        (false, _) => System::OneTable,
     };
-    let used = if method == Method::TwoWaveforms { 2 } else { 1 };
+    let used = if system == System::TwoWaveforms { 2 } else { 1 };
     let waveforms = &waveforms[..used];
     if waveforms
         .iter()
@@ -259,8 +283,22 @@ pub(super) fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coeffi
     if matches!(sources.as_slice(), [first, second] if first.load == second.load) {
         return Err(Error::Underdetermined);
     }
+    trace(tables, &sources, system, system.method(), corner, edge)
+}
 
-    // The union of the time grids, within the time the waveforms share.
+/// The coefficients of the `system` at the midpoints of the union of the
+/// `sources`' time grids, within the time they share, reporting `method`.
+/// See the module documentation for the grid, the equations and the
+/// undetermined intervals.
+pub(super) fn trace(
+    tables: &Tables,
+    sources: &[Sampled],
+    system: System,
+    method: Method,
+    corner: Corner,
+    edge: Edge,
+) -> Result<Coefficients, Error> {
+    // The union of the time grids, within the time the sources share.
     let start = sources
         .iter()
         .map(|s| s.times[0])
@@ -318,7 +356,7 @@ pub(super) fn derive(model: &Model, corner: Corner, edge: Edge) -> Result<Coeffi
             }
             currents.push(c);
         }
-        if let Some((ku, kd)) = solve(method, &currents, &rhs) {
+        if let Some((ku, kd)) = solve(system, &currents, &rhs) {
             pullup[k] = ku;
             pulldown[k] = kd;
             solved[k] = true;
