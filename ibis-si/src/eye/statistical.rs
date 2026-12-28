@@ -45,11 +45,21 @@
 //! requested BER, which bounds the mean. The zero and one boundaries are
 //! the limiting thresholds for their respective tails. With discrete
 //! voltage, a boundary at a probability jump itself fails if the jump
-//! takes the tail above budget. With Gaussian noise, we bisect the direct
-//! lower-tail mixture until the bracketing voltages coincide or are
-//! adjacent representable values.
-//! An interval where the floating-point CDF equals the target is treated
-//! as meeting the budget.
+//! takes the tail above budget. With Gaussian noise, we bisect until the
+//! bracketing voltages coincide or are adjacent representable values.
+//!
+//! Contours and widths compare the tail with the target in the same way.
+//! Probability masses carry about 106 significant bits, and a discrete
+//! mass within a relative 2^-80 of the target counts as equal to it. This
+//! is above the accumulated rounding error and far below the spacing of
+//! `f64` targets (for targets above about 1e-250). With Gaussian noise we
+//! first subtract the target from the mass of the levels at or below the
+//! threshold, then add the noise tails of the levels above it and subtract
+//! those of the levels below. A small tail is therefore never rounded away
+//! against a much larger mass. If the mass equals the target, the two tail
+//! sums are compared by their logarithms, which do not underflow. The
+//! bathtub reports each probability as a direct lower-tail sum in `f64`, so
+//! with noise it can round to the target on a phase that is not open.
 //!
 //! Height is the greatest signed difference (one boundary minus zero
 //! boundary), with the peak analysis's phase tie rule. Width is the
@@ -215,9 +225,43 @@ fn normal_tail(z: f64) -> f64 {
     0.5 * libm::erfc(z * FRAC_1_SQRT_2)
 }
 
+/// Relative distance from a target within which a discrete mass equals it.
+const TIE: f64 = f64::EPSILON / (1u64 << 28) as f64; // 2^-80
+
+/// A probability mass as an unevaluated sum `hi + lo` (double-double), so
+/// that sums of many binary fractions can still be compared with a target.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mass {
+    hi: f64,
+    lo: f64,
+}
+
+impl Mass {
+    fn new(hi: f64, lo: f64) -> Self {
+        let sum = hi + lo;
+        Mass {
+            hi: sum,
+            lo: lo - (sum - hi),
+        }
+    }
+
+    fn add(self, other: Mass) -> Self {
+        let sum = self.hi + other.hi;
+        let part = sum - self.hi;
+        let error = (self.hi - (sum - part)) + (other.hi - part);
+        Mass::new(sum, error + self.lo + other.lo)
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        let product = self.hi * factor;
+        let error = self.hi.mul_add(factor, -product);
+        Mass::new(product, self.lo.mul_add(factor, error))
+    }
+}
+
 /// PMF of inward distance from either worst level, in whole voltage bins.
-fn distances(shifts: &mut [usize]) -> Result<Vec<f64>, Error> {
-    let mut mass = vec![1.0];
+fn distances(shifts: &mut [usize]) -> Result<Vec<Mass>, Error> {
+    let mut mass = vec![Mass::new(1.0, 0.0)];
     // Small shifts first keep the intermediate histograms short.
     shifts.sort_unstable();
     for &shift in shifts.iter().filter(|&&s| s != 0) {
@@ -225,10 +269,14 @@ fn distances(shifts: &mut [usize]) -> Result<Vec<f64>, Error> {
         if shift > MAX_VOLTAGE_BINS - len {
             return Err(Invalid("cursor convolution too wide: increase bin_width_v"));
         }
-        mass.resize(len + shift, 0.0);
+        mass.resize(len + shift, Mass::default());
         for i in (0..len).rev() {
-            mass[i] *= 0.5;
-            mass[i + shift] += mass[i];
+            // Halving is exact above the underflow range.
+            mass[i] = Mass {
+                hi: 0.5 * mass[i].hi,
+                lo: 0.5 * mass[i].lo,
+            };
+            mass[i + shift] = mass[i + shift].add(mass[i]);
         }
     }
     Ok(mass)
@@ -239,19 +287,20 @@ fn distances(shifts: &mut [usize]) -> Result<Vec<f64>, Error> {
 #[derive(Default)]
 struct Histogram {
     origin: Option<f64>,
-    bins: BTreeMap<i64, f64>,
+    bins: BTreeMap<i64, Mass>,
 }
 
 impl Histogram {
-    fn mix(&mut self, edge: f64, pmf: &[f64], weight: f64, step: f64) -> Result<(), Error> {
+    fn mix(&mut self, edge: f64, pmf: &[Mass], weight: f64, step: f64) -> Result<(), Error> {
         let origin = *self.origin.get_or_insert(edge);
         let shift = ((edge - origin) / step).round();
         // Leave enough exact integer range for every index of the PMF.
         if shift.abs() > (1u64 << 52) as f64 {
             return Err(Invalid("timing mixture spans too many bin widths"));
         }
-        for (i, &p) in pmf.iter().enumerate().filter(|(_, p)| **p > 0.0) {
-            *self.bins.entry(shift as i64 + i as i64).or_default() += weight * p;
+        for (i, &p) in pmf.iter().enumerate().filter(|(_, p)| p.hi > 0.0) {
+            let bin = self.bins.entry(shift as i64 + i as i64).or_default();
+            *bin = bin.add(p.scale(weight));
         }
         if self.bins.len() > MAX_VOLTAGE_BINS {
             return Err(Invalid(
@@ -263,69 +312,136 @@ impl Histogram {
 
     fn rail(self, step: f64) -> Result<Rail, Error> {
         let origin = self.origin.unwrap();
+        let mut total = Mass::default();
         let atoms = self
             .bins
             .into_iter()
             .map(|(i, p)| {
                 let level = finite((i as f64).mul_add(step, origin), "voltage bins overflow")?;
-                Ok((level, p))
+                total = total.add(p);
+                Ok(Atom {
+                    level,
+                    mass: p.hi,
+                    cumulative: total,
+                })
             })
             .collect::<Result<_, Error>>()?;
         Ok(Rail { atoms })
     }
 }
 
+struct Atom {
+    /// Voltage before addition of independent Gaussian noise.
+    level: f64,
+    mass: f64,
+    /// Mass at this level and all lower ones.
+    cumulative: Mass,
+}
+
 struct Rail {
-    /// Sorted by voltage, before addition of independent Gaussian noise.
-    atoms: Vec<(f64, f64)>,
+    /// Sorted by level.
+    atoms: Vec<Atom>,
 }
 
 impl Rail {
+    /// Splits the atoms into those at or below `threshold` and those above.
+    fn split(&self, threshold: f64) -> (&[Atom], &[Atom]) {
+        self.atoms
+            .split_at(self.atoms.partition_point(|a| a.level <= threshold))
+    }
+
+    /// Probability of a voltage at or below `threshold`.
     fn cdf(&self, threshold: f64, sigma: f64) -> f64 {
-        let sum: f64 = if sigma == 0.0 {
-            self.atoms
-                .iter()
-                .take_while(|(v, _)| *v <= threshold)
-                .map(|(_, p)| p)
-                .sum()
+        let sum = if sigma == 0.0 {
+            let (below, _) = self.split(threshold);
+            below.last().map_or(0.0, |a| a.cumulative.hi)
         } else {
             self.atoms
                 .iter()
-                .map(|(v, p)| p * normal_tail((v - threshold) / sigma))
+                .map(|a| a.mass * normal_tail((a.level - threshold) / sigma))
                 .sum()
         };
         sum.min(1.0)
     }
 
+    /// Whether [`Self::cdf`] is at most `target`, decided without adding
+    /// small noise tails to a much larger mass.
+    fn meets(&self, threshold: f64, sigma: f64, target: f64) -> bool {
+        let (below, above) = self.split(threshold);
+        let mass = below.last().map_or(Mass::default(), |a| a.cumulative);
+        let mut excess = mass.add(Mass::new(-target, 0.0)).hi;
+        if excess.abs() <= target * TIE {
+            excess = 0.0;
+        }
+        if sigma == 0.0 {
+            return excess <= 0.0;
+        }
+        // Distance to each level in noise standard deviations.
+        let z = |a: &Atom| (a.level - threshold).abs() / sigma;
+        if excess != 0.0 {
+            let tails =
+                |atoms: &[Atom]| -> f64 { atoms.iter().map(|a| a.mass * normal_tail(z(a))).sum() };
+            excess + tails(above) - tails(below) <= 0.0
+        } else {
+            let ln_tails = |atoms: &[Atom]| {
+                ln_sum(
+                    atoms
+                        .iter()
+                        .map(|a| libm::log(a.mass) + ln_normal_tail(z(a))),
+                )
+            };
+            ln_tails(above) <= ln_tails(below)
+        }
+    }
+
+    /// Limiting threshold at which the lower tail stays within `target`.
     fn boundary(&self, target: f64, sigma: f64) -> Result<f64, Error> {
         if sigma == 0.0 {
-            let mut total = 0.0;
-            for &(v, p) in &self.atoms {
-                total += p;
-                if total > target {
-                    return Ok(v);
-                }
-            }
-            return Err(Invalid("conditional probability mass is below the target"));
+            return self
+                .atoms
+                .iter()
+                .find(|a| !self.meets(a.level, 0.0, target))
+                .map(|a| a.level)
+                .ok_or(Invalid("conditional probability mass is below the target"));
         }
         // Q(40) underflows even for the smallest positive f64 target.
         let mut lo = finite(
-            self.atoms[0].0 - 40.0 * sigma,
+            self.atoms[0].level - 40.0 * sigma,
             "noise tail overflows voltage range",
         )?;
-        let mut hi = self.atoms.last().unwrap().0;
+        let mut hi = self.atoms.last().unwrap().level;
         loop {
             let mid = lo.midpoint(hi);
             if mid == lo || mid == hi {
                 return Ok(mid);
             }
-            if self.cdf(mid, sigma) <= target {
+            if self.meets(mid, sigma, target) {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
     }
+}
+
+/// Natural logarithm of [`normal_tail`] for `z >= 0`.
+fn ln_normal_tail(z: f64) -> f64 {
+    if z <= 37.0 {
+        return libm::log(normal_tail(z));
+    }
+    // Asymptotic series; the first omitted term is below 1e-12 here.
+    let u = 1.0 / (z * z);
+    let series = 1.0 - u * (1.0 - u * (3.0 - u * (15.0 - u * 105.0)));
+    -0.5 * z * z - libm::log(z * (2.0 * std::f64::consts::PI).sqrt()) + libm::log(series)
+}
+
+/// Logarithm of a sum of terms given by their logarithms.
+fn ln_sum(terms: impl Iterator<Item = f64> + Clone) -> f64 {
+    let max = terms.clone().fold(f64::NEG_INFINITY, f64::max);
+    if max == f64::NEG_INFINITY {
+        return max;
+    }
+    max + libm::log(terms.map(|t| libm::exp(t - max)).sum())
 }
 
 impl Request<'_> {
@@ -336,6 +452,7 @@ impl Request<'_> {
         let timing = options.timing();
         let mut bathtub = Vec::with_capacity(grid.len());
         let mut contours = vec![Vec::new(); options.bers.len()];
+        let mut open = vec![Vec::with_capacity(grid.len()); options.bers.len()];
         let mut bin_error_v = 0.0_f64;
 
         for j in grid.sample_offsets() {
@@ -350,7 +467,12 @@ impl Request<'_> {
                 one_error,
                 ber: 0.5 * (zero_error + one_error),
             });
-            for (contour, &target) in contours.iter_mut().zip(options.bers) {
+            for ((contour, open), &target) in contours.iter_mut().zip(&mut open).zip(options.bers) {
+                let sigma = options.noise_sigma_v;
+                open.push(
+                    zero.meets(-self.threshold_v, sigma, target)
+                        && one.meets(self.threshold_v, sigma, target),
+                );
                 let zero_v = -zero.boundary(target, options.noise_sigma_v)?;
                 let one_v = one.boundary(target, options.noise_sigma_v)?;
                 finite(one_v - zero_v, "eye height overflows voltage range")?;
@@ -363,16 +485,12 @@ impl Request<'_> {
         }
         let eyes = contours
             .into_iter()
+            .zip(open)
             .zip(options.bers)
-            .map(|(slices, &target)| {
+            .map(|((slices, open), &target)| {
                 let best = grid.best(slices.iter().map(|s| s.one_v - s.zero_v));
                 let height_v = slices[best].one_v - slices[best].zero_v;
-                let width = grid.width(
-                    self.threshold_v,
-                    bathtub
-                        .iter()
-                        .map(|b| b.zero_error <= target && b.one_error <= target),
-                );
+                let width = grid.width(self.threshold_v, open.into_iter());
                 finite(width.width_s, "eye width overflows time range")?;
                 Ok(Eye {
                     target_ber: target,
@@ -461,7 +579,7 @@ mod tests {
             for j in grid.sample_offsets() {
                 let (zero, one, _) = r.rails(&pulse, pulse.time_at(j), &opt, &timing).unwrap();
                 for rail in [zero, one] {
-                    let total: f64 = rail.atoms.iter().map(|(_, p)| p).sum();
+                    let total = rail.atoms.last().unwrap().cumulative.hi;
                     assert!((total - 1.0).abs() < 1e-12, "mass = {total}");
                 }
             }

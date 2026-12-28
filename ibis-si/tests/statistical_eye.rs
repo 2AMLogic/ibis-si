@@ -426,3 +426,105 @@ fn noise_tail_can_be_much_narrower_than_the_separation_of_isi_levels() {
     assert!((slice.zero_v / opt.noise_sigma_v - 6.0).abs() < 1e-12);
     assert!((slice.one_v / opt.noise_sigma_v + 6.0).abs() < 1e-12);
 }
+
+/// Level 0/1 V pulse, one UI per sample: a main cursor and 40 side
+/// cursors of 1/64 V.
+fn binary_side_cursors(main: f64) -> Vec<f64> {
+    let mut samples = vec![1.0 / 64.0; 41];
+    samples[20] = main;
+    samples
+}
+
+#[test]
+fn a_conditional_error_exactly_on_the_budget_keeps_the_eye_open() {
+    // 40 large side cursors and 61 of one bin each. A zero reaches the
+    // threshold exactly when all large bits are set: probability 2^-40.
+    let mut taps = vec![1.0 / 8192.0; 102];
+    taps[..40].fill(1.0 / 64.0);
+    taps[50] = 21.0 / 32.0;
+    let samples: Vec<f64> = taps.iter().flat_map(|&t| [t; 3]).collect();
+    let mut r = pulse(&samples, 3.0);
+    r.threshold_v = 0.62;
+    let budget = 0.5f64.powi(40);
+    let rates = [budget, budget.next_down()];
+    let mut opt = options(&rates);
+    opt.bin_width_v = 1.0 / 8192.0;
+    let report = r.statistical(&opt).unwrap();
+    let centre = report.bathtub.len() / 2;
+    for p in &report.bathtub[centre - 1..=centre + 1] {
+        assert_eq!((p.zero_error, p.one_error), (budget, 0.0));
+    }
+
+    let [on, under] = &report.eyes[..] else {
+        panic!("expected two eyes")
+    };
+    assert_eq!((on.width.open, on.width.width_s), (Some((-1.0, 1.0)), 2.0));
+    assert_eq!((under.width.open, under.width.width_s), (None, 0.0));
+    // On budget the zero boundary is the highest level with 39 large bits.
+    // One step under it (2^-93 less) only 256 of the 2^61 small patterns of
+    // the top cluster may be left out: C(61,0) + C(61,1) fit, C(61,2) do not.
+    for i in centre - 1..=centre + 1 {
+        assert_eq!(on.contour[i].zero_v, 39.0 / 64.0 + 61.0 / 8192.0);
+        assert_eq!(under.contour[i].zero_v, 40.0 / 64.0 + 2.0 / 8192.0);
+    }
+}
+
+/// Inward distance `d` from the worst level at which the noise tail of the
+/// worst pattern equals that of all the others, for 40 side cursors of
+/// 1/64 V: `Q(d/σ) = Σ choose(40,k) Q((k/64 − d)/σ)`, solved in logarithms.
+fn balanced_distance(sigma: f64) -> f64 {
+    let ln_q = |z: f64| {
+        if z < 37.0 {
+            q(z).ln()
+        } else {
+            let u = 1.0 / (z * z);
+            -0.5 * z * z - (z * (2.0 * std::f64::consts::PI).sqrt()).ln()
+                + (1.0 - u + 3.0 * u * u - 15.0 * u * u * u).ln()
+        }
+    };
+    let (mut lo, mut hi) = (0.0, 1.0 / 64.0);
+    for _ in 0..100 {
+        let d = 0.5 * (lo + hi);
+        let mut choose = 1.0;
+        let mut others = 0.0;
+        for k in 1..=40 {
+            choose *= f64::from(41 - k) / f64::from(k);
+            let z = (f64::from(k) / 64.0 - d) / sigma;
+            others += choose * (ln_q(z) - ln_q(d / sigma)).exp();
+        }
+        if others < 1.0 {
+            lo = d;
+        } else {
+            hi = d;
+        }
+    }
+    lo
+}
+
+#[test]
+fn gaussian_contour_resolves_tails_against_the_worst_pattern_mass() {
+    let samples = binary_side_cursors(155.0 / 256.0);
+    let mut r = pulse(&samples, 1.0);
+    r.threshold_v = 0.615234375;
+    let rates = [0.5f64.powi(40)];
+    // The second noise level puts both balancing tails far below the
+    // smallest positive f64.
+    for sigma in [1.0 / 4096.0, 1.0 / 16384.0] {
+        let mut opt = options(&rates);
+        opt.bin_width_v = 1.0 / 8192.0;
+        opt.noise_sigma_v = sigma;
+        let report = r.statistical(&opt).unwrap();
+        let eye = &report.eyes[0];
+        let centre = eye.contour[eye.contour.len() / 2];
+        assert_eq!(centre.offset_s, 0.0);
+        let d = balanced_distance(sigma);
+        assert!((centre.zero_v - (0.625 - d)).abs() < 1e-12, "{centre:?}");
+        assert!(
+            (centre.one_v - (155.0 / 256.0 + d)).abs() < 1e-12,
+            "{centre:?}"
+        );
+        assert!(centre.one_v < centre.zero_v);
+        assert_eq!(eye.width.open, None);
+    }
+    assert!((balanced_distance(1.0 / 4096.0) - 0.007798441744).abs() < 1e-12);
+}
