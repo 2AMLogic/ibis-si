@@ -40,6 +40,9 @@ Vref = 0
 C_comp 1.5pF NA 1.7pF
 [Voltage Range] 3.3V 3.0 3.6
 [Temperature Range] 45 95 -20
+[Ramp]
+dV/dt_r 1.8/1n 1.5/1.2n 2.1/0.8n
+dV/dt_f 1.8/1n 1.5/1.2n 2.1/0.8n
 [Model] TxSlow
 Model_type Output
 C_comp_pullup 2p NA NA
@@ -50,4 +53,7 @@ C_comp_gnd_clamp 80f NA NA
 [Pulldown Reference] 0 NA NA
 [POWER Clamp Reference] 3.3 NA NA
 [GND Clamp Reference] 0 NA NA
+[Ramp]
+dV/dt_r 1.8/1n 1.5/1.2n 2.1/0.8n
+dV/dt_f 1.8/1n 1.5/1.2n 2.1/0.8n
 [End]

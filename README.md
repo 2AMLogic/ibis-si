@@ -134,26 +134,34 @@ I-V table has 2 to 100 rows and a waveform table 2 to 1000, with at most
 `dV/dt_f` as `voltage/time`. Each table keyword line and row keeps its line
 number, and an I-V voltage keeps its keyword's own reference. Other
 unsupported sections, `[Submodel]` and the tables after it included, are
-retained as text with a warning. The reader leaves cross-reference and
-electrical checks to later stages.
+retained as text with a warning.
+
+`inspect` reports under `violations` each item that §§4–6.1 require and the
+file lacks: `[File Name]`, `[File Rev]`, a component's `[Manufacturer]`,
+`[Package]` (`R_pkg`, `L_pkg`, `C_pkg`) and `[Pin]`, a model's `Model_type`,
+`C_comp` (or any one `C_comp_*`) and, unless it is an input, terminator or
+series model, `[Ramp]`. It also lists each `[Pin]` or `[Model Selector]` entry
+whose model does not exist. `POWER`, `GND`, `NC` and `CIRCUITCALL` pins need
+none. A missing item reports the line of its `[Component]` or `[Model]`, or
+line 1 for the file. A `[Component]` or `[Model]` itself is not required.
 
 `inspect` then runs the [checker](ibis-si/src/check/mod.rs) on every
 `[Model]` and reports each finding and skipped check under `check` with the
 line it is about: the row or point a finding names, or else the keyword
 line of its table. A finding on the high, low or off state reports the
 keyword line of the `[Pullup]`, the `[Pulldown]` or the first clamp table.
-A finding fails the file. A skipped check, such as a column that is
+A violation or a finding fails the file. A skipped check, such as a column that is
 entirely `NA`, does not.
 
 The command prints one JSON object. Each list, including nested rows,
-points, diagnostics, findings and skips, has a `total`, a `limit` of 16 and
+points, diagnostics, violations, findings and skips, has a `total`, a `limit` of 16 and
 the first 16 or fewer `items` in file order. The Rust API keeps every
 entry. Diagnostics include the severity, one-based line, keyword and
 message.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | `ok` is true: the reader reports no error and the checker no finding. The file may have warnings and skipped checks. |
+| 0 | `ok` is true: there is no reader error, violation or checker finding. The file may have warnings and skipped checks. |
 | 1 | `ok` is false. The report includes partial results, even if an error falls beyond the preview. |
 | 2 | Command or I/O error, reported on stderr. |
 

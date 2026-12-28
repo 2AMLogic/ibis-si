@@ -31,8 +31,11 @@
 //! - Each table keyword is read once under its `[Model]`. A `[Submodel]`
 //!   and the tables that follow it are kept as text and belong to no model.
 //!
-//! It leaves cross-references, required section coverage, version-specific
-//! keyword sets and electrical checks to later stages.
+//! [`IbisFile::violations`] lists what the file lacks of the items §§4 to 6.1
+//! require, and the `[Pin]` and `[Model Selector]` entries that name no
+//! model. A violation is not a [`Diagnostic`]: [`parse`] still returns the
+//! file. It does not require a `[Component]` or a `[Model]`, and it leaves
+//! version-specific keyword sets and electrical checks to later stages.
 //! A [`ModelSection`] records what the file says, with line numbers,
 //! including unavailable corners. [`ModelSection::model`] is the
 //! [`crate::model::Model`] the checker reads; [`IbisFile::check`] runs the
@@ -46,6 +49,7 @@
 
 mod lexer;
 mod reader;
+mod require;
 
 use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
 use crate::model::{
@@ -126,6 +130,10 @@ pub struct IbisFile<'a> {
     pub unknown: Vec<Section<'a>>,
     #[serde(serialize_with = "preview")]
     pub diagnostics: Vec<Diagnostic<'a>>,
+    /// Missing required items and unknown model names, in line order, as
+    /// [`parse`] found them.
+    #[serde(serialize_with = "preview")]
+    pub violations: Vec<Violation<'a>>,
 }
 
 impl IbisFile<'_> {
@@ -245,6 +253,28 @@ impl<'a> Diagnostic<'a> {
             message: message.into(),
         }
     }
+}
+
+/// A requirement of IBIS 7.2 that the file does not meet.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Violation<'a> {
+    /// One-based physical line. A missing item reports the `[Component]` or
+    /// `[Model]` line that should hold it, or line 1 for a file-level one.
+    /// An unknown model reports its `[Pin]` or `[Model Selector]` row.
+    pub line: usize,
+    pub kind: ViolationKind,
+    /// The missing keyword, in brackets, or sub-parameter; or the model
+    /// name that no `[Model]` has.
+    pub item: &'a str,
+    /// The component, model or selector concerned; `None` for the file.
+    pub owner: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViolationKind {
+    Missing,
+    UnknownModel,
 }
 
 /// Text of an untyped section, stripped of comments and surrounding whitespace.
