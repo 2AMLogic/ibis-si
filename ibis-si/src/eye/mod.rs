@@ -67,6 +67,10 @@
 //! [`Phase::height_v`]: the one nearest zero offset on a tie, then the
 //! earliest. Their bits are cursor indices counted from the main bit at 0.
 //!
+//! With decision feedback, the post-cursors `k = 1..=n` of earlier bits are
+//! reduced by fixed taps `d_k` at every phase: cursor `k` reads `p_k - d_k`.
+//! The taps come from [`crate::equalize`], which states how they are chosen.
+//!
 //! # Eye width
 //!
 //! A phase is open at `threshold_v` when `worst_one_v > threshold_v >
@@ -315,31 +319,7 @@ impl Grid {
 
 impl Request<'_> {
     fn prepare(&self) -> Result<(Pulse<'_>, Grid), Error> {
-        let n = self.samples.len();
-        if n == 0 {
-            return Err(Invalid("expected at least one pulse sample"));
-        }
-        if self.samples.iter().any(|s| !s.is_finite()) {
-            return Err(Invalid("pulse samples must be finite"));
-        }
-        validate_timing(self.ui_s, self.step_s, self.threshold_v)?;
-        let swing = self.high_v - self.low_v;
-        if !self.low_v.is_finite()
-            || !self.high_v.is_finite()
-            || !(swing.is_finite() && swing > 0.0)
-        {
-            return Err(Invalid("expected finite levels with high_v above low_v"));
-        }
-        let pulse = Pulse {
-            samples: self.samples,
-            step_s: self.step_s,
-            main: Pulse::main_sample(self.samples),
-            t_max: (n - 1) as f64 * self.step_s,
-        };
-        if !pulse.t_max.is_finite() {
-            return Err(Invalid("the pulse response must have a finite duration"));
-        }
-
+        let pulse = self.pulse()?;
         let grid = phase_grid(self.ui_s, self.step_s)?;
         if !pulse.time_at(grid.reach).is_finite() {
             return Err(Invalid("the phase window must have finite times"));
@@ -347,16 +327,20 @@ impl Request<'_> {
         Ok((pulse, grid))
     }
 
+    /// The worst case at `time`, with the `feedback` taps of
+    /// [`Self::analyse_with`] applied. `side_cursor` sees every nonzero one.
     fn phase(
         &self,
         pulse: &Pulse<'_>,
         time: f64,
         offset_s: f64,
+        feedback: &[f64],
         mut side_cursor: impl FnMut(f64),
     ) -> Result<Phase, Error> {
         let swing = self.high_v - self.low_v;
         let (mut cursor, mut negative, mut positive) = (0.0, 0.0, 0.0);
         pulse.cursors(time, self.ui_s, |k, p| {
+            let p = reduce(feedback, k, p);
             if k != 0 && p != 0.0 {
                 side_cursor(p);
             }
@@ -390,10 +374,19 @@ impl Request<'_> {
 
     /// Worst-case eye over the phase window. See the module documentation.
     pub fn analyse(&self) -> Result<Report, Error> {
+        self.analyse_with(&[])
+    }
+
+    /// [`Self::analyse`] with decision feedback: cursor `k` in
+    /// `1..=feedback.len()` reads `p_k - feedback[k - 1]` at every phase.
+    pub(crate) fn analyse_with(&self, feedback: &[f64]) -> Result<Report, Error> {
         let (pulse, grid) = self.prepare()?;
         let phases: Vec<_> = grid
             .sample_offsets()
-            .map(|j| self.phase(&pulse, pulse.time_at(j), j as f64 * grid.step, |_| {}))
+            .map(|j| {
+                let offset_s = j as f64 * grid.step;
+                self.phase(&pulse, pulse.time_at(j), offset_s, feedback, |_| {})
+            })
             .collect::<Result<_, _>>()?;
         let (best, width) = grid.voltage_opening(&phases, self.threshold_v, |p| {
             (p.worst_one_v, p.worst_zero_v)
@@ -402,6 +395,7 @@ impl Request<'_> {
         let mut one_bits = Vec::new();
         let mut zero_bits = Vec::new();
         pulse.cursors(best_time, self.ui_s, |k, p| {
+            let p = reduce(feedback, k, p);
             if k == 0 || p < 0.0 {
                 one_bits.push(k);
             } else if p > 0.0 {
@@ -417,6 +411,58 @@ impl Request<'_> {
             worst_one: Pattern { bits: one_bits },
             worst_zero: Pattern { bits: zero_bits },
         })
+    }
+
+    /// The post-cursors `p_1..=p_count` of the main-cursor sample, before
+    /// any feedback. One past the record reads zero.
+    pub(crate) fn post_cursors(&self, count: usize) -> Result<Vec<f64>, Error> {
+        let pulse = self.pulse()?;
+        let mut cursors = vec![0.0; count];
+        let time = pulse.time_at(0);
+        pulse.cursors(time, self.ui_s, |k, p| {
+            if k >= 1 && (k as usize) <= count {
+                cursors[k as usize - 1] = p;
+            }
+        })?;
+        Ok(cursors)
+    }
+
+    /// The validated pulse.
+    fn pulse(&self) -> Result<Pulse<'_>, Error> {
+        let n = self.samples.len();
+        if n == 0 {
+            return Err(Invalid("expected at least one pulse sample"));
+        }
+        if self.samples.iter().any(|s| !s.is_finite()) {
+            return Err(Invalid("pulse samples must be finite"));
+        }
+        validate_timing(self.ui_s, self.step_s, self.threshold_v)?;
+        let swing = self.high_v - self.low_v;
+        if !self.low_v.is_finite()
+            || !self.high_v.is_finite()
+            || !(swing.is_finite() && swing > 0.0)
+        {
+            return Err(Invalid("expected finite levels with high_v above low_v"));
+        }
+        let pulse = Pulse {
+            samples: self.samples,
+            step_s: self.step_s,
+            main: Pulse::main_sample(self.samples),
+            t_max: (n - 1) as f64 * self.step_s,
+        };
+        if !pulse.t_max.is_finite() {
+            return Err(Invalid("the pulse response must have a finite duration"));
+        }
+        Ok(pulse)
+    }
+}
+
+/// Cursor `k` less its decision-feedback tap, if it has one.
+fn reduce(feedback: &[f64], k: i64, p: f64) -> f64 {
+    if k >= 1 && (k as usize) <= feedback.len() {
+        p - feedback[k as usize - 1]
+    } else {
+        p
     }
 }
 

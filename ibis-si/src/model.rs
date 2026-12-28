@@ -97,6 +97,61 @@ pub struct WaveformPoint {
     pub voltage: Corners,
 }
 
+/// A `[Ramp]`: `dV/dt_r` and `dV/dt_f` in volts per second, `NA` as
+/// `None`, and `R_load` in ohms as stated. [`crate::buffer`] takes an
+/// absent `r_load` as [`crate::buffer::RAMP_LOAD_OHM`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ramp {
+    pub dv_dt_r: Corners,
+    pub dv_dt_f: Corners,
+    pub r_load: Option<f64>,
+}
+
+/// The `Model_type` of a `[Model]` (section 6.1), grouped by how the buffer
+/// drives its pad. [`crate::buffer`] reads the voltage of the `[Ramp]`
+/// load from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelType {
+    /// No `Model_type`.
+    #[default]
+    Unstated,
+    /// `Input`, `Input_diff`, `Terminator`, `Series` or `Series_switch`:
+    /// the model drives nothing.
+    Passive,
+    /// `Output`, `I/O`, `3-state`, `Output_diff`, `I/O_diff` or
+    /// `3-state_diff`: a push-pull buffer.
+    PushPull,
+    /// `Open_drain`, `I/O_open_drain`, `Open_sink` or `I/O_open_sink`: a
+    /// pull-down table alone, pulled up by its load.
+    OpenDrain,
+    /// `Open_source` or `I/O_open_source`: a pull-up table alone.
+    OpenSource,
+    /// `Input_ECL`, `Output_ECL`, `I/O_ECL` or `3-state_ECL`: both output
+    /// tables are supply-relative.
+    Ecl,
+}
+
+impl ModelType {
+    /// The group of the `Model_type` value `kind`, or [`Self::Unstated`]
+    /// when the keyword is absent. A value section 6.1 does not list is
+    /// read as [`Self::Passive`].
+    pub fn of(kind: Option<&str>) -> Self {
+        match kind {
+            None => Self::Unstated,
+            Some("Output" | "I/O" | "3-state" | "Output_diff" | "I/O_diff" | "3-state_diff") => {
+                Self::PushPull
+            }
+            Some("Open_drain" | "I/O_open_drain" | "Open_sink" | "I/O_open_sink") => {
+                Self::OpenDrain
+            }
+            Some("Open_source" | "I/O_open_source") => Self::OpenSource,
+            Some("Input_ECL" | "Output_ECL" | "I/O_ECL" | "3-state_ECL") => Self::Ecl,
+            Some(_) => Self::Passive,
+        }
+    }
+}
+
 /// A `[Rising Waveform]` or `[Falling Waveform]`, rows in file order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Waveform {
@@ -109,9 +164,9 @@ pub struct Waveform {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub name: String,
-    /// True for the `*_ECL` model types. Both output tables then use the
-    /// pullup supply as their reference and span 2.2 V below it.
-    pub ecl: bool,
+    /// The `Model_type`; [`Self::ecl`] and the `[Ramp]` load's voltage
+    /// follow it.
+    pub model_type: ModelType,
     /// `C_comp` in farads. It wins over the four `C_comp_*` splits, which
     /// section 6.1 forbids using at the same time.
     pub c_comp: Option<Corners>,
@@ -128,6 +183,16 @@ pub struct Model {
     pub pullup: Option<IvTable>,
     pub gnd_clamp: Option<IvTable>,
     pub power_clamp: Option<IvTable>,
+    /// The `[Ramp]`, as stated: no default is applied to `R_load`.
+    pub ramp: Option<Ramp>,
     pub rising: Vec<Waveform>,
     pub falling: Vec<Waveform>,
+}
+
+impl Model {
+    /// True for the `*_ECL` model types. Both output tables then use the
+    /// pullup supply as their reference and span 2.2 V below it.
+    pub fn ecl(&self) -> bool {
+        self.model_type == ModelType::Ecl
+    }
 }

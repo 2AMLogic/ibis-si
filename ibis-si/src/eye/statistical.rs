@@ -406,7 +406,7 @@ impl Request<'_> {
         for &(offset, weight) in timing {
             let shifted = finite(time + offset, "jittered time must be finite")?;
             let mut shifts = Vec::new();
-            let phase = self.phase(pulse, shifted, 0.0, |p| {
+            let phase = self.phase(pulse, shifted, 0.0, &[], |p| {
                 shifts.push((p.abs() * swing / step).round() as usize);
             })?;
             max_roundings = max_roundings.max(shifts.len() + usize::from(timing.len() > 1));
