@@ -10,12 +10,15 @@
 //! Receiver buffers load the link through their packages.
 //! The [`pattern`] module generates pseudo-random bit patterns. The
 //! [`eye`] module measures the eye of a bit pattern or estimates the worst case
-//! from a pulse response. The [`request`] module runs one link from a JSON
-//! request that names the `.ibs` files, the driver, the receivers and the
-//! netlist, as the `simulate` command reads it.
+//! from a pulse response, and the [`equalize`] module applies transmit and
+//! receive equalization to a pulse response and searches settings for the best
+//! eye. The [`request`] module runs one link from a JSON request that names the
+//! `.ibs` files, the driver, the receivers and the netlist, as the `simulate`
+//! command reads it.
 
 pub mod buffer;
 pub mod check;
+pub mod equalize;
 pub mod eye;
 pub mod link;
 pub mod model;
