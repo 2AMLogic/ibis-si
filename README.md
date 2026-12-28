@@ -108,6 +108,17 @@ reproduce the comparison.
 | Isolated-pulse estimate | 2.744553 | 1.480 |
 | Measured minus estimate | −1.101366 | −0.480 |
 
+## Check an eye against a mask
+
+[`eye::mask`](ibis-si/src/eye/mask.rs) checks a waveform, pulse or equalized
+eye against a convex keep-out polygon and optional voltage rails, and reports
+pass or fail, the least signed clearance with its phase and voltage, and at
+most 16 violating phases with the full count. `usb_high_speed` gives the four
+required USB 2.0 high-speed templates, in differential volts at the test
+plane, with the transmit rails of the DC Resistance ECN. A pass describes the
+supplied signal against the template's geometry; it is not certification or a
+receiver test. Full-speed templates are not provided.
+
 ## Inspect an IBIS file
 
 Run `ibis-si inspect <file>` or try the synthetic example from the workspace root.

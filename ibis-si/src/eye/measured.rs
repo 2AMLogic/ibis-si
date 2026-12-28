@@ -1,8 +1,10 @@
+use std::ops::RangeInclusive;
+
 use serde::Serialize;
 
 use crate::link::{Crossing, MAX_BITS, MAX_SAMPLES};
 
-use super::{interpolate, opening, phase_grid, validate_timing, Error, Width};
+use super::{interpolate, mask, opening, phase_grid, validate_timing, Error, Width};
 use Error::Invalid;
 
 /// Fold a uniformly sampled receiver voltage by the bits that launched it.
@@ -109,6 +111,81 @@ pub struct CrossingSpread {
 impl WaveformRequest<'_> {
     /// Measure each retained bit over the phase grid of [`super::Request`].
     pub fn analyse(&self) -> Result<MeasuredReport, Error> {
+        let fold = self.fold()?;
+        let phases = self.inner(&fold)?;
+        let Fold {
+            delay,
+            ui,
+            first_bit,
+            last_bit,
+            ones,
+            zeros,
+            ..
+        } = fold;
+        let boundary = |k: usize| (k as f64).mul_add(ui, delay);
+        let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
+        let (best, width) = opening(&phases, self.step_s, self.threshold_v, |p| *p);
+        let offsets = (first_bit + 1..=last_bit)
+            .filter(|&k| self.bits[k] != self.bits[k - 1])
+            .filter_map(|k| {
+                self.first_crossing(centre(k - 1), centre(k), self.bits[k])
+                    .map(|position| (position - boundary(k)) * self.step_s)
+            });
+        Ok(MeasuredReport {
+            first_bit,
+            ones,
+            zeros,
+            phases,
+            best,
+            width,
+            crossings: CrossingSpread::of(offsets),
+        })
+    }
+
+    /// The inner and outer envelopes over one UI centred `center_s` after
+    /// the aligned bit centre, for a [`mask`](super::mask) check. Phases are
+    /// at offsets `center_s + j * step_s` for the `j` of [`Self::analyse`],
+    /// so with `center_s` zero the inner envelope is that of the report.
+    /// Bits are retained as for [`Self::analyse`] with
+    /// `alignment_delay_s + center_s`. `center_s` is at most half a UI either
+    /// way.
+    pub fn envelopes(&self, center_s: f64) -> Result<mask::Envelopes, Error> {
+        validate_timing(self.ui_s, self.step_s, self.threshold_v)?;
+        mask::check_center(center_s, self.ui_s)?;
+        let shifted = Self {
+            alignment_delay_s: self.alignment_delay_s + center_s,
+            ..*self
+        };
+        let fold = shifted.fold()?;
+        let mut inner = shifted.inner(&fold)?;
+        for phase in &mut inner {
+            phase.offset_s += center_s;
+        }
+        let half = fold.ui / 2.0;
+        let last = (self.samples.len() - 1) as f64;
+        let mut outer = mask::Outer::new(fold.grid.clone(), self.step_s, center_s);
+        for k in fold.first_bit..=fold.last_bit {
+            let centre = (k as f64 + 0.5).mul_add(fold.ui, fold.delay);
+            // The trace of this bit bends only at its samples.
+            let (start, end) = ((centre - half).max(0.0), (centre + half).min(last));
+            let mut read = |position: f64| {
+                let v = interpolate(self.samples, position);
+                outer.fold(mask::snap(position - centre), v, v);
+            };
+            read(start);
+            read(end);
+            for i in start.ceil() as usize..=end.floor() as usize {
+                read(i as f64);
+            }
+        }
+        Ok(mask::Envelopes {
+            inner,
+            outer: outer.finish()?,
+        })
+    }
+
+    /// The validated trace and the bits whose phase windows it covers.
+    fn fold(&self) -> Result<Fold, Error> {
         if self.samples.len() > MAX_SAMPLES {
             return Err(Error::SampleLimit);
         }
@@ -129,7 +206,6 @@ impl WaveformRequest<'_> {
         let grid = phase_grid(self.ui_s, self.step_s)?;
         let ui = sample_units(self.ui_s, self.step_s);
         let reach = *grid.end() as f64;
-        let boundary = |k: usize| (k as f64).mul_add(ui, delay);
         let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
         let first_phase = centre(0) - reach;
         let last_phase = centre(self.bits.len().saturating_sub(1)) + reach;
@@ -154,6 +230,27 @@ impl WaveformRequest<'_> {
             ));
         }
 
+        Ok(Fold {
+            delay,
+            ui,
+            grid,
+            first_bit,
+            last_bit,
+            ones,
+            zeros,
+        })
+    }
+
+    fn inner(&self, fold: &Fold) -> Result<Vec<MeasuredPhase>, Error> {
+        let Fold {
+            delay,
+            ui,
+            first_bit,
+            last_bit,
+            ..
+        } = *fold;
+        let grid = fold.grid.clone();
+        let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
         let mut phases = Vec::with_capacity(grid.clone().count());
         for j in grid {
             let offset = j as f64;
@@ -177,22 +274,7 @@ impl WaveformRequest<'_> {
                 height_v,
             });
         }
-        let (best, width) = opening(&phases, self.step_s, self.threshold_v, |p| *p);
-        let offsets = (first_bit + 1..=last_bit)
-            .filter(|&k| self.bits[k] != self.bits[k - 1])
-            .filter_map(|k| {
-                self.first_crossing(centre(k - 1), centre(k), self.bits[k])
-                    .map(|position| (position - boundary(k)) * self.step_s)
-            });
-        Ok(MeasuredReport {
-            first_bit,
-            ones,
-            zeros,
-            phases,
-            best,
-            width,
-            crossings: CrossingSpread::of(offsets),
-        })
+        Ok(phases)
     }
 
     /// First crossing in a half-open interval of sample positions.
@@ -212,6 +294,17 @@ impl WaveformRequest<'_> {
         }
         None
     }
+}
+
+/// Positions are in sample units from the start of the trace.
+struct Fold {
+    delay: f64,
+    ui: f64,
+    grid: RangeInclusive<i64>,
+    first_bit: usize,
+    last_bit: usize,
+    ones: usize,
+    zeros: usize,
 }
 
 fn sample_units(time_s: f64, step_s: f64) -> f64 {
