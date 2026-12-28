@@ -295,7 +295,8 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   STAGING_ROOT="$(mktemp -d /tmp/update-tools-loom-XXXXXXXX)" \
     || { echo "ERROR: could not reserve a Loom staging directory under /tmp — stopping before any update." >&2; exit 1; }
   APPLY="$STAGING_ROOT/worktree"
-  RESYNC+=("--output" "$APPLY")
+  LAND_BASE="$(git -C "$LAND" rev-parse --verify "refs/heads/$BRANCH^{commit}")" || exit 1
+  RESYNC+=("--output" "$APPLY" "--base" "$LAND_BASE")
 fi
 ```
 
@@ -414,12 +415,9 @@ checkout that will be committed.
   which makes that base `$BRANCH`. In this recipe the resync block above
   selects that form on the `tooling` shape (where the bare form cannot run at
   all), into a staging path private to the invocation, and step 5 lands it:
-  the staging checkout's own status is staged there, the commit is made with
-  the subject above, and it fast-forwards onto `$LAND`'s branch because `<dir>`
-  was based on `$LAND`'s HEAD; the tooling block then removes the worktree and
-  its parent directory. Run by hand, the script prints the `git add` /
-  `git commit` / `git push` sequence from `<dir>` instead; with `--base`, it
-  points at `git cherry-pick <sha>`.
+  stage the exact literal paths printed by this apply and review the index.
+  Keep `LAND_BASE`, `APPLY`, `LAND` and `BRANCH` for a retry. The landing
+  guide uses that base and the named tooling ref to publish the commit.
   **Each invocation gets its own staging parent** (`mktemp -d`; the resync
   refuses an `--output` path that already exists, and the fixed path this
   recipe used to name made a second run fail against — or force-remove — a

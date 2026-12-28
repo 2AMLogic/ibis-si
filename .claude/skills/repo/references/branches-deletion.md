@@ -73,29 +73,35 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   fi
   [ "${REPO_PRUNE_WORKTREE_SCOPE:-}" = "$common" ] ||
     keep_branch 'unverifiable: exclusive access to all worktrees is not established'
-  scratch=$(mktemp -d "${TMPDIR:-/tmp}/repo-branch-prune.XXXXXX") ||
-    keep_branch 'unverifiable: cannot create a temporary directory'
-  lock_token=${scratch##*/}
+  # Git's exclusive file creation also refuses a directory at the lock path.
+  # Keep a private marker inside each lock so cleanup identifies its owner.
+  top=$(git rev-parse --show-toplevel) || keep_branch 'cannot locate the cleanup helper'
+  helper="$top/scripts/repo-skills-refs.py"
+  python3 "$helper" clean-config --help >/dev/null ||
+    keep_branch 'unverifiable: branch config cleanup helper unavailable'
   writer_lock="$common/repo-worktree-write.lock"
-  owns_writer_lock=false
   held_locks=()
+  release_lock() {
+    rmdir -- "$1" && rmdir -- "${1%/*}"
+  }
   release_prune_locks() {
-    for lock in ${held_locks[@]+"${held_locks[@]}"}; do
-      if [ -f "$lock" ] && [ ! -L "$lock" ] &&
-         IFS= read -r lock_owner < "$lock" && [ "$lock_owner" = "$lock_token" ]; then
-        rm -f -- "$lock"
-      fi
+    local i
+    for ((i=${#held_locks[@]}-1; i>=0; i--)); do
+      release_lock "${held_locks[i]}" || echo "Could not release ${held_locks[i]}" >&2
     done
-    if [ "$owns_writer_lock" = true ]; then rmdir "$writer_lock"; fi
-    rm -f -- "$scratch/ref-lock"
-    rmdir "$scratch"
+  }
+  take_lock() {
+    local marker
+    mkdir -- "$1" || keep_branch "busy or unavailable lock: $1"
+    if ! marker=$(mktemp -d "$1/owner.XXXXXXXX"); then
+      rmdir -- "$1"
+      keep_branch "could not mark lock ownership: $1"
+    fi
+    held_locks+=("$marker")
   }
   trap release_prune_locks EXIT
   trap 'exit 1' HUP INT TERM
-
-  mkdir "$writer_lock" 2>/dev/null ||
-    keep_branch 'unverifiable: worktree writer active or writer lock unavailable'
-  owns_writer_lock=true
+  take_lock "$writer_lock"
 
   # git worktree list can exit 0 while omitting what it cannot read.
   shopt -s nullglob dotglob
@@ -123,11 +129,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   for gitdir in "${gitdirs[@]}"; do
     [ -d "$gitdir" ] || continue
     lock="$gitdir/index.lock"
-    if [ -e "$lock" ] || [ -L "$lock" ] ||
-       ! (set -o noclobber; printf '%s\n' "$lock_token" > "$lock") 2>/dev/null; then
-      keep_branch 'unverifiable: a worktree index is locked or could not be locked'
-    fi
-    held_locks+=("$lock")
+    take_lock "$lock"
   done
   worktrees=$(git worktree list --porcelain) ||
     keep_branch 'unverifiable: git worktree list failed'
@@ -181,12 +183,9 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   if [ "$delete_flag" = -d ]; then
     # git branch --set-upstream-to and git config honor this lock, so the
     # upstream setting cannot change between this read and the delete.
-    if [ -L "$common/config" ] ||
-       ! (set -o noclobber; printf '%s\n' "$lock_token" > "$common/config.lock") 2>/dev/null; then
-      keep_branch 'unverifiable: the repository config is locked or could not be locked'
-    fi
+    [ ! -L "$common/config" ] || keep_branch 'unverifiable: linked repository config'
     config_lock="$common/config.lock"
-    held_locks+=("$config_lock")
+    take_lock "$config_lock"
 
     rows=$(git for-each-ref --format='%(refname)%09%(upstream)' -- "$ref") ||
       keep_branch 'unverifiable: upstream lookup failed'
@@ -228,51 +227,12 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
        git update-ref -m 'repo: prune branch' --stdin 2>&1); then
     keep_branch "unverifiable: could not delete the reviewed tip, or the merge target changed ($delete_error)"
   fi
-  # Config cleanup below needs git to take this lock itself.
-  [ -z "$config_lock" ] || rm -f -- "$config_lock"
-
-  remove_and_check_branch_config() {
-    config_keys=$(git config --local --no-includes --name-only --list) || return 1
-    while IFS= read -r key; do
-      if [ "${key%.*}" = "branch.$branch" ]; then
-        git config --local --remove-section "branch.$branch" || return 1
-        break
-      fi
-    done <<< "$config_keys"
-
-    # A later branch of the same name would inherit repository settings from
-    # includes and config.worktree files, even in other linked worktrees.
-    for gitdir in "${gitdirs[@]}"; do
-      [ -d "$gitdir" ] || continue
-      config_keys=$(git --git-dir="$gitdir" config --includes --show-scope --name-only --list) || return 1
-      while IFS=$'\t' read -r scope key; do
-        case "$scope" in
-          local|worktree)
-            if [ "${key%.*}" = "branch.$branch" ]; then
-              printf 'Branch settings remain in %s (%s scope).\n' "$gitdir" "$scope" >&2
-              return 1
-            fi ;;
-        esac
-      done <<< "$config_keys"
-    done
-  }
-
-  clean_deleted_branch_config() (
-    # Keep the name locked with a prepared verification of an absent ref.
-    mkfifo "$scratch/ref-lock" || return 1
-    exec 4< <(git update-ref --stdin < "$scratch/ref-lock")
-    exec 3> "$scratch/ref-lock" || return 1
-    printf 'start\noption no-deref\nverify %s\nprepare\n' "$ref" >&3 || return 1
-    IFS= read -r response <&4 && [ "$response" = 'start: ok' ] &&
-      IFS= read -r response <&4 && [ "$response" = 'prepare: ok' ] || return 1
-
-    cleanup_status=0
-    remove_and_check_branch_config || cleanup_status=$?
-    printf 'abort\n' >&3 && IFS= read -r response <&4 && [ "$response" = 'abort: ok' ] || return 1
-    return "$cleanup_status"
-  )
-
-  if ! clean_deleted_branch_config; then
+  # Git needs to acquire its own config.lock for the config edit.
+  if [ -n "$config_lock" ]; then
+    release_lock "${held_locks[${#held_locks[@]}-1]}" || { echo "PARTIAL $branch: could not release config.lock" >&2; exit 2; }
+    unset 'held_locks[${#held_locks[@]}-1]'
+  fi
+  if ! python3 "$helper" clean-config -- "$branch" "${gitdirs[@]}"; then
     printf 'PARTIAL %s: deleted reviewed ref (was %s). Branch config cleanup could not finish safely.\n' \
       "$branch" "$branch_sha" >&2
     exit 2
