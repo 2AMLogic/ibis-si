@@ -338,9 +338,9 @@ impl Request<'_> {
         let mut contours = vec![Vec::new(); options.bers.len()];
         let mut bin_error_v = 0.0_f64;
 
-        for i in 0..grid.len() {
-            let offset_s = grid.offset(i);
-            let (zero, one, error) = self.rails(&pulse, grid.time(i), options, &timing)?;
+        for j in grid.sample_offsets() {
+            let offset_s = j as f64 * grid.step;
+            let (zero, one, error) = self.rails(&pulse, pulse.time_at(j), options, &timing)?;
             bin_error_v = bin_error_v.max(error);
             let zero_error = zero.cdf(-self.threshold_v, options.noise_sigma_v);
             let one_error = one.cdf(self.threshold_v, options.noise_sigma_v);
@@ -384,7 +384,7 @@ impl Request<'_> {
             })
             .collect::<Result<_, Error>>()?;
         Ok(Report {
-            peak_time_s: grid.main as f64 * grid.step,
+            peak_time_s: pulse.time_at(0),
             bin_error_v,
             bathtub,
             eyes,
@@ -458,8 +458,8 @@ mod tests {
                 max_contour_points: 10,
             };
             let timing = opt.timing();
-            for i in 0..grid.len() {
-                let (zero, one, _) = r.rails(&pulse, grid.time(i), &opt, &timing).unwrap();
+            for j in grid.sample_offsets() {
+                let (zero, one, _) = r.rails(&pulse, pulse.time_at(j), &opt, &timing).unwrap();
                 for rail in [zero, one] {
                     let total: f64 = rail.atoms.iter().map(|(_, p)| p).sum();
                     assert!((total - 1.0).abs() < 1e-12, "mass = {total}");

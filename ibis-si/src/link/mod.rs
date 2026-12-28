@@ -539,21 +539,39 @@ impl Overshoot {
     }
 }
 
+impl Crossing {
+    /// A strict crossing's fraction of a sample interval and whether it rises.
+    pub(crate) fn fraction_between(
+        before: f64,
+        after: f64,
+        threshold_v: f64,
+    ) -> Option<(f64, bool)> {
+        let rising = before < threshold_v && threshold_v < after;
+        let falling = after < threshold_v && threshold_v < before;
+        if !(rising || falling) {
+            return None;
+        }
+        // Opposite-sign finite voltages can have an unrepresentable difference.
+        let fraction = if (after - before).is_finite() {
+            (threshold_v - before) / (after - before)
+        } else {
+            (threshold_v / 2.0 - before / 2.0) / (after / 2.0 - before / 2.0)
+        };
+        Some((fraction, rising))
+    }
+}
+
 impl Crossings {
     fn of(trace: &[f64], step_s: f64, threshold_v: f64) -> Self {
         let mut times_s = Vec::new();
         let mut total = 0;
         for (k, pair) in trace.windows(2).enumerate() {
-            let (before, after) = (pair[0], pair[1]);
-            let rising = if before < threshold_v && after > threshold_v {
-                true
-            } else if before > threshold_v && after < threshold_v {
-                false
-            } else {
+            let Some((fraction, rising)) =
+                Crossing::fraction_between(pair[0], pair[1], threshold_v)
+            else {
                 continue;
             };
             if total < MAX_CROSSINGS {
-                let fraction = (threshold_v - before) / (after - before);
                 times_s.push(Crossing {
                     time_s: (k as f64 + 0.5) * step_s + fraction * step_s,
                     rising,

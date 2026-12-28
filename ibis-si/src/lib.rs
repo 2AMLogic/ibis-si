@@ -8,7 +8,8 @@
 //! sources or by an IBIS buffer playing a single edge or a bit pattern.
 //! Receiver buffers load the link through their packages.
 //! The [`pattern`] module generates pseudo-random bit patterns. The
-//! [`eye`] module computes worst-case and statistical eyes from a pulse response.
+//! [`eye`] module measures the eye of a bit pattern and computes worst-case
+//! and statistical eye openings from a pulse response.
 
 pub mod buffer;
 pub mod check;

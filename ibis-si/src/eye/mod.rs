@@ -1,8 +1,8 @@
-//! Worst-case eye of a two-level link from one pulse response, by
-//! peak-distortion analysis. The [statistical] module computes openings at a
-//! specified bit-error rate on the same pulse and phase grid.
+//! Eye openings of a two-level link. [`WaveformRequest`] folds a recorded
+//! pattern. [`Request`] computes worst-case and [statistical] openings on
+//! the same pulse-response phase grid.
 //!
-//! Implemented from B. Casper, M. Haycock and R. Mooney, "An accurate and
+//! The pulse analysis is implemented from B. Casper, M. Haycock and R. Mooney, "An accurate and
 //! efficient analysis method for multi-Gb/s chip-to-chip signaling schemes",
 //! IEEE Symposium on VLSI Circuits, 2002.
 //!
@@ -77,20 +77,25 @@
 //!
 //! # Bounds
 //!
-//! A report reads at most [`MAX_PHASES`] phases and [`MAX_CURSORS`] cursors
+//! A pulse report reads at most [`MAX_PHASES`] phases and [`MAX_CURSORS`] cursors
 //! at each. Exceeding either is [`Error::PhaseLimit`] or
 //! [`Error::CursorLimit`], never a truncated result, so a pattern has at
 //! most `MAX_CURSORS` bits. The same input gives the same report.
 
+mod measured;
 pub mod statistical;
 
-use std::fmt;
+pub use measured::{CrossingSpread, MeasuredPhase, MeasuredReport, WaveformRequest};
+
+use std::{fmt, ops::RangeInclusive};
 
 use serde::Serialize;
 
+use crate::link::{MAX_BITS, MAX_SAMPLES};
+
 use Error::Invalid;
 
-/// Most sampling phases in one [`Report`].
+/// Most sampling phases in one pulse or waveform eye report.
 pub const MAX_PHASES: usize = 4096;
 
 /// Most cursors read at one sampling phase, and so the most bits in a
@@ -153,7 +158,7 @@ pub struct Width {
     /// Time from the first to the last open phase of the reported run. Zero
     /// when fewer than two phases are open.
     pub width_s: f64,
-    /// [`Phase::offset_s`] of the first and last open phase of that run.
+    /// Offsets of the first and last open phase of that run.
     /// `None` when no phase is open.
     pub open: Option<(f64, f64)>,
 }
@@ -170,6 +175,8 @@ pub enum Error {
     Invalid(&'static str),
     PhaseLimit,
     CursorLimit,
+    SampleLimit,
+    BitLimit,
 }
 
 impl fmt::Display for Error {
@@ -177,6 +184,8 @@ impl fmt::Display for Error {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
             Self::PhaseLimit => write!(f, "more than {MAX_PHASES} sampling phases"),
+            Self::SampleLimit => write!(f, "more than {MAX_SAMPLES} waveform samples"),
+            Self::BitLimit => write!(f, "more than {MAX_BITS} pattern bits"),
             Self::CursorLimit => {
                 write!(f, "a sampling phase reads more than {MAX_CURSORS} cursors")
             }
@@ -189,6 +198,8 @@ impl std::error::Error for Error {}
 struct Pulse<'a> {
     samples: &'a [f64],
     step_s: f64,
+    /// Reference sample for the phase window.
+    main: i64,
     /// Time of the last sample.
     t_max: f64,
 }
@@ -196,53 +207,27 @@ struct Pulse<'a> {
 impl Pulse<'_> {
     /// Linear between samples; zero outside the record.
     fn at(&self, t: f64) -> f64 {
-        let n = self.samples.len();
         if t.is_nan() || t < 0.0 || t > self.t_max {
             return 0.0;
         }
-        let pos = t / self.step_s;
-        let i = pos.floor() as usize;
-        if i + 1 >= n {
-            return self.samples[n - 1];
-        }
-        let fraction = pos - i as f64;
-        self.samples[i] * (1.0 - fraction) + self.samples[i + 1] * fraction
+        interpolate(self.samples, t / self.step_s)
     }
 
     /// Index of the main-cursor sample.
-    fn main_sample(&self) -> usize {
+    fn main_sample(samples: &[f64]) -> i64 {
         let mut first = 0;
-        for (i, &s) in self.samples.iter().enumerate() {
-            if s > self.samples[first] {
+        for (i, &s) in samples.iter().enumerate() {
+            if s > samples[first] {
                 first = i;
             }
         }
-        let peak = self.samples[first];
-        let run = self.samples[first..]
-            .iter()
-            .take_while(|&&s| s == peak)
-            .count();
-        first + run / 2
+        let peak = samples[first];
+        let run = samples[first..].iter().take_while(|&&s| s == peak).count();
+        (first + run / 2) as i64
     }
 
-    /// Number of sample steps `a` that reach half a unit interval.
-    fn reach(&self, ui_s: f64) -> Result<usize, Error> {
-        let half = ui_s / 2.0;
-        let estimate = (half / self.step_s).ceil();
-        if !estimate.is_finite() || estimate > (MAX_PHASES / 2) as f64 {
-            return Err(Error::PhaseLimit);
-        }
-        let mut a = estimate as usize;
-        while a > 0 && (a - 1) as f64 * self.step_s >= half {
-            a -= 1;
-        }
-        while a as f64 * self.step_s < half {
-            a += 1;
-        }
-        if 2 * a + 1 > MAX_PHASES {
-            return Err(Error::PhaseLimit);
-        }
-        Ok(a)
+    fn time_at(&self, sample_offset: i64) -> f64 {
+        (self.main + sample_offset) as f64 * self.step_s
     }
 
     /// Calls `read` with every cursor index `k` and its value at `phase`.
@@ -262,8 +247,8 @@ impl Pulse<'_> {
     }
 }
 
+/// Sampling offsets relative to the pulse peak or the aligned bit centre.
 struct Grid {
-    main: i64,
     reach: i64,
     step: f64,
 }
@@ -273,12 +258,29 @@ impl Grid {
         (2 * self.reach + 1) as usize
     }
 
-    fn time(&self, i: usize) -> f64 {
-        (self.main + i as i64 - self.reach) as f64 * self.step
+    fn sample_offsets(&self) -> RangeInclusive<i64> {
+        -self.reach..=self.reach
     }
 
     fn offset(&self, i: usize) -> f64 {
         (i as i64 - self.reach) as f64 * self.step
+    }
+
+    fn voltage_opening<T>(
+        &self,
+        phases: &[T],
+        threshold_v: f64,
+        rails: impl Fn(&T) -> (f64, f64),
+    ) -> (usize, Width) {
+        let best = self.best(phases.iter().map(&rails).map(|(one, zero)| one - zero));
+        let width = self.width(
+            threshold_v,
+            phases
+                .iter()
+                .map(rails)
+                .map(|(one, zero)| one > threshold_v && threshold_v > zero),
+        );
+        (best, width)
     }
 
     fn best(&self, heights: impl Iterator<Item = f64>) -> usize {
@@ -320,12 +322,7 @@ impl Request<'_> {
         if self.samples.iter().any(|s| !s.is_finite()) {
             return Err(Invalid("pulse samples must be finite"));
         }
-        if !self.step_s.is_finite() || self.step_s <= 0.0 {
-            return Err(Invalid("step_s must be finite and positive"));
-        }
-        if !self.ui_s.is_finite() || self.ui_s <= 0.0 {
-            return Err(Invalid("ui_s must be finite and positive"));
-        }
+        validate_timing(self.ui_s, self.step_s, self.threshold_v)?;
         let swing = self.high_v - self.low_v;
         if !self.low_v.is_finite()
             || !self.high_v.is_finite()
@@ -333,24 +330,18 @@ impl Request<'_> {
         {
             return Err(Invalid("expected finite levels with high_v above low_v"));
         }
-        if !self.threshold_v.is_finite() {
-            return Err(Invalid("threshold_v must be finite"));
-        }
         let pulse = Pulse {
             samples: self.samples,
             step_s: self.step_s,
+            main: Pulse::main_sample(self.samples),
             t_max: (n - 1) as f64 * self.step_s,
         };
         if !pulse.t_max.is_finite() {
             return Err(Invalid("the pulse response must have a finite duration"));
         }
 
-        let grid = Grid {
-            main: pulse.main_sample() as i64,
-            reach: pulse.reach(self.ui_s)? as i64,
-            step: self.step_s,
-        };
-        if !grid.time(grid.len() - 1).is_finite() {
+        let grid = phase_grid(self.ui_s, self.step_s)?;
+        if !pulse.time_at(grid.reach).is_finite() {
             return Err(Invalid("the phase window must have finite times"));
         }
         Ok((pulse, grid))
@@ -400,17 +391,14 @@ impl Request<'_> {
     /// Worst-case eye over the phase window. See the module documentation.
     pub fn analyse(&self) -> Result<Report, Error> {
         let (pulse, grid) = self.prepare()?;
-        let phases: Vec<_> = (0..grid.len())
-            .map(|i| self.phase(&pulse, grid.time(i), grid.offset(i), |_| {}))
+        let phases: Vec<_> = grid
+            .sample_offsets()
+            .map(|j| self.phase(&pulse, pulse.time_at(j), j as f64 * grid.step, |_| {}))
             .collect::<Result<_, _>>()?;
-        let best = grid.best(phases.iter().map(|p| p.height_v));
-        let width = grid.width(
-            self.threshold_v,
-            phases
-                .iter()
-                .map(|p| p.worst_one_v > self.threshold_v && self.threshold_v > p.worst_zero_v),
-        );
-        let best_time = grid.time(best);
+        let (best, width) = grid.voltage_opening(&phases, self.threshold_v, |p| {
+            (p.worst_one_v, p.worst_zero_v)
+        });
+        let best_time = pulse.time_at(best as i64 - grid.reach);
         let mut one_bits = Vec::new();
         let mut zero_bits = Vec::new();
         pulse.cursors(best_time, self.ui_s, |k, p| {
@@ -422,7 +410,7 @@ impl Request<'_> {
         })?;
 
         Ok(Report {
-            peak_time_s: grid.main as f64 * grid.step,
+            peak_time_s: pulse.time_at(0),
             phases,
             best,
             width,
@@ -430,6 +418,52 @@ impl Request<'_> {
             worst_zero: Pattern { bits: zero_bits },
         })
     }
+}
+
+fn validate_timing(ui_s: f64, step_s: f64, threshold_v: f64) -> Result<(), Error> {
+    if !step_s.is_finite() || step_s <= 0.0 {
+        return Err(Invalid("step_s must be finite and positive"));
+    }
+    if !ui_s.is_finite() || ui_s <= 0.0 {
+        return Err(Invalid("ui_s must be finite and positive"));
+    }
+    if !threshold_v.is_finite() {
+        return Err(Invalid("threshold_v must be finite"));
+    }
+    Ok(())
+}
+
+/// Linear interpolation at an in-record position in sample units.
+fn interpolate(samples: &[f64], pos: f64) -> f64 {
+    let i = pos.floor() as usize;
+    if i + 1 >= samples.len() {
+        return samples[samples.len() - 1];
+    }
+    let fraction = pos - i as f64;
+    samples[i] * (1.0 - fraction) + samples[i + 1] * fraction
+}
+
+/// Phase indices on either side of the reference, just reaching half a UI.
+fn phase_grid(ui_s: f64, step_s: f64) -> Result<Grid, Error> {
+    let half = ui_s / 2.0;
+    let estimate = (half / step_s).ceil();
+    if !estimate.is_finite() || estimate > (MAX_PHASES / 2) as f64 {
+        return Err(Error::PhaseLimit);
+    }
+    let mut a = estimate as usize;
+    while a > 0 && (a - 1) as f64 * step_s >= half {
+        a -= 1;
+    }
+    while a as f64 * step_s < half {
+        a += 1;
+    }
+    if 2 * a + 1 > MAX_PHASES {
+        return Err(Error::PhaseLimit);
+    }
+    Ok(Grid {
+        reach: a as i64,
+        step: step_s,
+    })
 }
 
 /// The longer of two runs of phases, the first on a tie.
