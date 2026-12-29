@@ -1096,11 +1096,13 @@ fn link_net(step: f64, samples: usize, delay_s: f64, rx: Node) -> Netlist {
         step_s: step,
         samples,
         nodes: vec![node("tx"), rx],
+        pair: None,
         lines: vec![Line {
             from: "tx".into(),
             to: "rx".into(),
-            z_ohm: 50.0,
-            delay_s,
+            z_ohm: Some(50.0),
+            delay_s: Some(delay_s),
+            rlgc: None,
         }],
     }
 }
@@ -1156,6 +1158,7 @@ fn driven_node_is_the_lumped_replay_into_the_same_load() {
                 ..node("tx")
             }],
             lines: vec![],
+            pair: None,
         };
         let load = Load {
             volts: 0.0,
@@ -1240,6 +1243,7 @@ fn matched_line_delays_the_edge_and_reflects_nothing() {
             ..node("tx")
         }],
         lines: vec![],
+        pair: None,
     };
     for edge in [Edge::Rising, Edge::Falling] {
         let k = derive(&model, Corner::Typ, edge).unwrap();
@@ -1321,8 +1325,9 @@ fn driven_links_start_from_their_dc_operating_point() {
     let segment = |from: &str, to: &str| Line {
         from: from.into(),
         to: to.into(),
-        z_ohm: 50.0,
-        delay_s: delay,
+        z_ohm: Some(50.0),
+        delay_s: Some(delay),
+        rlgc: None,
     };
     let single = driven(
         &link_net(STEP, samples, 2.0 * delay, load()),
@@ -1345,6 +1350,7 @@ fn driven_links_start_from_their_dc_operating_point() {
             samples,
             nodes: names,
             lines,
+            pair: None,
         };
         let wave = driven(&cascade, &model, &k, 0.0).unwrap();
         let dc = dc_level(&k, Corner::Typ, 1.0 / 150.0);
@@ -1497,6 +1503,7 @@ fn driven_links_refuse_what_they_cannot_solve() {
         samples: 10,
         nodes: vec![node("tx")],
         lines: vec![],
+        pair: None,
     };
     assert!(lone.simulate().is_err());
     assert!(driven(&lone, &full, &k, 0.0).is_ok());
@@ -1900,7 +1907,7 @@ fn packaged_pattern_matches_the_single_edge_at_both_dies() {
     let crossings = wave.receivers["rx"].vinl.as_ref().unwrap();
     assert_eq!(crossings.total, 1);
     assert!(!crossings.times_s[0].rising);
-    assert!(crossings.times_s[0].time_s > ui_s + net.lines[0].delay_s);
+    assert!(crossings.times_s[0].time_s > ui_s + net.lines[0].delay_s.unwrap());
 }
 
 #[test]
@@ -2051,6 +2058,7 @@ fn overlapping_linear_ramps_reverse_at_the_reached_level() {
             ..node("tx")
         }],
         lines: vec![],
+        pair: None,
     };
     // For a 0.5 ns UI, the first edge moves at 1 ns. The opposite edge
     // starts from the reached level at 1.5 ns and returns to the initial
@@ -2087,6 +2095,7 @@ fn an_overlapping_edge_keeps_the_old_trace_moving_through_its_lead_in() {
             ..node("tx")
         }],
         lines: vec![],
+        pair: None,
     };
     let rising = derive(&model, Corner::Typ, Edge::Rising).unwrap();
     let falling = derive(&model, Corner::Typ, Edge::Falling).unwrap();
@@ -2140,6 +2149,7 @@ fn a_separated_edge_uses_the_measured_seam_between_traces() {
             ..node("tx")
         }],
         lines: vec![],
+        pair: None,
     };
     let wave = patterned(&net, &model, &rising, &falling, &bits, ui_s).unwrap();
     let volts = &wave.volts["tx"];
@@ -2280,6 +2290,7 @@ fn a_pattern_reports_the_sample_and_time_of_numerical_failure() {
             ..node("tx")
         }],
         lines: vec![],
+        pair: None,
     };
     let driver = PatternDriver {
         node: "tx",
@@ -2422,12 +2433,16 @@ fn clamped_receiver_pattern_eye_compared_with_its_isolated_pulse() {
     let falling = derive(&driver, corner, Edge::Falling).unwrap();
     let file = parse(include_bytes!("fixtures/tables.ibs")).unwrap();
     let component = &file.components[0];
-    let input = file.models[0].model();
+    let input = file.models[0].model(&file.submodels);
     let receiver = Receiver {
         node: "rx",
         model: &input,
         corner,
-        package: Some(component.package(&component.pins[0], corner).unwrap()),
+        package: Some(
+            file.package(component, &component.pins[0], corner)
+                .unwrap()
+                .values,
+        ),
         vinl: file.models[0].vinl,
         vinh: file.models[0].vinh,
     };
@@ -2436,7 +2451,7 @@ fn clamped_receiver_pattern_eye_compared_with_its_isolated_pulse() {
     let ui_s = steps_per_ui as f64 * STEP;
     let simulate = |bits: &[bool], samples| {
         let mut link = link_net(STEP, samples, 1.5e-9, node("rx"));
-        link.lines[0].z_ohm = 90.;
+        link.lines[0].z_ohm = Some(90.);
         link.drive_pattern_with(
             PatternDriver {
                 node: "tx",

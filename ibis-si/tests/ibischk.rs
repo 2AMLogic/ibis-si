@@ -1,4 +1,4 @@
-//! Differential comparison of the structural reader with the IBIS Open Forum's
+//! Differential comparison of the reader and checker with the IBIS Open Forum's
 //! ibischk, run as an external black-box program. `IBISCHK` names the program;
 //! `docs/ibischk.md` lists the intended disagreements.
 
@@ -13,7 +13,249 @@ use std::{
 };
 
 const LINEAR: &str = include_str!("fixtures/linear.ibs");
+const PACKAGE: &str = include_str!("fixtures/package.ibs");
+const SUBMODEL: &str = include_str!("fixtures/submodel.ibs");
 const DISAGREEMENTS: &str = include_str!("../../docs/ibischk.md");
+
+/// The `[Model Data]` of `package.ibs`: the part a variant of its matrices
+/// replaces wholesale.
+const PKG_DATA: &str = "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n\
+    | A diagonal resistance matrix: a Banded_matrix of bandwidth 0.\n[Resistance Matrix] Banded_matrix\n\
+    [Bandwidth] 0\n[Row] A\n10m\n[Row] B\n15m\n[Row] C\n15m\n[Row] D\n10m\n\
+    | A Full inductance matrix: each row gives the diagonal and the upper half.\n\
+    [Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n\
+    [Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n\
+    | A Sparse capacitance matrix of Maxwell capacitances: one entry per line.\n\
+    [Capacitance Matrix] Sparse_matrix\n[Row] A\nA 2.0p\nB -0.2p\n[Row] B\nB 2.1p\nC -0.2p\n\
+    [Row] C\nC 2.2p\nD -0.2p\n[Row] D\nD 2.3p\n[End Model Data]\n";
+
+/// Single edits of `package.ibs`, which ibischk passes unedited: its
+/// `[Define Package Model]` in the three matrix formats of §7.
+const PACKAGE_VARIANTS: &[(&str, &[(&str, &str)])] = &[
+    ("pkg-oem-missing", &[("[OEM] Acme Package Co.\n", "")]),
+    ("pkg-pins-zero", &[("[Number Of Pins] 4", "[Number Of Pins] 0")]),
+    ("pkg-pins-rows", &[("[Number Of Pins] 4\n", "[Number Of Pins] 4\nextra\n")]),
+    ("pkg-pin-count", &[("[Number Of Pins] 4", "[Number Of Pins] 3")]),
+    (
+        "pkg-pin-repeated",
+        &[("[Pin Numbers]\nA\nB\nC\n", "[Pin Numbers]\nA\nB\nA\n")],
+    ),
+    ("pkg-end-missing", &[("[End Package Model]\n", "")]),
+    ("pkg-end-argument", &[("[End Package Model]\n", "[End Package Model] stuff\n")]),
+    (
+        "pkg-inductance-missing",
+        &[(
+            "[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n\
+              [Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n",
+            "",
+        )],
+    ),
+    (
+        "pkg-format-unknown",
+        &[("[Inductance Matrix] Full_matrix", "[Inductance Matrix] Diagonal_matrix")],
+    ),
+    ("pkg-format-missing", &[("[Inductance Matrix] Full_matrix", "[Inductance Matrix]")]),
+    (
+        "pkg-format-case",
+        &[("[Resistance Matrix] Banded_matrix", "[Resistance Matrix] banded_matrix")],
+    ),
+    ("pkg-bandwidth-missing", &[("[Bandwidth] 0\n", "")]),
+    ("pkg-bandwidth-negative", &[("[Bandwidth] 0", "[Bandwidth] -1")]),
+    (
+        "pkg-bandwidth-on-full",
+        &[(
+            "[Inductance Matrix] Full_matrix\n",
+            "[Inductance Matrix] Full_matrix\n[Bandwidth] 1\n",
+        )],
+    ),
+    (
+        "pkg-data-before-row",
+        &[("[Resistance Matrix] Banded_matrix\n", "[Resistance Matrix] Banded_matrix\n5m\n")],
+    ),
+    ("pkg-row-unknown-pin", &[("[Row] A\n10m\n", "[Row] Q\n10m\n")]),
+    (
+        "pkg-row-out-of-order",
+        &[("[Row] A\n10m\n[Row] B\n15m\n", "[Row] B\n10m\n[Row] A\n15m\n")],
+    ),
+    ("pkg-row-missing", &[("[Row] D\n10m\n", "")]),
+    ("pkg-row-repeated", &[("[Row] A\n10m\n", "[Row] A\n10m\n[Row] A\n10m\n")]),
+    ("pkg-banded-row-count", &[("[Row] A\n10m\n", "[Row] A\n10m 1m\n")]),
+    ("pkg-diagonal-negative", &[("[Row] A\n10m\n", "[Row] A\n-10m\n")]),
+    (
+        "pkg-full-row-count",
+        &[("[Row] A\n1.0n 0.2n 0.1n 0.05n\n", "[Row] A\n1.0n 0.2n\n")],
+    ),
+    ("pkg-sparse-two-per-line", &[("A 2.0p\nB -0.2p\n", "A 2.0p B -0.2p\n")]),
+    ("pkg-sparse-unknown-pin", &[("B -0.2p\n", "Q -0.2p\n")]),
+    (
+        "pkg-sparse-diagonal-missing",
+        &[("[Row] A\nA 2.0p\nB -0.2p\n", "[Row] A\nB -0.2p\n")],
+    ),
+    (
+        "pkg-sparse-below-diagonal",
+        &[("[Row] B\nB 2.1p\nC -0.2p\n", "[Row] B\nA -0.2p\nB 2.1p\n")],
+    ),
+    (
+        "pkg-matrix-duplicate",
+        &[(
+            "[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n",
+            "[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n[Inductance Matrix] Full_matrix\n[Row] A\n1n\n",
+        )],
+    ),
+    (
+        "pkg-model-data-twice",
+        &[("[End Model Data]\n", "[End Model Data]\n[Model Data]\n[End Model Data]\n")],
+    ),
+    ("pkg-end-model-data-missing", &[("[End Model Data]\n", "")]),
+    (
+        "pkg-row-outside",
+        &[("[End Package Model]\n", "[End Package Model]\n[Row] A\n1n\n")],
+    ),
+    (
+        "pkg-keyword-unknown",
+        &[("[Model Data]\n", "[Vendor Thing] x\n[Model Data]\n")],
+    ),
+    ("pkg-model-undefined", &[("[Package Model] example_pkg", "[Package Model] other_pkg")]),
+    (
+        "pkg-sections",
+        &[(
+            PKG_DATA,
+            "[Number Of Sections] 2\n[Pin Numbers]\nA Len=0 L=1n/\nB Len=0 L=1n/\nC Len=0 L=1n/\n\
+             D Len=0 L=1n/\n",
+        )],
+    ),
+];
+
+/// Edits of `submodel.ibs` that ibischk fails, each breaking a rule of §6.1
+/// or §6.2 on `[Add Submodel]`, `[Submodel]`, `[Submodel Spec]` or a pulse
+/// table.
+const SUBMODEL_VARIANTS: &[(&str, &[(&str, &str)])] = &[
+    // §6.1: the mode cannot conflict with the top-level model type, and
+    // is not defined for a Series model.
+    (
+        "mode-conflict",
+        &[
+            ("Model_type I/O\n", "Model_type Output\n"),
+            ("Dyn_clamp             All", "Dyn_clamp             Non-Driving"),
+        ],
+    ),
+    (
+        "driving-input",
+        &[
+            ("Model_type I/O\n", "Model_type Input\n"),
+            ("Dyn_clamp             All", "Dyn_clamp             Driving"),
+        ],
+    ),
+    ("series", &[("Model_type I/O\n", "Model_type Series\n")]),
+    ("mode-unknown", &[("Dyn_clamp             All", "Dyn_clamp             Sometimes")]),
+    (
+        "add-three-items",
+        &[(
+            "Dyn_clamp             All       | the dynamic clamp, in every state\n",
+            "Dyn_clamp All extra\n",
+        )],
+    ),
+    (
+        "add-twice",
+        &[
+            ("[Submodel] Dyn_clamp\n", "[Add Submodel]\nDyn_clamp All\n[Submodel] Dyn_clamp\n"),
+        ],
+    ),
+    // §6.2: each name needs a [Submodel], once, with a listed type.
+    ("missing", &[("[Submodel] Dyn_clamp\n", "[Submodel] Dyn_clamp2\n")]),
+    (
+        "duplicate",
+        &[("[End]\n", "[Submodel] Dyn_clamp\nSubmodel_type Dynamic_clamp\n[End]\n")],
+    ),
+    ("type-unknown", &[("Submodel_type Dynamic_clamp\n", "Submodel_type Dynamic\n")]),
+    ("type-missing", &[("Submodel_type Dynamic_clamp\n", "")]),
+    ("c-comp-in-submodel", &[("Submodel_type Dynamic_clamp\n", "Submodel_type Dynamic_clamp\nC_comp 1p NA NA\n")]),
+    ("voltage-range-in-submodel", &[(
+        "Submodel_type Dynamic_clamp\n",
+        "Submodel_type Dynamic_clamp\n[Voltage Range] 3.3 NA NA\n",
+    )]),
+    // §6.2: the [Submodel Spec] and the pulse tables.
+    ("spec-three-columns", &[(
+        "V_trigger_f               1.4        1.2        1.6",
+        "V_trigger_f               1.4        1.2",
+    )]),
+    ("spec-off-delay", &[(
+        "V_trigger_r               3.6        2.9        4.3  | Rising edge trigger\n",
+        "V_trigger_r               3.6        2.9        4.3  | Rising edge trigger\nOff_delay                 5n         4n         6n\n",
+    )]),
+    ("spec-equals", &[("V_trigger_f               1.4", "V_trigger_f = 1.4")]),
+    ("pulse-without-trigger", &[("V_trigger_f               1.4        1.2        1.6  | Falling edge trigger\n", "")]),
+    ("pulse-first-last", &[(
+        "   11e-9             0            0             0\n[GND Clamp]",
+        "   11e-9           0.5          0.5           0.5\n[GND Clamp]",
+    )]),
+    ("pulse-time-decreases", &[(
+        "    2e-9           0.9          0.8           1.0\n   10e-9",
+        "    2e-9           0.9          0.8           1.0\n    1e-9",
+    )]),
+    ("pulse-twice", &[(
+        "[GND Clamp]                                          | Table to be offset\n",
+        "[GND Pulse Table]\n0 0 0 0\n1n 0 0 0\n[GND Clamp]                                          | Table to be offset\n",
+    )]),
+    ("clamp-twice", &[(
+        "[POWER Pulse Table]                                 | POWER Clamp offset table\n",
+        "[GND Clamp]\n-3.3 -165m NA NA\n0 0 NA NA\n[POWER Pulse Table]                                 | POWER Clamp offset table\n",
+    )]),
+    ("spec-twice", &[(
+        "[GND Pulse Table]",
+        "[Submodel Spec]\nV_trigger_r 3.6 2.9 4.3\n[GND Pulse Table]",
+    )]),
+    ("spec-in-model", &[(
+        "[Voltage Range] 3.3 NA NA\n",
+        "[Voltage Range] 3.3 NA NA\n[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\n",
+    )]),
+    // §6.2: the endpoints of a submodel's clamp and pulse tables.
+    ("pulse-endpoints-na", &[
+        ("[GND Pulse Table]                                    | GND Clamp offset table\n|    Time          V(typ)       V(min)        V(max)\n       0             0            0             0\n",
+         "[GND Pulse Table]                                    | GND Clamp offset table\n|    Time          V(typ)       V(min)        V(max)\n       0             0           NA             0\n"),
+    ]),
+    ("pulse-typ-all-na", &[(
+        "       0             0            0             0\n    1e-9             0            0             0\n    2e-9           0.9          0.8           1.0\n   10e-9           0.9          0.8           1.0\n   11e-9             0            0             0\n[GND Clamp]",
+        "       0            NA            0             0\n    1e-9            NA            0             0\n    2e-9            NA          0.8           1.0\n   10e-9            NA          0.8           1.0\n   11e-9            NA            0             0\n[GND Clamp]",
+    )]),
+    ("clamp-endpoint-na", &[(
+        "     5.0      0.000e+00     0.000e+00     0.000e+00\n",
+        "     5.0      0.000e+00            NA     0.000e+00\n",
+    )]),
+    // §6.2: the structure of a bus hold and a fall back.
+    ("bus-hold-no-ramp", &[(
+        "[Ramp]\n|                       typ             min             max\ndV/dt_r                 2.0/0.50n       2.0/0.75n       2.0/0.35n\ndV/dt_f                 2.0/0.50n       2.0/0.75n       2.0/0.35n\nR_load = 500\n",
+        "",
+    )]),
+    ("bus-hold-no-trigger", &[(
+        "V_trigger_r               3.1        2.6        4.6  | Rising edge trigger\n",
+        "",
+    )]),
+    ("bus-hold-two-sided-off-delay", &[(
+        "V_trigger_r               3.1        2.6        4.6  | Rising edge trigger\n",
+        "V_trigger_r               3.1        2.6        4.6  | Rising edge trigger\nOff_delay                 5n         4n         6n\n",
+    )]),
+    ("fall-back-two-sided", &[(
+        "Submodel_type Fall_back\n",
+        "Submodel_type Fall_back\n[Pullup]\n-5V 100uA 80uA 120uA\n0V 0 0 0\n5V -100uA -80uA -120uA\n",
+    )]),
+    ("bus-hold-duplicate-pullup", &[(
+        "10v     -120uA     -90uA     -150uA\n",
+        "10v     -120uA     -90uA     -150uA\n[Pullup]\n-5V 100uA 80uA 120uA\n0V 0 0 0\n5V -100uA -80uA -120uA\n",
+    )]),
+    ("bus-hold-duplicate-ramp", &[(
+        "R_load = 500\n|",
+        "R_load = 500\n[Ramp]\ndV/dt_r 2/1n NA NA\ndV/dt_f 2/1n NA NA\nR_load = 500\n|",
+    )]),
+    ("fall-back-duplicate-pulldown", &[(
+        "5V       100uA      80uA      120uA\n[Ramp]",
+        "5V       100uA      80uA      120uA\n[Pulldown]\n-5V -100uA -80uA -120uA\n0V 0 0 0\n5V 100uA 80uA 120uA\n[Ramp]",
+    )]),
+    ("fall-back-duplicate-ramp", &[(
+        "R_load = 500\n[End]",
+        "R_load = 500\n[Ramp]\ndV/dt_r 2/1n NA NA\ndV/dt_f 2/1n NA NA\nR_load = 500\n[End]",
+    )]),
+];
 
 /// Single edits of `linear.ibs`, which ibischk passes unedited.
 const VARIANTS: &[(&str, &[(&str, &str)])] = &[
@@ -770,6 +1012,33 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "file-rev-missing",
+        &[("[File Rev] 1.0\n", "")],
+    ),
+    (
+        "package-missing",
+        &[("[Package]\nR_pkg 1m NA NA\nL_pkg 1n NA NA\nC_pkg 1p NA NA\n", "")],
+    ),
+    (
+        "pin-model-case",
+        &[("A OUT Linear", "A OUT linear")],
+    ),
+    (
+        "pin-model-reserved",
+        &[("A OUT Linear\n", "A OUT Linear\nB VDD power\nC NC NC\nD GND Gnd\nE CC CIRCUITCALL\n")],
+    ),
+    (
+        "c-comp-one-split",
+        &[("C_comp 1p NA NA", "C_comp_pullup 1p NA NA")],
+    ),
+    (
+        "ramp-missing-input",
+        &[
+            ("Model_type I/O", "Model_type Input"),
+            ("[Ramp]\n| variable  typ    min  max\ndV/dt_r     2.0/1n  NA   NA\ndV/dt_f     2.0/1n  NA   NA\nR_load = 50\n", ""),
+        ],
+    ),
+    (
         "ramp-argument",
         &[("[Ramp]\n", "[Ramp] stuff\n")],
     ),
@@ -847,6 +1116,54 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The `[Pin]` rows of the `[Diff Pin]` variants, in place of the one of
+/// `linear.ibs`.
+const DIFF_PINS: &str = "A OUT Linear\nZ OUTN Linear\nC CLK Linear\n";
+const DIFF_FOUR: &str = "[Diff Pin] inv_pin vdiff tdelay_typ\n";
+const DIFF_SIX: &str = "[Diff Pin] inv_pin vdiff tdelay_typ tdelay_min tdelay_max\n";
+
+/// Name, header line and rows of each `[Diff Pin]` variant.
+const DIFF_VARIANTS: &[(&str, &str, &str)] = &[
+    ("diff-four-na", DIFF_FOUR, "A Z NA NA\n"),
+    ("diff-six-signed", DIFF_SIX, "A Z -150mV -1ns 0ns -2ns\n"),
+    ("diff-six-header-four-row", DIFF_SIX, "A Z 150mV 1ns\n"),
+    ("diff-four-header-six-row", DIFF_FOUR, "A Z 0V 1ns NA NA\n"),
+    (
+        "diff-header-min-only",
+        "[Diff Pin] inv_pin vdiff tdelay_typ tdelay_min\n",
+        "A Z 0V 1ns\n",
+    ),
+    (
+        "diff-header-name",
+        "[Diff Pin] inv vdiff tdelay_typ\n",
+        "A Z 0V 1ns\n",
+    ),
+    (
+        "diff-header-case",
+        "[Diff Pin] Inv_Pin Vdiff Tdelay_typ\n",
+        "A Z 0V 1ns\n",
+    ),
+    ("diff-empty", DIFF_FOUR, ""),
+    ("diff-row-three", DIFF_FOUR, "A Z 0V\n"),
+    ("diff-row-five", DIFF_SIX, "A Z 0V 1ns NA\n"),
+    ("diff-number-bad", DIFF_FOUR, "A Z abc 1ns\n"),
+    ("diff-number-nine", DIFF_FOUR, "A Z 0.150000V 1ns\n"),
+    ("diff-number-ten", DIFF_FOUR, "A Z 0.1500000V 1ns\n"),
+    ("diff-missing-mate", DIFF_FOUR, "A Q 0V 1ns\n"),
+    ("diff-unknown-pin", DIFF_FOUR, "Q Z 0V 1ns\n"),
+    ("diff-pin-case", DIFF_FOUR, "a Z 0V 1ns\n"),
+    ("diff-self", DIFF_FOUR, "A A 0V 1ns\n"),
+    ("diff-reuse-pin", DIFF_FOUR, "A Z 0V 1ns\nA C 0V 1ns\n"),
+    ("diff-reuse-inv-pin", DIFF_FOUR, "A Z 0V 1ns\nC Z 0V 1ns\n"),
+    ("diff-reversed", DIFF_FOUR, "A Z 0V 1ns\nZ A 0V 1ns\n"),
+    ("diff-repeated", DIFF_FOUR, "A Z 0V 1ns\nA Z 0V 1ns\n"),
+    (
+        "diff-twice",
+        DIFF_FOUR,
+        "A Z 0V 1ns\n[Diff Pin] inv_pin vdiff tdelay_typ\nA Z 0V 1ns\n",
+    ),
+];
+
 /// What a tool says about one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Outcome {
@@ -882,8 +1199,53 @@ struct Case {
     bytes: Vec<u8>,
 }
 
-/// The fixtures, then one file per variant under the name `linear.ibs`, so
-/// that `[File Name]` stays true.
+/// Each variant's name and text, as `base` with `edits` applied.
+fn edited(base: &str, name: &str, edits: &[(&str, &str)]) -> (String, String) {
+    let mut text = base.to_owned();
+    for (from, to) in edits {
+        assert!(
+            text.contains(from),
+            "{name}: {from:?} is not in the base file"
+        );
+        text = text.replace(from, to);
+    }
+    (name.to_owned(), text)
+}
+
+/// The `linear.ibs` variants: the tables, then the `[Diff Pin]` cases.
+fn linear_variants() -> Vec<(String, String)> {
+    let mut variants: Vec<_> = VARIANTS
+        .iter()
+        .map(|(name, edits)| edited(LINEAR, name, edits))
+        .collect();
+    for (name, header, rows) in DIFF_VARIANTS {
+        let pins = format!("{DIFF_PINS}{header}{rows}");
+        variants.push(edited(LINEAR, name, &[("A OUT Linear\n", &pins)]));
+    }
+    for model in ["POWER", "GND", "NC", "CIRCUITCALL"] {
+        let pins = format!("A OUT Linear\nZ X {model}\n{DIFF_FOUR}A Z 0V 1ns\n");
+        let name = format!("diff-reserved-{}", model.to_ascii_lowercase());
+        variants.push(edited(LINEAR, &name, &[("A OUT Linear\n", &pins)]));
+    }
+    let before = format!("{DIFF_FOUR}A Z 0V 1ns\n[Pin]");
+    variants.push(edited(
+        LINEAR,
+        "diff-before-pin",
+        &[("A OUT Linear\n", DIFF_PINS), ("[Pin]", &before)],
+    ));
+    variants
+}
+
+/// The `package.ibs` variants: its `[Define Package Model]` edited.
+fn package_variants() -> Vec<(String, String)> {
+    PACKAGE_VARIANTS
+        .iter()
+        .map(|(name, edits)| edited(PACKAGE, name, edits))
+        .collect()
+}
+
+/// The fixtures, then one file per variant under its base's name, so that
+/// `[File Name]` stays true: `linear:<variant>` and `package:<variant>`.
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     let mut paths: Vec<_> =
@@ -903,21 +1265,22 @@ fn cases() -> Vec<Case> {
         });
     }
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ibischk");
-    for (name, edits) in VARIANTS {
-        let mut text = LINEAR.to_owned();
-        for (from, to) in *edits {
-            assert!(text.contains(from), "{name}: {from:?} is not in linear.ibs");
-            text = text.replace(from, to);
+    for (stem, variants) in [
+        ("linear", linear_variants()),
+        ("package", package_variants()),
+    ] {
+        for (name, text) in variants {
+            assert_ne!(text, LINEAR, "{name}: no edit applied");
+            assert_ne!(text, PACKAGE, "{name}: no edit applied");
+            fs::create_dir_all(root.join(&name)).unwrap();
+            let path = root.join(&name).join(format!("{stem}.ibs"));
+            fs::write(&path, &text).unwrap();
+            cases.push(Case {
+                name: format!("{stem}:{name}"),
+                path,
+                bytes: text.into_bytes(),
+            });
         }
-        assert_ne!(text, LINEAR, "{name}: no edit applied");
-        fs::create_dir_all(root.join(name)).unwrap();
-        let path = root.join(name).join("linear.ibs");
-        fs::write(&path, &text).unwrap();
-        cases.push(Case {
-            name: format!("linear:{name}"),
-            path,
-            bytes: text.into_bytes(),
-        });
     }
     // The 94 rows after the last [Pullup] row make 101.
     let extra: String = (8..102).map(|v| format!("{v} 0 NA NA\n")).collect();
@@ -933,26 +1296,54 @@ fn cases() -> Vec<Case> {
         path,
         bytes: text.into_bytes(),
     });
+    for (name, edits) in SUBMODEL_VARIANTS {
+        let mut text = SUBMODEL.to_owned();
+        for (from, to) in edits.iter() {
+            assert!(
+                text.contains(from),
+                "{name}: {from:?} is not in submodel.ibs"
+            );
+            text = text.replace(from, to);
+        }
+        assert_ne!(text, SUBMODEL, "{name}: no edit applied");
+        fs::create_dir_all(root.join(name)).unwrap();
+        let path = root.join(name).join("submodel.ibs");
+        fs::write(&path, &text).unwrap();
+        cases.push(Case {
+            name: format!("submodel:{name}"),
+            path,
+            bytes: text.into_bytes(),
+        });
+    }
     let names: BTreeSet<_> = cases.iter().map(|case| &case.name).collect();
     assert_eq!(names.len(), cases.len(), "two cases share a name");
     cases
 }
 
-fn reader(bytes: &[u8]) -> Outcome {
-    match parse(bytes) {
-        Ok(_) => Outcome {
-            accepted: true,
-            line: None,
-        },
-        Err(error) => Outcome {
-            accepted: false,
-            line: error
+/// The verdict of `inspect`: the reader's first error, or else the first
+/// line among its violations and the checker's findings. A reader error wins
+/// because it stops the file from being read at all.
+fn ours(bytes: &[u8]) -> Outcome {
+    let (error, file) = match parse(bytes) {
+        Ok(file) => (None, file),
+        Err(error) => {
+            let line = error
                 .partial
                 .diagnostics
                 .iter()
                 .find(|d| d.severity == Severity::Error)
-                .map(|d| d.line),
-        },
+                .map(|d| d.line);
+            (line, *error.partial)
+        }
+    };
+    let line = error.or_else(|| {
+        let violation = file.violations.first().map(|v| v.line);
+        let finding = file.check().findings.items.first().map(|f| f.line);
+        violation.into_iter().chain(finding).min()
+    });
+    Outcome {
+        accepted: line.is_none(),
+        line,
     }
 }
 
@@ -1024,11 +1415,11 @@ fn listed() -> Vec<(String, String, String, String)> {
 }
 
 #[test]
-fn reader_agrees_with_ibischk_except_as_listed() {
+fn inspect_agrees_with_ibischk_except_as_listed() {
     let Some(program) = std::env::var_os("IBISCHK") else {
         writeln!(
             io::stderr().lock(),
-            "SKIP reader_agrees_with_ibischk_except_as_listed (IBISCHK unset; set it to the ibischk program, see docs/ibischk.md)"
+            "SKIP inspect_agrees_with_ibischk_except_as_listed (IBISCHK unset; set it to the ibischk program, see docs/ibischk.md)"
         )
         .unwrap();
         return;
@@ -1043,7 +1434,7 @@ fn reader_agrees_with_ibischk_except_as_listed() {
     for case in &cases {
         let (version, reference) = ibischk(&program, &case.path);
         banner = version;
-        let ours = reader(&case.bytes);
+        let ours = ours(&case.bytes);
         if ours.agrees_with(reference) {
             if ours.accepted {
                 both_accept += 1;

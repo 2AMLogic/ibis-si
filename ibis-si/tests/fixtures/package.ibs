@@ -1,0 +1,108 @@
+| Synthetic package model, its three matrices in three formats, written
+| from IBIS 7.2 section 7. The buffer is that of linear.ibs.
+[IBIS Ver] 7.2
+[File Name] package.ibs
+[File Rev] 1.0
+[Component] Driver
+[Manufacturer] Example Lab
+[Package]
+R_pkg 1m NA NA
+L_pkg 1n NA NA
+C_pkg 1p NA NA
+[Package Model] example_pkg
+[Pin] signal_name model_name
+A OUT Linear
+B OUT Linear
+C OUT Linear
+D OUT Linear
+[Model] Linear
+Model_type I/O
+Vinh = 2.0
+Vinl = 0.8
+Vmeas = 1.5
+Rref = 1MOhm
+Vref = 0
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[Pullup]
+| V    typ   min  max
+-3.6  90m   NA   NA
+-1.8  45m   NA   NA
+0     0     NA   NA
+1     -25m  NA   NA
+2     -50m  NA   NA
+3.6   -90m  NA   NA
+7.2   -180m NA   NA
+[Pulldown]
+| V    typ    min  max
+-3.6  -144m  NA   NA
+-1.8  -72m   NA   NA
+0     0      NA   NA
+1     40m    NA   NA
+2     80m    NA   NA
+3.6   144m   NA   NA
+7.2   288m   NA   NA
+[POWER Clamp]
+| V    typ   min  max
+-3.6  360m  NA   NA
+-1.8  180m  NA   NA
+0     0     NA   NA
+[GND Clamp]
+| V    typ   min  max
+-3.6  0     NA   NA
+0     0     NA   NA
+1     100m  NA   NA
+3.6   360m  NA   NA
+[Ramp]
+| variable  typ    min  max
+dV/dt_r     2.0/1n  NA   NA
+dV/dt_f     2.0/1n  NA   NA
+R_load = 50
+[Define Package Model] example_pkg
+[Manufacturer] Example Lab
+[OEM] Acme Package Co.
+[Description] 4-pin synthetic package in three matrix formats
+[Number Of Pins] 4
+[Pin Numbers]
+A
+B
+C
+D
+[Model Data]
+| A diagonal resistance matrix: a Banded_matrix of bandwidth 0.
+[Resistance Matrix] Banded_matrix
+[Bandwidth] 0
+[Row] A
+10m
+[Row] B
+15m
+[Row] C
+15m
+[Row] D
+10m
+| A Full inductance matrix: each row gives the diagonal and the upper half.
+[Inductance Matrix] Full_matrix
+[Row] A
+1.0n 0.2n 0.1n 0.05n
+[Row] B
+1.1n 0.2n 0.1n
+[Row] C
+1.2n 0.2n
+[Row] D
+1.3n
+| A Sparse capacitance matrix of Maxwell capacitances: one entry per line.
+[Capacitance Matrix] Sparse_matrix
+[Row] A
+A 2.0p
+B -0.2p
+[Row] B
+B 2.1p
+C -0.2p
+[Row] C
+C 2.2p
+D -0.2p
+[Row] D
+D 2.3p
+[End Model Data]
+[End Package Model]
+[End]

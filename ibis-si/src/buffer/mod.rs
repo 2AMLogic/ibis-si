@@ -272,18 +272,24 @@
 //! its non-driving state, as a [`crate::link::Receiver`], reads only its
 //! clamp tables and die capacitance: the output tables are not needed, and
 //! as the clamps hold their end current, its node has a solution wherever
-//! its voltage goes.
+//! its voltage goes. The clamp tables of a `Dynamic_clamp` submodel (IBIS
+//! 7.2 §6.2) are read there too, with the pulse table that shifts them;
+//! the model's `[Add Submodel]` rows are no part of the derivation above,
+//! since §6.1 takes the V-T data with every submodel removed, and
+//! [`crate::link`] refuses the submodels that would apply to a driver.
 
 mod derive;
 mod drive;
 mod junction;
+mod pulse;
 mod ramp;
 
 pub(crate) use junction::scan;
+use pulse::Pulse;
 
 use crate::check::curve::Curve;
 use crate::check::{DrivenState, Edge, TableKind};
-use crate::model::{Corner, Model};
+use crate::model::{Corner, IvPoint, Model, SubmodelType};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -342,6 +348,9 @@ pub enum Missing {
     Waveform,
     /// `C_comp` and every `C_comp_*` split is absent, or `NA` in the corner.
     Capacitance,
+    /// The corner's voltage column of a submodel's `[GND Pulse Table]` or
+    /// `[POWER Pulse Table]`, or its trigger voltage, is entirely `NA`.
+    Pulse(TableKind),
     /// The corner's column of a `[Ramp]` rate.
     Ramp(RampField),
 }
@@ -375,6 +384,10 @@ impl fmt::Display for Missing {
             Self::Reference(kind) => write!(f, "the corner's reference of {kind:?}"),
             Self::Waveform => f.write_str("the corner's column of a waveform"),
             Self::Capacitance => f.write_str("the die capacitance"),
+            Self::Pulse(kind) => write!(
+                f,
+                "the corner's column of a {kind:?} pulse table, or its trigger"
+            ),
             Self::Ramp(field) => write!(f, "the corner's {field} of the ramp"),
         }
     }
@@ -409,6 +422,12 @@ pub enum Error {
     /// The table has fewer than two distinct usable voltages, or different
     /// currents at one voltage.
     InvalidTable(TableKind),
+    /// A submodel's `[GND Pulse Table]` or `[POWER Pulse Table]` has fewer
+    /// than two points with finite, increasing times in the corner.
+    InvalidPulse(TableKind),
+    /// A submodel applies to the driving buffer and is not simulated: its
+    /// name.
+    Submodel(String),
     /// `C_comp` is negative.
     InvalidCapacitance,
     /// The waveform's fixture has a non-positive `R_fixture` or a value
@@ -464,6 +483,13 @@ impl fmt::Display for Error {
             Self::InvalidTable(kind) => {
                 write!(f, "the {kind:?} table has fewer than two usable points")
             }
+            Self::InvalidPulse(kind) => {
+                write!(f, "the {kind:?} pulse table has fewer than two usable points")
+            }
+            Self::Submodel(name) => write!(
+                f,
+                "the submodel {name} applies to this driving buffer and is not simulated"
+            ),
             Self::InvalidCapacitance => f.write_str("C_comp is negative"),
             Self::InvalidFixture(i) => write!(f, "the fixture of waveform {i} is invalid"),
             Self::UnsupportedFixture(i) => {
@@ -563,7 +589,7 @@ impl Coefficients {
             let last = times.len() - 1;
             return (self.pullup[last], self.pulldown[last]);
         }
-        let fraction = time_fraction(time, times[i - 1], times[i]);
+        let fraction = interval_fraction(time, times[i - 1], times[i]);
         (
             self.pullup[i - 1] + (self.pullup[i] - self.pullup[i - 1]) * fraction,
             self.pulldown[i - 1] + (self.pulldown[i] - self.pulldown[i - 1]) * fraction,
@@ -571,13 +597,13 @@ impl Coefficients {
     }
 }
 
-/// Position of a time within a finite, increasing pair of endpoints.
-pub(crate) fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
+/// Fractional position of a value between two distinct finite endpoints.
+pub(crate) fn interval_fraction(value: f64, start: f64, end: f64) -> f64 {
     let width = end - start;
     if width.is_finite() {
-        (time - start) / width
+        (value - start) / width
     } else {
-        (time * 0.5 - start * 0.5) / (end * 0.5 - start * 0.5)
+        (value * 0.5 - start * 0.5) / (end * 0.5 - start * 0.5)
     }
 }
 
@@ -632,6 +658,9 @@ pub(crate) struct Tables {
     pullup: Option<Curve>,
     pulldown: Option<Curve>,
     clamps: Vec<Curve>,
+    /// The dynamic clamps its `[Submodel]`s add in the non-driving state,
+    /// each at the offset in force this interval.
+    pulses: Vec<Pulse>,
     pub(crate) c_comp: f64,
 }
 
@@ -674,6 +703,7 @@ impl Tables {
             pullup,
             pulldown,
             clamps,
+            pulses: Vec::new(),
             c_comp: die_capacitance(model, corner)?,
         })
     }
@@ -685,16 +715,28 @@ impl Tables {
     /// The clamp tables and die capacitance of a buffer in its non-driving
     /// state, in one corner: an input model, or an I/O or three-state buffer
     /// that is off. Its output tables, if any, are not read. The range is
-    /// unbounded, and outside the clamps they hold their end current.
+    /// unbounded, and outside the clamps they hold their end current. The
+    /// `Dynamic_clamp` submodels the model uses in this state (§6.1) add
+    /// their clamps, shifted by their pulse tables once triggered; the
+    /// others are for [`crate::link`] to refuse.
     pub(crate) fn clamps(model: &Model, corner: Corner) -> Result<Self, Error> {
         let mut clamps = Vec::new();
         for kind in [TableKind::GndClamp, TableKind::PowerClamp] {
             clamps.extend(table_curve(model, kind, corner)?);
         }
+        let pulses = model
+            .submodels(false)
+            .filter(|added| added.submodel.kind == SubmodelType::DynamicClamp)
+            .map(|added| Pulse::new(model, &added.submodel, corner))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         Ok(Self {
             pullup: None,
             pulldown: None,
             clamps,
+            pulses,
             c_comp: die_capacitance(model, corner)?,
         })
     }
@@ -718,6 +760,7 @@ impl Tables {
             .outputs()
             .chain(self.clamps.iter())
             .flat_map(|c| c.points().iter().map(|p| p.0))
+            .chain(self.pulses.iter().flat_map(Pulse::points))
             .filter(|v| *v > low && *v < high)
             .collect();
         grid.sort_by(f64::total_cmp);
@@ -742,6 +785,9 @@ impl Tables {
         for c in &self.clamps {
             clamps += c.at(v).map_err(|_| Outside::NonFinite)?;
         }
+        for pulse in &self.pulses {
+            clamps += pulse.at(v).map_err(|_| Outside::NonFinite)?;
+        }
         if !clamps.is_finite() {
             return Err(Outside::NonFinite);
         }
@@ -751,6 +797,48 @@ impl Tables {
             clamps,
         })
     }
+
+    /// Bring the dynamic clamps into the interval whose midpoint is `time_s`,
+    /// from the triggers recorded so far. True if an offset moved, so the
+    /// grid of table points no longer matches the tables.
+    pub(crate) fn retime(&mut self, time_s: f64) -> bool {
+        let mut moved = false;
+        for pulse in &mut self.pulses {
+            moved |= pulse.retime(time_s);
+        }
+        moved
+    }
+
+    /// The first trigger reached along the trial voltage segment, as a
+    /// fraction of that segment. Probing it does not start any pulse.
+    pub(crate) fn next_crossing(&self, before: f64, after: f64) -> Option<f64> {
+        self.pulses
+            .iter()
+            .filter_map(|p| p.crossing(before, after))
+            .min_by(f64::total_cmp)
+    }
+
+    /// Fire all triggers reached at this fraction of the trial segment.
+    /// Return whether the grid needs rebuilding for the midpoint solve.
+    pub(crate) fn fire_at(
+        &mut self,
+        before: f64,
+        after: f64,
+        fraction: f64,
+        crossing_s: f64,
+        time_s: f64,
+    ) -> bool {
+        // Symmetric dies can return slightly different voltages from the
+        // coupled linear solve. Group coincident crossings to its roundoff.
+        let through = fraction * (1.0 + 16.0 * f64::EPSILON);
+        let mut moved = false;
+        for pulse in &mut self.pulses {
+            if pulse.crossing(before, after).is_some_and(|f| f <= through) {
+                moved |= pulse.fire(crossing_s, time_s);
+            }
+        }
+        moved
+    }
 }
 
 /// One table in the corner, as a pad-voltage curve of its numeric rows.
@@ -758,6 +846,18 @@ fn table_curve(model: &Model, kind: TableKind, corner: Corner) -> Result<Option<
     let Some(table) = kind.table(model) else {
         return Ok(None);
     };
+    curve(model, kind, table, kind.reference(model, corner), corner).map(Some)
+}
+
+/// An I-V table read against `reference` in `corner`, as a pad-voltage
+/// curve of its numeric rows.
+fn curve(
+    model: &Model,
+    kind: TableKind,
+    table: &[IvPoint],
+    reference: Option<f64>,
+    corner: Corner,
+) -> Result<Curve, Error> {
     let mut rows = Vec::with_capacity(table.len());
     for point in table {
         if !point.voltage.is_finite() {
@@ -776,9 +876,7 @@ fn table_curve(model: &Model, kind: TableKind, corner: Corner) -> Result<Option<
     if rows.is_empty() {
         return Err(Error::Missing(Missing::Table(kind)));
     }
-    let reference = kind
-        .reference(model, corner)
-        .ok_or(Error::Missing(Missing::Reference(kind)))?;
+    let reference = reference.ok_or(Error::Missing(Missing::Reference(kind)))?;
     let points = rows
         .into_iter()
         .map(|(voltage, current)| {
@@ -788,9 +886,7 @@ fn table_curve(model: &Model, kind: TableKind, corner: Corner) -> Result<Option<
                 .ok_or(Error::NonFinite)
         })
         .collect::<Result<_, _>>()?;
-    Curve::new(points)
-        .map(Some)
-        .ok_or(Error::InvalidTable(kind))
+    Curve::new(points).ok_or(Error::InvalidTable(kind))
 }
 
 /// `C_comp`, or the sum of the `C_comp_*` splits when it is absent.

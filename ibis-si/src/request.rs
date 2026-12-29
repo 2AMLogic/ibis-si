@@ -918,10 +918,19 @@ impl Buffer<'_> {
                         component.name, pin.name, pin.model
                     )));
                 }
-                let package = component
-                    .package(pin, self.corner)
-                    .map_err(|error| fail(format!("the package of pin {pin:?}: {error}")))?;
-                (Some(package), pin.model)
+                // The report has no place for where package values came from,
+                // or for the coupling a package model's diagonals leave out.
+                if let Some(named) = &component.package_model {
+                    return Err(fail(format!(
+                        "the package of pin {:?}: component {:?} names the package model \
+                         {:?} with [Package Model] on line {}, which is not simulated",
+                        pin.name, component.name, named.value, named.line
+                    )));
+                }
+                let package = file
+                    .package(component, pin, self.corner)
+                    .map_err(|error| fail(format!("the package of pin {:?}: {error}", pin.name)))?;
+                (Some(package.values), pin.model)
             }
             (None, None, Some(model)) => (None, model),
             _ => return Err(fail("name a component and its pin, or a model".to_owned())),
@@ -938,7 +947,8 @@ impl Buffer<'_> {
                 section.name
             )));
         }
-        if let Some(keyword) = section.unread_behaviour {
+        let submodels = (!section.submodels.is_empty()).then_some("Add Submodel");
+        if let Some(keyword) = section.unread_behaviour.or(submodels) {
             return Err(fail(format!(
                 "model {:?} uses [{keyword}], which is not simulated",
                 section.name
@@ -948,6 +958,13 @@ impl Buffer<'_> {
             return Err(fail(format!(
                 "model {:?} is a {model_type} model, which cannot drive; a driver needs \
                  an Output, I/O, 3-state or open-drain, open-sink or open-source model",
+                section.name
+            )));
+        }
+        // The receiver report gives crossings of `vinl` and `vinh`.
+        if let Some(keyword) = section.unread_thresholds.filter(|_| !self.driver) {
+            return Err(fail(format!(
+                "model {:?} states receiver thresholds under [{keyword}], which is not read",
                 section.name
             )));
         }
@@ -965,7 +982,7 @@ impl Buffer<'_> {
             package,
             vinl: section.vinl,
             vinh: section.vinh,
-            tables: section.model(),
+            tables: section.model(&file.submodels),
         })
     }
 

@@ -7,10 +7,18 @@ tables. It checks I-V coverage, voltage ordering and monotonicity, and
 compares V-T waveform endpoints with the DC levels for each fixture.
 `ibis-si inspect` runs it on every `[Model]` of a file.
 
-The library simulates lossless transmission lines with Thévenin
-drivers and lumped R, L and C loads, and `ibis-si simulate` runs one from a
-JSON request. The [link module](ibis-si/src/link/mod.rs)
-includes a runnable JSON example. A report holds up to 1,000,000 voltage
+The Rust library now simulates ideal and lossy transmission lines with
+Thévenin drivers and lumped R, L and C loads, and
+`ibis-si simulate` runs a link from a JSON request. A lossy line is given by
+its per-length R, L, G and C and its length, with an optional skin effect
+and dielectric loss tangent, both causal. The [link module](ibis-si/src/link/mod.rs)
+includes runnable JSON examples. One lossless symmetric coupled pair, with
+its even- and odd-mode impedances and delays and an optional resistor across
+the far conductors, simulates with sources and lumped loads. From Rust, a
+parsed `[Diff Pin]` pair can drive it with complementary IBIS buffers, the
+non-inverting launch skewed by `tdelay`, into a pair of receivers reported as
+`Vp − Vn` and common mode with the crossings of `±vdiff`. A report holds up
+to 1,000,000 voltage
 values across all pins and the dies behind packages. Larger requests
 return an error. From Rust, a buffer's derived coefficients can drive one
 node with a single edge or a pattern of up to 1,000,000 bits at a unit
@@ -24,9 +32,37 @@ For either stimulus, an input model or an I/O buffer in its non-driving
 state can load another node with its clamp tables and die capacitance.
 Drivers and receivers can both use a package with series resistance and
 inductance between pin and die, and capacitance at the pin.
-[`Component::package`](ibis-si/src/parse/mod.rs) reads those values from
-`[Package]` and `[Pin]` for the selected corner. It returns an error if
-the component names a package model that overrides those values.
+[`IbisFile::package`](ibis-si/src/parse/mod.rs) reads those values for the
+selected corner, in the order IBIS 7.2 §7.2 ranks the package
+descriptions: from the diagonals of the matrices of the component's
+`[Package Model]` (§7) for a pin the model lists, else from `[Package]` and
+`[Pin]`. The result says which gave the values, and that the coupling
+between pins, which a package model states off the diagonal, is left out.
+A `[Package Model]` the file does not define, or that describes its stubs in
+sections, is an error with its line; so is a component with `[Pin Mapping]`
+or `[Interconnect Model Group]`.
+
+A `[Submodel]` (IBIS 7.2 §6.2) that a model's `[Add Submodel]` row uses in
+the non-driving state, with mode `Non-Driving` or `All`, is simulated on a
+receiver when it is a `Dynamic_clamp`: its clamp tables add to the model's
+own, and a `[GND Pulse Table]` or `[POWER Pulse Table]` shifts its clamp
+along the voltage axis from the moment the die voltage crosses its
+`V_trigger_f` or `V_trigger_r`, as §6.2 has the offsets added to and
+subtracted from the clamp voltages. One used in the driving state only
+leaves a receiver unchanged. No link silently ignores the rest: a `Bus_hold`
+or `Fall_back` that applies to a receiver, and any submodel that applies to
+a driver, is refused with an error naming the submodel. An applicable
+addition with a missing definition, a missing type, or a `Dynamic_clamp`
+missing all its clamp and pulse tables also gives a named error. The switching
+coefficients of a driver are derived from its V-T data alone, which §6.1
+takes with every submodel removed.
+
+A link can also join its nodes with fitted channels: passive N-port
+admittances `Y(s) = D + s·E + Σ R/(s − p)` of up to 8 ports and 64 poles,
+in the terms of `sparam`'s `RationalAdmittance`, from Rust or the
+`channels` array of the JSON netlist. Passivity is certified over the whole
+frequency axis before the run, and a model that cannot be certified is
+refused. `ibis-si` reads no Touchstone data and fits nothing.
 Each receiver reports the die's overshoot beyond each rail, the largest
 clamp current and the times it crosses `Vinl` and `Vinh`. The report
 counts every crossing and lists the first 4,096 per threshold.
@@ -107,6 +143,20 @@ reproduce the comparison.
 | Isolated-pulse estimate | 2.744553 | 1.480 |
 | Measured minus estimate | −1.101366 | −0.480 |
 
+## Check an eye against a mask
+
+[`eye::mask`](ibis-si/src/eye/mask.rs) checks a waveform, pulse or equalized
+eye against a convex keep-out polygon and optional voltage rails, and reports
+pass or fail, the least signed clearance with its phase and voltage, and at
+most 16 violating phases with the full count. `usb_high_speed` gives the four
+required USB 2.0 high-speed templates, in differential volts at the test
+plane, with the transmit rails of the DC Resistance ECN. `usb_full_speed`
+gives the USB 2.0 full-speed transmit template of USB-IF Compliance Update
+93, for one conductor in volts against ground at the probe point of the
+USB-IF setup. A pass describes the supplied signal against the template's
+geometry; it is not certification, a receiver test, or any of the other
+criteria the USB-IF procedure judges.
+
 ## Inspect an IBIS file
 
 Run `ibis-si inspect <file>` or try the synthetic example from the workspace root.
@@ -116,10 +166,10 @@ cargo run --quiet -- inspect ibis-si/tests/fixtures/board.ibs
 ```
 
 The [reader](ibis-si/src/parse/mod.rs) parses components, package defaults,
-pin overrides, model selectors, model attributes and the `[Pullup]`,
-`[Pulldown]`, `[GND Clamp]`, `[POWER Clamp]`, `[Ramp]`, `[Rising Waveform]`
-and `[Falling Waveform]` tables using
-[IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–6.1. It expects ASCII
+pin overrides, package models, model selectors, model attributes and the
+`[Pullup]`, `[Pulldown]`, `[GND Clamp]`, `[POWER Clamp]`, `[Ramp]`,
+`[Rising Waveform]` and `[Falling Waveform]` tables using
+[IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–7. It expects ASCII
 lines ending in LF or CRLF, starting with `[IBIS Ver]` after any comments
 and ending with `[End]`. The declared version shall be one the
 specification names, 1.0 to 8.0. Names shall fit the length limits of
@@ -131,28 +181,77 @@ I-V table has 2 to 100 rows and a waveform table 2 to 1000, with at most
 100 waveforms of an edge in a model. A waveform gives `R_fixture` and
 `V_fixture` before its first row, and `[Ramp]` gives `dV/dt_r` and
 `dV/dt_f` as `voltage/time`. Each table keyword line and row keeps its line
-number, and an I-V voltage keeps its keyword's own reference. Other
-unsupported sections, `[Submodel]` and the tables after it included, are
-retained as text with a warning. The reader leaves cross-reference and
-electrical checks to later stages.
+number, and an I-V voltage keeps its keyword's own reference. A `[Submodel]`
+(§6.2) is read with its `Submodel_type`, `[Submodel Spec]`, clamp tables and
+the `[GND Pulse Table]` and `[POWER Pulse Table]` that shift them, and the
+`[Add Submodel]` rows of a `[Model]` name one with a mode, `Driving`,
+`Non-Driving` or `All`, that shall not conflict with the `Model_type`. The
+tables a bus hold or a fall back submodel holds are retained as text with a
+warning, as other unsupported sections are.
+
+`inspect` reports under `violations` each item that §§4–6.1 require and the
+file lacks: `[File Name]`, `[File Rev]`, a component's `[Manufacturer]`,
+`[Package]` (`R_pkg`, `L_pkg`, `C_pkg`) and `[Pin]`, a model's `Model_type`,
+`C_comp` (or any one `C_comp_*`) and, unless it is an input, terminator or
+series model, `[Ramp]`; and of §6.2, a submodel's `Submodel_type` and, for a
+`Dynamic_clamp`, one of its clamp or pulse tables; for a `Bus_hold` or
+`Fall_back`, `[Ramp]`, both triggers and an output table, with no second
+table in a `Fall_back` and no `Off_delay` beside two in a `Bus_hold`. It also lists each `[Pin]`
+or `[Model Selector]` entry whose model does not exist, and each
+`[Add Submodel]` row whose submodel does not. `POWER`, `GND`, `NC` and
+`CIRCUITCALL` pins need none. A missing item reports the line of its
+`[Component]`, `[Model]` or `[Submodel]`, or line 1 for the file. A
+`[Component]` or `[Model]` itself is not required.
 
 `inspect` then runs the [checker](ibis-si/src/check/mod.rs) on every
 `[Model]` and reports each finding and skipped check under `check` with the
 line it is about: the row or point a finding names, or else the keyword
 line of its table. A finding on the high, low or off state reports the
 keyword line of the `[Pullup]`, the `[Pulldown]` or the first clamp table.
-A finding fails the file. A skipped check, such as a column that is
+A violation or a finding fails the file. A skipped check, such as a column that is
 entirely `NA`, does not.
 
+A component that names a `[Package Model]` lists it under `package_model`
+with the line of the keyword and the model's name. A warning on that line
+says when no `[Define Package Model]` of the file has the name: the model
+may then sit in an external `.pkg` file, which is not read, and no package
+can be resolved for the component. Under `package_models`, `inspect` lists
+each `[Define Package Model]` (§7) with its manufacturer, OEM and
+description, its pins in `[Pin Numbers]` order, and the matrices of its
+`[Model Data]`: the format each keyword named and its rows in ohms, henries
+and farads, each completed by symmetry, and `coupled`, which says whether
+an entry off the diagonal is nonzero: the link takes the diagonals alone and
+leaves that coupling between pins out. A `Full_matrix` row gives the
+diagonal and the half above it; a `Banded_matrix` row the diagonal and up to
+`[Bandwidth]` entries to its right, which either end at the last pin or
+circle back to the first pins; a `Sparse_matrix` row names the pin of each
+entry. Each `[Row]` names the next pin of `[Pin Numbers]`. A definition that
+lacks a required keyword, or a matrix whose rows do not fit its format or
+its pins, is an error on its line. A model that describes its stubs in
+sections under `[Number Of Sections]` is listed under `sections`, with a
+warning, and has no matrices; no package can be resolved from it. Other
+keywords the reader does not read, `[Merged Pins]` included, are kept as
+text with a warning, as anywhere else in the file.
+
+Each component lists its `[Diff Pin]` pairs (§5) under `diff_pins`: the
+non-inverting `pin`, the `inv_pin`, the threshold magnitude `vdiff` in volts
+and the signed `tdelay_typ`, `tdelay_min` and `tdelay_max` in seconds, the
+launch time of `pin` relative to `inv_pin`. `NA`, or a column the row leaves
+out, gives 0.2 V for `vdiff`, 0 s for the typ and min delays and the typ delay
+for max. A row names two different pins that the component's preceding
+`[Pin]` declares. As rules of this project rather than of the specification,
+neither pin has a reserved model and no pin appears in two rows. A row or
+header that breaks a rule is an error on its line.
+
 The command prints one JSON object. Each list, including nested rows,
-points, diagnostics, findings and skips, has a `total`, a `limit` of 16 and
+points, diagnostics, violations, findings and skips, has a `total`, a `limit` of 16 and
 the first 16 or fewer `items` in file order. The Rust API keeps every
 entry. Diagnostics include the severity, one-based line, keyword and
 message.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | `ok` is true: the reader reports no error and the checker no finding. The file may have warnings and skipped checks. |
+| 0 | `ok` is true: there is no reader error, violation or checker finding. The file may have warnings and skipped checks. |
 | 1 | `ok` is false. The report includes partial results, even if an error falls beyond the preview. |
 | 2 | Command or I/O error, reported on stderr. |
 
@@ -301,7 +400,7 @@ Stdout is one JSON object on one line, here spread out:
 }
 ```
 
-It gives the derivation method of each edge the driver played, the model, corner and package of each buffer, and each receiver's report. Every file is read and checked as `inspect` does before anything runs: a reader error or a checker finding stops the run with its line number, unless the request sets `ignore_findings`. Warnings are left to `inspect`. A model, selector, component or pin name that the file holds twice is refused as ambiguous. A buffer whose electrical behaviour the simulation would leave out is refused: a true differential (`*_diff`) `Model_type`, a model with `[External Model]`, `[Add Submodel]`, `[Driver Schedule]`, `[Rgnd]`, `[Rpower]`, `[Rac]` or `[Cac]`, or a pin of a component with `[Circuit Call]`. `ignore_findings` does not lift these. Every field the request does not name, or writes twice, is refused with its path, so that lossy lines, the statistical eye and equalization can add theirs later without a guess. A request is at most 4 MiB and names at most 64 files and 64 receivers; a pattern has at most 1,000,000 bits and the waveform 1,000,000 voltage values, as the library limits them. A request over a limit fails.
+It gives the derivation method of each edge the driver played, the model, corner and package of each buffer, and each receiver's report. Every file is read and its models checked before anything runs: a reader error stops the run with its line number, and so does a checker finding unless the request sets `ignore_findings`. Warnings and the unmet requirements `inspect` lists as violations are left to `inspect`. A model, selector, component or pin name that the file holds twice is refused as ambiguous. A buffer whose electrical behaviour the simulation would leave out is refused: a true differential (`*_diff`) `Model_type`, a model with `[External Model]`, `[Add Submodel]`, `[Driver Schedule]`, `[Rgnd]`, `[Rpower]`, `[Rac]` or `[Cac]`, or a pin of a component with `[Circuit Call]` or `[Package Model]`. So is a receiver whose model states thresholds under `[Receiver Thresholds]`, or under `[Model Spec]` as a `Vinl` or `Vinh` sub-parameter: these are not read, and the crossings would be of the wrong voltages. `ignore_findings` does not lift these. Every field the request does not name, or writes twice, is refused with its path, so that lossy lines, the statistical eye and equalization can add theirs later without a guess. A request is at most 4 MiB and names at most 64 files and 64 receivers; a pattern has at most 1,000,000 bits and the waveform 1,000,000 voltage values, as the library limits them. A request over a limit fails.
 
 | Exit | Meaning |
 | --- | --- |
@@ -329,7 +428,26 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
-external `ngspice` run. Buffer tests recover closed-form coefficients from
+external `ngspice` run. Coupled-pair tests check each mode's bounce diagram
+and compare all four conductor ends of a mismatched pair with `ngspice`'s
+coupled-line (`CPL`) model. Lossy-line tests check that a line without loss is
+the ideal line, that series resistance and shunt conductance settle by Ohm's
+law and the line equations, including as the start of a driven link, that
+an RC-dominated line follows the diffusion solution and a low-loss line its
+wavefront attenuation, and that a pulse's spectrum matches the line
+equations with skin and dielectric loss. Long or finely stepped dielectric
+lines, which run as sections in series, are compared in time with a numerical
+inversion of the line equations, from before the wavefront on. Both ends of a constant-RLC line
+are compared with `ngspice`'s `LTRA` element for matched and mismatched
+loads. Each fit's error and frequency band are reported. A line must meet
+its fit tolerance, residue limit and a passivity bound on the discrete
+two-port for the requested run. Tests measure the energy returned to the
+source from the pin voltage after a pulse into an open-ended line.
+Channel tests compare real-pole and complex-pair models with closed-form
+step responses, check the energy returned by open, short and mismatched
+terminations, and compare a linear link and a bit pattern through packaged
+buffers with `ngspice`.
+Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
 corners, and compare a load that was not used in the derivation, and a buffer
 driving a mismatched line from its charged DC state, with `ngspice` decks of
@@ -352,9 +470,9 @@ of shifted copies and against exact tail cancellation, the receive filter's
 step response against its closed form and against an `ngspice` deck of its
 equivalent network, and decision feedback against hand-computed cursors;
 the search is compared with an exhaustive loop over the same grid. Reader
-tests use synthetic files, and a differential test runs the
-IBIS Open Forum's `ibischk` on all of them and on small edits of
-`linear.ibs`. It compares the verdict and the line of the first error. Every
+tests use synthetic files, among them a package model in each matrix format
+of §7, and a differential test runs the IBIS Open Forum's `ibischk` on all
+of them and on small edits of `linear.ibs` and `package.ibs`. It compares the verdict and the line of the first error. Every
 disagreement is listed with its specification basis in
 [`docs/ibischk.md`](docs/ibischk.md), and an unlisted one fails the test. No
 oracle source code is shared.

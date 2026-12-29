@@ -315,3 +315,82 @@ Ccomp die 0 2p
     );
     assert!(crossings.times_s[0].rising);
 }
+
+/// Unequal loads and one driven conductor, so both modes are excited and
+/// convert into each other at both ends. ngspice's own coupled-line model,
+/// `CPL`, takes the per-length matrices: for one metre, `L = Z·t` and
+/// `C = t/Z` for each mode, then the mean on the diagonal and half the
+/// difference, even less odd, between the conductors. Here Ze = 75 ohms,
+/// Te = 1.5 ns, Zo = 35 ohms and To = 1 ns.
+#[test]
+fn ngspice_mismatched_coupled_pair() {
+    const VOLTS: f64 = 1e-4;
+    const SECONDS: f64 = 20e-12;
+    let nodes = ["txp", "txn", "rxp", "rxn"];
+    let mut deck = String::from(
+        "Mismatched coupled pair
+Vstep in 0 PULSE(0 1 1n 1p 1p 100n 200n)
+Rs in txp 25
+Rn txn 0 70
+P1 txp txn 0 rxp rxn 0 pair
+.model pair CPL R=0 0 0 L=73.75n 38.75n 73.75n G=0 0 0
++ C=24.285714285714p -4.285714285714p 24.285714285714p length=1
+Rp rxp 0 150
+Rm rxn 0 60
+Rx rxp rxn 120
+.tran 10p 14n 0 10p
+",
+    );
+    // Arrivals fall on multiples of 0.5 ns: sample midway between them.
+    for i in 0..27 {
+        for node in nodes {
+            deck.push_str(&format!(
+                ".measure tran {node}_{i} find v({node}) at={}n\n",
+                0.5 * f64::from(i) + 0.25
+            ));
+        }
+    }
+    // The odd mode reaches rxp at 2 ns, the even mode 0.5 ns later.
+    deck.push_str(".measure tran odd when v(rxp)=0.16 rise=1\n");
+    deck.push_str(".measure tran even when v(rxp)=0.55 rise=1\n.end\n");
+    let Some(stdout) = ngspice(&deck, "ngspice_mismatched_coupled_pair") else {
+        return;
+    };
+
+    let net: Netlist = serde_json::from_str(
+        r#"{
+        "step_s": 1e-10, "samples": 140,
+        "nodes": [
+            {"name":"txp", "source":{"r_ohm":25, "volts":1, "start":10}},
+            {"name":"txn", "r_ohm":70},
+            {"name":"rxp", "r_ohm":150},
+            {"name":"rxn", "r_ohm":60}
+        ],
+        "lines": [],
+        "pair": {"from":["txp","txn"], "to":["rxp","rxn"],
+            "z_even_ohm":75, "z_odd_ohm":35,
+            "delay_even_s":1.5e-9, "delay_odd_s":1e-9, "r_cross_ohm":120}
+    }"#,
+    )
+    .unwrap();
+    let w = net.simulate().unwrap();
+    for i in 0..27 {
+        for node in nodes {
+            let actual = w.volts[node][5 * i + 2];
+            let expected = measured(&stdout, &format!("{node}_{i}"));
+            assert!(
+                (actual - expected).abs() <= VOLTS,
+                "{node} at sample {}: {actual} V, ngspice {expected} V",
+                5 * i + 2
+            );
+        }
+    }
+    for (name, level) in [("odd", 0.16), ("even", 0.55)] {
+        let k = w.volts["rxp"].iter().position(|&v| v >= level).unwrap();
+        let (actual, expected) = (k as f64 * 1e-10, measured(&stdout, name));
+        assert!(
+            (actual - expected).abs() <= SECONDS,
+            "{name} arrival: {actual} s, ngspice {expected} s"
+        );
+    }
+}

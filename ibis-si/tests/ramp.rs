@@ -178,7 +178,7 @@ fn crossing(volts: &[f64], step: f64, level: f64) -> Option<f64> {
     volts.windows(2).enumerate().find_map(|(k, w)| {
         let (a, b) = (w[0], w[1]);
         ((a < level && b >= level) || (a > level && b <= level))
-            .then(|| (k as f64 + (level - a) / (b - a)) * step)
+            .then_some((k as f64 + (level - a) / (b - a)) * step)
     })
 }
 
@@ -795,11 +795,13 @@ fn mismatched_line(samples: usize) -> Netlist {
                 ..Node::default()
             },
         ],
+        pair: None,
         lines: vec![Line {
             from: "tx".into(),
             to: "rx".into(),
-            z_ohm: 50.0,
-            delay_s: 1e-9,
+            z_ohm: Some(50.0),
+            delay_s: Some(1e-9),
+            rlgc: None,
         }],
     }
 }

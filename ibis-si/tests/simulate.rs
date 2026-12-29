@@ -120,8 +120,11 @@ fn library(pattern: bool) -> Vec<u8> {
     let file = parse(LINK.as_bytes()).unwrap();
     let component = &file.components[0];
     let section = file.models.iter().find(|m| m.name == "PushPull").unwrap();
-    let model = section.model();
-    let package = component.package(&component.pins[0], Corner::Typ).unwrap();
+    let model = section.model(&file.submodels);
+    let package = file
+        .package(component, &component.pins[0], Corner::Typ)
+        .unwrap()
+        .values;
     let netlist: Netlist = serde_json::from_str(NETLIST).unwrap();
     let receivers = [Receiver {
         node: "rx",
@@ -849,8 +852,11 @@ fn the_readme_example_is_the_committed_request_and_file() {
     let file = parse(LINK.as_bytes()).unwrap();
     let component = &file.components[0];
     let section = file.models.iter().find(|m| m.name == "PushPull").unwrap();
-    let model = section.model();
-    let package = component.package(&component.pins[0], Corner::Typ).unwrap();
+    let model = section.model(&file.submodels);
+    let package = file
+        .package(component, &component.pins[0], Corner::Typ)
+        .unwrap()
+        .values;
     let netlist: Netlist = serde_json::from_str(
         r#"{"step_s": 10e-12, "samples": 3400, "nodes": [{"name": "tx"}, {"name": "rx"}],
            "lines": [{"from": "tx", "to": "rx", "z_ohm": 50, "delay_s": 1e-9}]}"#,
@@ -1037,7 +1043,13 @@ fn a_buffer_with_behaviour_the_solver_cannot_run_is_refused() {
         "Rac",
         "Cac",
     ] {
-        let file = LINK.replace("[End]", &format!("[{keyword}]\n[End]"));
+        // [Add Submodel] needs a row to be read at all.
+        let rows = if keyword == "Add Submodel" {
+            "Bus_hold All\n"
+        } else {
+            ""
+        };
+        let file = LINK.replace("[End]", &format!("[{keyword}]\n{rows}[End]"));
         refused(
             file,
             &format!(r#"driver: link.ibs: model "PushPull" uses [{keyword}]"#),
@@ -1057,4 +1069,50 @@ fn a_buffer_with_behaviour_the_solver_cannot_run_is_refused() {
         file,
         r#"[Circuit Call], which is not simulated (pin "A", model "PushPull")"#,
     );
+}
+
+#[test]
+fn a_receiver_with_unread_thresholds_is_refused_before_any_crossing() {
+    let dir = Scratch::new("unread-thresholds");
+    // The receiver reads a copy of the port model, so the driver's is as is.
+    let start = LINK.find("[Model]  ").unwrap();
+    let end = LINK.find("[End]").unwrap();
+    let copy = LINK[start..end].replace("PushPull", "Receive");
+    let file = |section: &str| LINK.replacen("[End]", &format!("{copy}{section}[End]"), 1);
+    let request = |corner: &str, tail: &str| {
+        let receiver = r#""component": "Port", "pin": "A", "corner": "typ", "node": "rx""#;
+        let request = build(EDGE, tail);
+        assert!(request.contains(receiver));
+        request.replace(
+            receiver,
+            &format!(r#""model": "Receive", "corner": "{corner}", "node": "rx""#),
+        )
+    };
+    for (keyword, section) in [
+        (
+            "Model Spec",
+            "[Model Spec]\nVinl 0.8 0.7 0.9\nVinh 2.0 1.8 2.2\n",
+        ),
+        ("Model Spec", "[Model Spec]\nVinh+ 2.0 1.8 2.2\n"),
+        ("Receiver Thresholds", "[Receiver Thresholds]\nVth = 1.5\n"),
+    ] {
+        dir.write("link.ibs", &file(section));
+        for corner in ["typ", "min", "max"] {
+            for tail in ["", r#","ignore_findings": true"#] {
+                let output = dir.run(&request(corner, tail));
+                assert_eq!(output.status.code(), Some(2), "{keyword} {corner}");
+                assert!(output.stdout.is_empty());
+                let message = stderr(&output);
+                let expected = format!(
+                    "receivers[0]: link.ibs: model \"Receive\" states receiver thresholds \
+                     under [{keyword}]"
+                );
+                assert!(message.contains(&expected), "{message}");
+            }
+        }
+    }
+    // A [Model Spec] of other sub-parameters leaves the thresholds be.
+    dir.write("link.ibs", &file("[Model Spec]\nVmeas 1.5 1.4 1.6\n"));
+    let output = dir.run(&request("typ", ""));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 }

@@ -13,9 +13,10 @@ and runs an IBIS driver through a link into IBIS receivers from a JSON
 request with `simulate`. The library checks in-memory buffer tables,
 derives the switching
 coefficients of an edge from its V-T waveforms, replays the edge into a
-load or through a lossless link from its DC operating point, drives a link
-with a bit pattern of both edges, simulates
-lossless links with linear sources and loads, computes the peak-distortion
+load or through a link of ideal or lossy lines from its DC operating
+point, drives a link with a bit pattern of both edges, simulates links
+of ideal and lossy lines with linear sources and loads, computes the
+peak-distortion
 eye of a pulse response, and equalizes one with transmit taps, a receive
 filter and decision feedback. CI runs the licence gate,
 formatting, Clippy and tests including the ngspice and ibischk comparisons.
