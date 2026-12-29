@@ -145,28 +145,22 @@ impl Pulse {
         v0 + (v1 - v0) * ((elapsed - t0) / (t1 - t0))
     }
 
-    /// Start the pulse if the die voltage reached or passed its trigger
-    /// between the midpoints of two consecutive intervals, `step` apart,
-    /// where it was `before` and then `after` at `time_s`: the pulse restarts
-    /// from the crossing, which a straight segment between the two puts at
-    /// the trigger's fraction of the step. Reaching the trigger counts and
-    /// leaving it does not, so an edge that rests on it fires once. It fires
-    /// at most once in an interval. True if the offset at `time_s` moved, so
-    /// the interval must be solved again.
-    pub(super) fn trigger(&mut self, time_s: f64, step: f64, before: f64, after: f64) -> bool {
-        let Some(trigger) = self.trigger else {
-            return false;
-        };
+    /// Fraction of the segment from `before` to `after` where the die
+    /// reaches this trigger. An edge that rests on the threshold fires once.
+    pub(super) fn crossing(&self, before: f64, after: f64) -> Option<f64> {
+        let trigger = self.trigger?;
         let crossed = if self.rising {
             before < trigger && trigger <= after
         } else {
             after <= trigger && trigger < before
         };
-        if !(self.armed && crossed) {
-            return false;
-        }
+        (self.armed && crossed).then(|| super::interval_fraction(trigger, before, after))
+    }
+
+    /// Start at the accepted crossing and update the offset for this solve.
+    pub(super) fn fire(&mut self, crossing_s: f64, time_s: f64) -> bool {
         self.armed = false;
-        self.since = Some(time_s - step + (trigger - before) / (after - before) * step);
+        self.since = Some(crossing_s);
         self.shift(time_s)
     }
 }
@@ -219,7 +213,9 @@ mod tests {
             for (i, pair) in wave.windows(2).enumerate() {
                 let time = (i + 1) as f64;
                 pulse.retime(time);
-                pulse.trigger(time, 1.0, pair[0], pair[1]);
+                if let Some(fraction) = pulse.crossing(pair[0], pair[1]) {
+                    pulse.fire(i as f64 + fraction, time);
+                }
             }
             // Reached at the end of the first interval, and not again.
             assert_eq!(pulse.since, Some(1.0), "rising {rising}");

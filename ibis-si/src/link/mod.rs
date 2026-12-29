@@ -378,18 +378,19 @@
 //! clamp along the voltage axis, linearly between its points, and the clamp
 //! is `I_clamp(v − offset)`, as the ground offset is added to and the power
 //! offset subtracted from voltages that measure down from the reference.
-//! The crossing, which reaching the trigger counts as, is found between the
-//! midpoints of two consecutive intervals, and the later interval is solved
-//! with the pulse already running. The pulse restarts at each new crossing,
-//! so a step held across a trigger can retrigger its own clamp. Before any trigger the clamp
-//! stands unshifted, which is also the link's DC operating point. A
-//! submodel used in the driving state only does not apply to a receiver.
-//! No other submodel is simulated: a `Bus_hold` or `Fall_back` that applies
-//! to a receiver, and any submodel that applies to a driver, gives
-//! [`Error::Submodel`] naming it, since a driver's coefficients come from
-//! its V-T data alone, which §6.1 takes with every submodel removed. An
-//! `[Add Submodel]` row with no usable `[Submodel]` that applies to the
-//! buffer gives [`Error::UnresolvedSubmodel`].
+//! Reaching a threshold counts as a crossing. The solver interpolates from
+//! the previous die voltage, starting at the DC operating point at time
+//! zero with the clamps unshifted. It starts pulses in time order, solving
+//! the midpoint voltages again after each crossing so an earlier clamp can
+//! change which thresholds coupled dies reach. Each pulse fires at most
+//! once per sample and restarts on a new crossing in a later sample.
+//!
+//! The receiver returns [`Error::Submodel`] for an applicable `Bus_hold`,
+//! `Fall_back`, or `Dynamic_clamp` missing all its clamp and pulse tables.
+//! A driver returns the same error for any applicable submodel. Its
+//! coefficients come from its V-T data, which §6.1 takes with every
+//! submodel removed. An applicable addition whose definition or type is
+//! missing gives [`Error::UnresolvedSubmodel`]. Both errors name the submodel.
 //!
 //! A [`Package`] goes between a node, which is the pin, and the die where
 //! the buffer sits. The lines and the node's own elements connect at the
@@ -1064,12 +1065,7 @@ impl Crossing {
         if !(rising || falling) {
             return None;
         }
-        // Opposite-sign finite voltages can have an unrepresentable difference.
-        let fraction = if (after - before).is_finite() {
-            (threshold_v - before) / (after - before)
-        } else {
-            (threshold_v / 2.0 - before / 2.0) / (after / 2.0 - before / 2.0)
-        };
+        let fraction = crate::buffer::interval_fraction(threshold_v, before, after);
         Some((fraction, rising))
     }
 }

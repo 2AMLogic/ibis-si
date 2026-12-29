@@ -9,7 +9,7 @@ use super::{
     MAX_SAMPLES,
 };
 use crate::buffer::Missing as BufferMissing;
-use crate::buffer::{scan, time_fraction, Coefficients, Failure, Outside, Tables};
+use crate::buffer::{interval_fraction, scan, Coefficients, Failure, Outside, Tables};
 use crate::check::{Edge, TableKind};
 use crate::model::{Corner, Model};
 use Error::Invalid;
@@ -402,10 +402,9 @@ impl<'a> Link<'a> {
             series,
             g_d: g_die,
             v: 0.0,
-            before: 0.0,
+            time_s: 0.0,
             cap_v: 0.0,
             inductor_i: 0.0,
-            dt: self.dt,
         });
         Ok(index)
     }
@@ -1180,51 +1179,43 @@ impl<'a> Junction<'a> {
         } else if let Some(die) = &mut self.die {
             die.enter(time_s);
             let state = die.trace.at(time_s);
-            // A trigger reached in this interval moves its clamp in this
-            // interval, which is then solved again. Each fires at most
-            // once, so this ends.
-            match &die.series {
-                None => loop {
-                    // The buffer balances its tables at the midpoint time against
-                    // the rest of the node: its linear parts draw g·v − supply.
-                    let supply = self.incoming_i + self.g_source * drive - self.inductor_i;
-                    let capacitor = (self.g_c != 0.0).then_some((self.g_c, self.cap_v));
-                    let v = die.tables.solve(
-                        &die.grid,
-                        die.range,
-                        state,
-                        capacitor,
-                        (self.g - self.g_c, supply),
-                    )?;
-                    if !die.fire(time_s, v) {
-                        self.v = v;
-                        die.v = v;
-                        break;
+            loop {
+                let (v_die, v_pin) = match &die.series {
+                    None => {
+                        let supply = self.incoming_i + self.g_source * drive - self.inductor_i;
+                        let capacitor = (self.g_c != 0.0).then_some((self.g_c, self.cap_v));
+                        let v = die.tables.solve(
+                            &die.grid,
+                            die.range,
+                            state,
+                            capacitor,
+                            (self.g - self.g_c, supply),
+                        )?;
+                        (v, v)
                     }
-                },
-                Some(_) => {
-                    while let Some(series) = &die.series {
+                    Some(series) => {
                         // Behind a package the die balances its tables, its own
                         // capacitance and the branch to the pin, which itself draws
                         // what the node holds and the lines bring.
                         let supply =
                             self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
                                 - self.inductor_i;
-                        let (v_die, v_pin) = die.tables.solve_through(
+                        die.tables.solve_through(
                             &die.grid,
                             die.range,
                             state,
                             (die.g_d, die.cap_v),
                             (series.g, series.bias * die.inductor_i),
                             (self.g, supply),
-                        )?;
-                        if !die.fire(time_s, v_die) {
-                            self.v = v_pin;
-                            die.advance(v_pin, v_die);
-                            break;
-                        }
+                        )?
                     }
-                }
+                };
+                let Some(fraction) = die.next_crossing(v_die) else {
+                    self.v = v_pin;
+                    die.commit(time_s, v_pin, v_die);
+                    break;
+                };
+                die.fire_at(fraction, time_s, v_die);
             }
         } else {
             self.v = self.supply(drive) / self.g;
@@ -1475,19 +1466,21 @@ impl Cluster {
                 .iter()
                 .map(|row| row.iter().zip(&open).map(|(g, v)| g * v).sum())
                 .collect();
-            // A trigger reached in this interval moves its clamp in this
-            // interval, which is then solved again. Each fires at most
-            // once, so this ends.
+            // Only commit the earliest event across the whole cluster.
+            // It can change the rest of every die's trial trajectory.
             let volts = loop {
                 let volts = self.solve_dies(nodes, &supply, time_s)?;
-                let mut moved = false;
+                let first = self
+                    .dies
+                    .iter()
+                    .zip(&volts)
+                    .filter_map(|(&(j, _), &v)| nodes[j].die.as_ref()?.next_crossing(v))
+                    .min_by(f64::total_cmp);
+                let Some(fraction) = first else { break volts };
                 for (&(j, _), &volt) in self.dies.iter().zip(&volts) {
                     if let Some(die) = &mut nodes[j].die {
-                        moved |= die.fire(time_s, volt);
+                        die.fire_at(fraction, time_s, volt);
                     }
-                }
-                if !moved {
-                    break volts;
                 }
             };
             // What each die draws, from the linear side of its equation.
@@ -1513,11 +1506,7 @@ impl Cluster {
         for &(j, row) in &self.dies {
             let pin = nodes[j].v;
             if let Some(die) = &mut nodes[j].die {
-                if die.series.is_some() {
-                    die.advance(pin, v[row]);
-                } else {
-                    die.v = pin;
-                }
+                die.commit(time_s, pin, v[row]);
             }
         }
         for &c in &self.channels {
@@ -1688,41 +1677,43 @@ struct Die<'a> {
     series: Option<Series>,
     /// The die capacitance as `2C/dt`, when the die is behind a series element.
     g_d: f64,
-    /// The die voltage at the interval's midpoint.
+    /// Last accepted die voltage and time: the DC point, a midpoint, or an
+    /// interpolated crossing while solving the current interval.
     v: f64,
-    /// The die voltage at the midpoint of the interval before, from which
-    /// a trigger is detected.
-    before: f64,
+    time_s: f64,
     /// The die capacitance's voltage at the start of the interval.
     cap_v: f64,
     /// The series inductor's current at the start of the interval, from the
     /// pin into the die.
     inductor_i: f64,
-    dt: f64,
 }
 
 impl Die<'_> {
     /// Bring the die's dynamic clamps into the interval whose midpoint is
-    /// `time_s`, at the offset this long since each trigger, and note the
-    /// voltage the die had for the next trigger. An offset that moved takes
-    /// the grid of table points with it.
+    /// `time_s`, at the offset this long since each trigger.
     fn enter(&mut self, time_s: f64) {
-        self.before = self.v;
         if self.tables.retime(time_s) {
             self.regrid();
         }
     }
 
-    /// Fire the triggers the die voltage reaches between the midpoint of
-    /// the interval before, at `self.before`, and this one at `v`. True if a
-    /// clamp moved, so the interval must be solved again before it is
-    /// committed.
-    fn fire(&mut self, time_s: f64, v: f64) -> bool {
-        let moved = self.tables.trigger(time_s, self.dt, self.before, v);
-        if moved {
+    fn next_crossing(&self, trial: f64) -> Option<f64> {
+        self.tables.next_crossing(self.v, trial)
+    }
+
+    /// Advance this die along the accepted part of the trial segment and
+    /// start any pulses at its end. Coupled dies advance to the same time,
+    /// including those whose own pulses did not fire.
+    fn fire_at(&mut self, fraction: f64, time_s: f64, trial: f64) {
+        let crossing_s = self.time_s + fraction * (time_s - self.time_s);
+        if self
+            .tables
+            .fire_at(self.v, trial, fraction, crossing_s, time_s)
+        {
             self.regrid();
         }
-        moved
+        self.time_s = crossing_s;
+        self.v = (1.0 - fraction) * self.v + fraction * trial;
     }
 
     fn regrid(&mut self) {
@@ -1730,17 +1721,18 @@ impl Die<'_> {
         self.grid = self.tables.grid(low, high);
     }
 
-    /// Advance the states of a die behind a series element past an interval
-    /// with the pin at `v_pin` and the die at `v_die`.
-    fn advance(&mut self, v_pin: f64, v_die: f64) {
+    /// Save the midpoint and advance the reactive state once the interval
+    /// has been solved with all its triggers.
+    fn commit(&mut self, time_s: f64, v_pin: f64, v_die: f64) {
         self.v = v_die;
+        self.time_s = time_s;
         if let Some(series) = &self.series {
             if series.inductive {
                 let current = series.g * (v_pin - v_die) + series.bias * self.inductor_i;
                 self.inductor_i += 2.0 * (current - self.inductor_i);
             }
+            self.cap_v += 2.0 * (v_die - self.cap_v);
         }
-        self.cap_v += 2.0 * (v_die - self.cap_v);
     }
 }
 
@@ -1889,7 +1881,7 @@ impl Transition<'_> {
         let Some(continuation) = self.continuation.as_ref().filter(|_| trace_time < end_s) else {
             return self.coefficients.at(trace_time);
         };
-        let progress = time_fraction(trace_time, self.reference_s, end_s);
+        let progress = interval_fraction(trace_time, self.reference_s, end_s);
         let remaining = 1.0 - progress;
         match *continuation {
             Continuation::Matched { offset } => {
@@ -1973,7 +1965,7 @@ impl<'a> SwitchingEdge<'a> {
         // The crossing is on the segment immediately before the new
         // record, even if there were dips since the previous record.
         let before = after - 1;
-        let fraction = time_fraction(level, self.level_at(before), self.level_at(after));
+        let fraction = interval_fraction(level, self.level_at(before), self.level_at(after));
         let times = self.coefficients.times();
         let matched = (times[before] * (1.0 - fraction) + times[after] * fraction)
             .clamp(times[before], times[after]);

@@ -129,6 +129,22 @@ const SUBMODEL_VARIANTS: &[(&str, &[(&str, &str)])] = &[
         "Submodel_type Fall_back\n",
         "Submodel_type Fall_back\n[Pullup]\n-5V 100uA 80uA 120uA\n0V 0 0 0\n5V -100uA -80uA -120uA\n",
     )]),
+    ("bus-hold-duplicate-pullup", &[(
+        "10v     -120uA     -90uA     -150uA\n",
+        "10v     -120uA     -90uA     -150uA\n[Pullup]\n-5V 100uA 80uA 120uA\n0V 0 0 0\n5V -100uA -80uA -120uA\n",
+    )]),
+    ("bus-hold-duplicate-ramp", &[(
+        "R_load = 500\n|",
+        "R_load = 500\n[Ramp]\ndV/dt_r 2/1n NA NA\ndV/dt_f 2/1n NA NA\nR_load = 500\n|",
+    )]),
+    ("fall-back-duplicate-pulldown", &[(
+        "5V       100uA      80uA      120uA\n[Ramp]",
+        "5V       100uA      80uA      120uA\n[Pulldown]\n-5V -100uA -80uA -120uA\n0V 0 0 0\n5V 100uA 80uA 120uA\n[Ramp]",
+    )]),
+    ("fall-back-duplicate-ramp", &[(
+        "R_load = 500\n[End]",
+        "R_load = 500\n[Ramp]\ndV/dt_r 2/1n NA NA\ndV/dt_f 2/1n NA NA\nR_load = 500\n[End]",
+    )]),
 ];
 
 /// Single edits of `linear.ibs`, which ibischk passes unedited.

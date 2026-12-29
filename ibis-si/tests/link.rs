@@ -1094,12 +1094,17 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> (String, SubmodelTyp
 
 /// A pulse table of `[(0, 0), (1 ns, offset), (10 ns, offset), (11 ns, 0)]`.
 fn pulse(offset: f64) -> Vec<WaveformPoint> {
-    [(0.0, 0.0), (1e-9, offset), (10e-9, offset), (11e-9, 0.0)]
-        .map(|(time, voltage)| WaveformPoint {
+    pulse_points(&[(0.0, 0.0), (1e-9, offset), (10e-9, offset), (11e-9, 0.0)])
+}
+
+fn pulse_points(points: &[(f64, f64)]) -> Vec<WaveformPoint> {
+    points
+        .iter()
+        .map(|&(time, voltage)| WaveformPoint {
             time,
             voltage: Corners::uniform(voltage),
         })
-        .to_vec()
+        .collect()
 }
 
 /// The line of the closed-form cases: a matched 50 ohm source launches the
@@ -1113,6 +1118,28 @@ fn driven_line(volts: f64) -> Netlist {
     net.lines[0].delay_s = Some(1e-8);
     net.nodes[0].source.as_mut().unwrap().volts = volts;
     net
+}
+
+/// Two matched sources launch the same step on the conductors. An optional
+/// resistor couples the receiver dies at the far end of the pair.
+fn driven_pair(volts: f64, r_cross_ohm: Option<f64>) -> Netlist {
+    let mut pair = driven_line(volts);
+    pair.lines.clear();
+    let second = Node {
+        source: pair.nodes[0].source,
+        ..node("txn")
+    };
+    pair.nodes.extend([second, node("rxn")]);
+    pair.pair = Some(Pair {
+        from: ["tx".into(), "txn".into()],
+        to: ["rx".into(), "rxn".into()],
+        z_even_ohm: 50.0,
+        z_odd_ohm: 50.0,
+        delay_even_s: 1e-8,
+        delay_odd_s: 1e-8,
+        r_cross_ohm,
+    });
+    pair
 }
 
 #[test]
@@ -1325,22 +1352,7 @@ fn a_trigger_moves_its_clamp_in_the_sample_that_reaches_it_on_every_path() {
     check(&wave, "rx", 10, expected(30.0), 1e-9);
     check(&wave, "rx", 11, level(30.0, knee + offset).1, 1e-9);
 
-    let mut pair = driven_line(volts);
-    pair.lines.clear();
-    let second = Node {
-        source: pair.nodes[0].source,
-        ..node("txn")
-    };
-    pair.nodes.extend([second, node("rxn")]);
-    pair.pair = Some(Pair {
-        from: ["tx".into(), "txn".into()],
-        to: ["rx".into(), "rxn".into()],
-        z_even_ohm: 50.0,
-        z_odd_ohm: 50.0,
-        delay_even_s: 1e-8,
-        delay_odd_s: 1e-8,
-        r_cross_ohm: None,
-    });
+    let pair = driven_pair(volts, None);
     let both = [receiver("rx", &model, None), receiver("rxn", &model, None)];
     for receivers in [&both[..1], &both[..]] {
         let wave = pair.simulate_with(None, receivers).unwrap();
@@ -1365,6 +1377,184 @@ fn an_add_submodel_row_without_its_submodel_is_refused_not_dropped() {
         }
         other => panic!("expected an unresolved submodel, got {other:?}"),
     }
+}
+
+#[test]
+fn a_dynamic_clamp_with_no_tables_is_refused_by_name() {
+    let text = b"[IBIS Ver] 7.2\n[Model] M\nModel_type Input\nC_comp 1p NA NA\n\
+        [Voltage Range] 3.3 NA NA\n[Add Submodel]\nEmpty All\n\
+        [Submodel] Empty\nSubmodel_type Dynamic_clamp\n[End]\n";
+    let file = parse(text).unwrap();
+    assert!(file
+        .violations
+        .iter()
+        .any(|v| v.owner == Some("Empty") && v.item == "[GND Clamp]"));
+    let model = file.models[0].model(&file.submodels);
+    let result = driven_line(1.0).simulate_with(None, &[receiver("rx", &model, None)]);
+    assert_eq!(
+        refusal(result),
+        ("Empty".into(), SubmodelType::DynamicClamp, false)
+    );
+}
+
+#[test]
+fn the_first_clamp_crossing_starts_from_the_dc_operating_point_at_zero() {
+    // At the driven end a 10 V source and a matched 100 ohm line present
+    // 5 V behind 50 ohms. The trigger is between DC and the first 0.5 ns
+    // midpoint. At that midpoint the pulse is on its -1 V plateau.
+    let mut net = single_line(100.0, node("rx"));
+    net.step_s = 1e-9;
+    net.samples = 1;
+    net.lines[0].z_ohm = Some(100.0);
+    net.nodes[1].r_ohm = Some(100.0);
+    net.nodes[0].source.as_mut().unwrap().volts = 10.0;
+    let points = pulse_points(&[(0.0, 0.0), (0.1e-9, -1.0), (0.55e-9, -1.0), (0.65e-9, 0.0)]);
+    let model = Model {
+        submodels: vec![pulsed_power_clamp("early", 3.3, 0.5, points)],
+        ..bare(3.3)
+    };
+    let wave = net
+        .simulate_with(None, &[receiver("tx", &model, None)])
+        .unwrap();
+    let current = (5.0 - 2.3) / (50.0 + 20.0);
+    check(&wave, "tx", 0, 5.0 - 50.0 * current, 1e-9);
+    assert!((wave.receivers["tx"].clamp_peak_a - current).abs() < 1e-12);
+}
+
+/// A pulse that reaches its full offset in 0.1 ns and holds for the run.
+fn fast_pulse(offset: f64) -> Vec<WaveformPoint> {
+    pulse_points(&[(0.0, 0.0), (0.1e-9, offset), (30e-9, offset), (31e-9, 0.0)])
+}
+
+/// A 20 ohm power clamp whose knee is given in die volts. Table voltages
+/// measure down from the model's 3.3 V power reference.
+fn pulsed_power_clamp(
+    name: &str,
+    knee: f64,
+    trigger: f64,
+    points: Vec<WaveformPoint>,
+) -> AddedSubmodel {
+    let edge = 3.3 - knee;
+    dynamic_clamp(
+        name,
+        SubmodelMode::All,
+        TableKind::PowerClamp,
+        table(&[(edge - 4.0, 0.2), (edge, 0.0)]),
+        Some((trigger, points)),
+    )
+}
+
+#[test]
+fn an_earlier_clamp_can_prevent_a_later_trigger_on_the_same_die() {
+    let net = driven_line(5.0);
+    let early = pulsed_power_clamp("early", 3.3, 0.5, fast_pulse(-2.0));
+    let late = pulsed_power_clamp("late", 4.0, 3.1, fast_pulse(-3.0));
+    let run = |submodels| {
+        let model = Model {
+            submodels,
+            c_comp: Some(Corners::uniform(5e-12)),
+            ..bare(3.3)
+        };
+        net.simulate_with(None, &[receiver("rx", &model, None)])
+            .unwrap()
+    };
+    let reference = run(vec![early.clone()]);
+    // Even unloaded, in the 0.1 ns pulse ramp the 50 ohm/5 pF circuit
+    // can only rise from 0.5 V to 1.99 V. Its shifted equilibrium is
+    // 2.36 V, so the second threshold is unreachable.
+    assert!(reference.volts["rx"].iter().all(|v| *v < 3.1));
+    for submodels in [vec![early.clone(), late.clone()], vec![late, early]] {
+        let wave = run(submodels);
+        for (i, &v) in reference.volts["rx"].iter().enumerate() {
+            check(&wave, "rx", i, v, 1e-9);
+        }
+        assert!(
+            (wave.receivers["rx"].clamp_peak_a - reference.receivers["rx"].clamp_peak_a).abs()
+                < 1e-12
+        );
+    }
+}
+
+#[test]
+fn an_earlier_clamp_can_prevent_a_later_trigger_on_a_coupled_die() {
+    let mut net = driven_pair(5.0, Some(1.0));
+    net.samples = 11;
+    let unloaded = Model {
+        c_comp: Some(Corners::uniform(5e-12)),
+        ..bare(3.3)
+    };
+    let early = Model {
+        submodels: vec![pulsed_power_clamp("early", 3.3, 0.5, fast_pulse(-2.0))],
+        ..unloaded.clone()
+    };
+    let late = Model {
+        submodels: vec![pulsed_power_clamp("late", 4.0, 3.1, fast_pulse(-3.0))],
+        ..unloaded.clone()
+    };
+    // The 1 ohm bridge lets the early clamp pull the other die below its
+    // threshold. Reverse the dies to exercise both traversal orders.
+    for (a, b) in [("rx", "rxn"), ("rxn", "rx")] {
+        let run = |other| {
+            net.simulate_with(None, &[receiver(a, &early, None), receiver(b, other, None)])
+                .unwrap()
+        };
+        let reference = run(&unloaded);
+        assert!(reference.volts[b][10] < 3.1);
+        let wave = run(&late);
+        for name in [a, b] {
+            check(&wave, name, 10, reference.volts[name][10], 1e-9);
+        }
+        assert!(wave.receivers[b].clamp_peak_a < 1e-12);
+    }
+}
+
+#[test]
+fn simultaneous_crossings_start_both_clamps_on_a_coupled_pair() {
+    let mut net = driven_pair(5.0, Some(1.4));
+    net.samples = 11;
+    let model = Model {
+        submodels: vec![pulsed_power_clamp("clamp", 3.3, 3.1, fast_pulse(-2.0))],
+        ..bare(3.3)
+    };
+    let wave = net
+        .simulate_with(
+            None,
+            &[receiver("rx", &model, None), receiver("rxn", &model, None)],
+        )
+        .unwrap();
+    // The dies have identical drives and loads, so the bridge carries no
+    // current. They reach the trigger together, even though either pulse
+    // alone would pull both dies below the trigger.
+    let current = (5.0 - 1.3) / (50.0 + 20.0);
+    for name in ["rx", "rxn"] {
+        check(&wave, name, 10, 5.0 - 50.0 * current, 1e-9);
+        assert!((wave.receivers[name].clamp_peak_a - current).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_later_crossing_is_timed_from_the_first_event() {
+    let mut net = driven_line(5.0);
+    net.samples = 11;
+    let early = pulsed_power_clamp("early", 3.3, 0.5, fast_pulse(-1.0));
+    let late = pulsed_power_clamp("late", 4.0, 2.5, pulse(-6.0));
+    let model = Model {
+        submodels: vec![late, early],
+        ..bare(3.3)
+    };
+    let wave = net
+        .simulate_with(None, &[receiver("rx", &model, None)])
+        .unwrap();
+    // The first crossing splits the 1 ns segment at 0.5 V. It shifts
+    // the conducting knee from 3.3 to 2.3 V. Interpolate the later 2.5 V
+    // crossing on the remainder to find the age of its linear ramp.
+    let first = 0.5 / ((5.0 + 2.5 * 3.3) / 3.5);
+    let shifted = (5.0 + 2.5 * 2.3) / 3.5;
+    let second = first + (1.0 - first) * (2.5 - 0.5) / (shifted - 0.5);
+    let knee = 4.0 - 6.0 * (1.0 - second);
+    let v = (5.0 / 50.0 + 2.3 / 20.0 + knee / 20.0) / (1.0 / 50.0 + 2.0 / 20.0);
+    check(&wave, "rx", 10, v, 1e-9);
+    assert!((wave.receivers["rx"].clamp_peak_a - (5.0 - v) / 50.0).abs() < 1e-12);
 }
 
 #[test]

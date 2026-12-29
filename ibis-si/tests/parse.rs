@@ -2303,3 +2303,16 @@ fn submodel_table_endpoints_and_structures_are_checked() {
         .iter()
         .any(|v| v.kind == ViolationKind::NotPermitted && v.owner == Some("Fall_back_1")));
 }
+
+#[test]
+fn duplicate_structural_submodel_keywords_report_the_second_line() {
+    for kind in ["Bus_hold", "Fall_back"] {
+        for keyword in ["Pullup", "Pulldown", "Ramp"] {
+            let text = format!(
+                "[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type {kind}\n\
+                [{keyword}]\n| first table\n[{keyword}]\n| second table\n[End]\n"
+            );
+            assert_error(text.as_bytes(), 6, keyword, "duplicate");
+        }
+    }
+}

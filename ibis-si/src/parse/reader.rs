@@ -385,12 +385,17 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                         _ => {
                             // The structure a bus hold or a fall back must
                             // have is checked from the keywords present.
-                            match name.as_str() {
-                                "pullup" => submodels[index].insert("[Pullup]"),
-                                "pulldown" => submodels[index].insert("[Pulldown]"),
-                                "ramp" => submodels[index].insert("[Ramp]"),
-                                _ => false,
+                            let unique = match name.as_str() {
+                                "pullup" => Some("[Pullup]"),
+                                "pulldown" => Some("[Pulldown]"),
+                                "ramp" => Some("[Ramp]"),
+                                _ => None,
                             };
+                            if unique.is_some_and(|item| !submodels[index].insert(item)) {
+                                let keyword = section.keyword;
+                                let message = format!("duplicate [{keyword}]");
+                                diagnostics.push(Diagnostic::error(line, keyword, message));
+                            }
                             diagnostics.push(retained(&section));
                             file.unknown.push(section);
                         }

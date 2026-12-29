@@ -589,7 +589,7 @@ impl Coefficients {
             let last = times.len() - 1;
             return (self.pullup[last], self.pulldown[last]);
         }
-        let fraction = time_fraction(time, times[i - 1], times[i]);
+        let fraction = interval_fraction(time, times[i - 1], times[i]);
         (
             self.pullup[i - 1] + (self.pullup[i] - self.pullup[i - 1]) * fraction,
             self.pulldown[i - 1] + (self.pulldown[i] - self.pulldown[i - 1]) * fraction,
@@ -597,13 +597,13 @@ impl Coefficients {
     }
 }
 
-/// Position of a time within a finite, increasing pair of endpoints.
-pub(crate) fn time_fraction(time: f64, start: f64, end: f64) -> f64 {
+/// Fractional position of a value between two distinct finite endpoints.
+pub(crate) fn interval_fraction(value: f64, start: f64, end: f64) -> f64 {
     let width = end - start;
     if width.is_finite() {
-        (time - start) / width
+        (value - start) / width
     } else {
-        (time * 0.5 - start * 0.5) / (end * 0.5 - start * 0.5)
+        (value * 0.5 - start * 0.5) / (end * 0.5 - start * 0.5)
     }
 }
 
@@ -809,13 +809,33 @@ impl Tables {
         moved
     }
 
-    /// Fire the triggers between two consecutive intervals `step` apart,
-    /// where the die voltage was `before` and is `after` at `time_s`. True
-    /// if an offset moved at `time_s`, so the interval must be solved again.
-    pub(crate) fn trigger(&mut self, time_s: f64, step: f64, before: f64, after: f64) -> bool {
+    /// The first trigger reached along the trial voltage segment, as a
+    /// fraction of that segment. Probing it does not start any pulse.
+    pub(crate) fn next_crossing(&self, before: f64, after: f64) -> Option<f64> {
+        self.pulses
+            .iter()
+            .filter_map(|p| p.crossing(before, after))
+            .min_by(f64::total_cmp)
+    }
+
+    /// Fire all triggers reached at this fraction of the trial segment.
+    /// Return whether the grid needs rebuilding for the midpoint solve.
+    pub(crate) fn fire_at(
+        &mut self,
+        before: f64,
+        after: f64,
+        fraction: f64,
+        crossing_s: f64,
+        time_s: f64,
+    ) -> bool {
+        // Symmetric dies can return slightly different voltages from the
+        // coupled linear solve. Group coincident crossings to its roundoff.
+        let through = fraction * (1.0 + 16.0 * f64::EPSILON);
         let mut moved = false;
         for pulse in &mut self.pulses {
-            moved |= pulse.trigger(time_s, step, before, after);
+            if pulse.crossing(before, after).is_some_and(|f| f <= through) {
+                moved |= pulse.fire(crossing_s, time_s);
+            }
         }
         moved
     }

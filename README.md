@@ -44,8 +44,9 @@ along the voltage axis from the moment the die voltage crosses its
 subtracted from the clamp voltages. One used in the driving state only
 leaves a receiver unchanged. No link silently ignores the rest: a `Bus_hold`
 or `Fall_back` that applies to a receiver, and any submodel that applies to
-a driver, is refused with an error naming the submodel, as is an
-`[Add Submodel]` row with no usable `[Submodel]`. The switching
+a driver, is refused with an error naming the submodel. An applicable
+addition with a missing definition, a missing type, or a `Dynamic_clamp`
+missing all its clamp and pulse tables also gives a named error. The switching
 coefficients of a driver are derived from its V-T data alone, which §6.1
 takes with every submodel removed.
 

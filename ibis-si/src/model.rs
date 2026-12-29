@@ -325,9 +325,17 @@ impl Model {
     /// The first submodel that applies to the buffer in its `driving` state,
     /// or in its non-driving state when `driving` is false, and that
     /// [`crate::link`] does not simulate: a bus hold or a fall back in
-    /// either state, or a dynamic clamp on a buffer that is driving.
+    /// either state, a dynamic clamp on a buffer that is driving, or a
+    /// dynamic clamp missing all four clamp and pulse tables.
     pub fn unsimulated_submodel(&self, driving: bool) -> Option<&AddedSubmodel> {
-        self.submodels(driving)
-            .find(|added| driving || added.submodel.kind != SubmodelType::DynamicClamp)
+        self.submodels(driving).find(|added| {
+            let sub = &added.submodel;
+            driving
+                || sub.kind != SubmodelType::DynamicClamp
+                || (sub.gnd_clamp.is_none()
+                    && sub.power_clamp.is_none()
+                    && sub.gnd_pulse.is_none()
+                    && sub.power_pulse.is_none())
+        })
     }
 }
