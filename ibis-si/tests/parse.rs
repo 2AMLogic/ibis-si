@@ -2,9 +2,13 @@
 
 use ibis_si::buffer::{derive, derive_with_ramp, Error, Method, Missing};
 use ibis_si::check::{DrivenState, Edge, FindingKind, Subject, TableKind};
-use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, ModelType, Ramp, WaveformPoint};
+use ibis_si::model::{
+    Corner, Corners, Fixture, IvPoint, IvTable, ModelType, Ramp, SubmodelMode, SubmodelType,
+    WaveformPoint,
+};
 use ibis_si::parse::{
-    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, Severity, WaveformRow,
+    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, Severity, ViolationKind,
+    WaveformRow,
 };
 
 const BOARD: &str = include_str!("fixtures/board.ibs");
@@ -57,7 +61,7 @@ fn components_pins_selectors_and_models_stay_in_file_order() {
     assert_eq!(slow.pullup_reference.unwrap().typ, Some(3.3));
     assert_eq!(slow.gnd_clamp_reference.unwrap().typ, Some(0.));
     assert!(slow.voltage_range.is_none());
-    let model = slow.model();
+    let model = slow.model(&file.submodels);
     assert_eq!(model.c_comp, None);
     assert_eq!(model.c_comp_pullup, slow.c_comp_pullup);
     assert_eq!(model.c_comp_pulldown, slow.c_comp_pulldown);
@@ -875,7 +879,7 @@ fn every_table_keyword_is_read_with_its_lines() {
 #[test]
 fn the_model_keeps_the_electrical_values_as_the_file_states_them() {
     let file = parse(TABLES.as_bytes()).unwrap();
-    let model = file.models[0].model();
+    let model = file.models[0].model(&file.submodels);
     assert_eq!(model.name, "Tables");
     assert_eq!(model.model_type, ModelType::PushPull);
     assert_eq!(
@@ -990,13 +994,14 @@ fn model_types_group_by_how_the_buffer_drives() {
     ] {
         let text = TABLES.replace("Model_type I/O", &format!("Model_type {kind}"));
         let file = parse(text.as_bytes()).unwrap();
-        let model = file.models[0].model();
+        let model = file.models[0].model(&file.submodels);
         assert_eq!(model.model_type, group, "{kind}");
         assert_eq!(model.ecl(), ecl, "{kind}");
     }
     // A model with no Model_type states none.
     let text = TABLES.replace("Model_type I/O\n", "");
-    let model = parse(text.as_bytes()).unwrap().models[0].model();
+    let file = parse(text.as_bytes()).unwrap();
+    let model = file.models[0].model(&file.submodels);
     assert_eq!(model.model_type, Unstated);
     assert_eq!(ModelType::of(Some("Series_switch")), Passive);
     assert_eq!(ModelType::of(Some("Shmegulator")), Passive);
@@ -1077,7 +1082,7 @@ fn na_is_absent_in_any_column_and_an_endpoint_is_left_to_the_checker() {
         (rising.fixture.v_fixture_min, rising.fixture.r_dut),
         (None, None)
     );
-    let fixture = &file.models[0].model().rising[0].fixture;
+    let fixture = &file.models[0].model(&file.submodels).rising[0].fixture;
     assert_eq!((fixture.v_fixture_min, fixture.r_dut), (None, None));
 }
 
@@ -1400,11 +1405,14 @@ fn a_non_monotonic_table_is_a_check_finding_at_the_output_keyword() {
     }
 }
 
+const SUBMODEL: &str = include_str!("fixtures/submodel.ibs");
+
 #[test]
-fn tables_after_a_submodel_belong_to_no_model() {
+fn a_submodel_is_read_and_the_tables_of_a_bus_hold_are_kept_as_text() {
     let input = b"[IBIS Ver] 7.2\n\
-                  [Model] M\nModel_type Output\nC_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n\
-                  [Submodel] S\nSubmodel_type Output\nC_comp 1p NA NA\n\
+                  [Model] M\nModel_type I/O\nC_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n\
+                  [Add Submodel]\nS Non-Driving\n\
+                  [Submodel] S\nSubmodel_type Bus_hold\n\
                   [Pulldown]\n-3.3 0 NA NA\n0 0 NA NA\n\
                   [Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\n\
                   [Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA\n1n 0 NA NA\n\
@@ -1415,6 +1423,34 @@ fn tables_after_a_submodel_belong_to_no_model() {
         .diagnostics
         .iter()
         .all(|d| d.severity == Severity::Warning));
+    // The bus hold's tables belong to it, not to the [Model] before, and
+    // are kept as text.
+    let retained: Vec<_> = file
+        .unknown
+        .iter()
+        .map(|section| (section.line, section.keyword))
+        .collect();
+    assert_eq!(
+        retained,
+        [(10, "Pulldown"), (13, "Ramp"), (16, "Rising Waveform")]
+    );
+    let model = &file.models[0];
+    assert!(model.pulldown.is_none() && model.ramp.is_none());
+    assert!(model.rising.is_empty() && model.falling.is_empty());
+    assert!(file.models[1].gnd_clamp.is_some());
+    // A keyword the submodel does not take still needs a [Model].
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel] S\nSubmodel_type Bus_hold\n[Voltage Range] 3.3 NA NA\n[End]\n",
+        5,
+        "Voltage Range",
+        "preceding [Model]",
+    );
+}
+
+#[test]
+fn a_dynamic_clamp_is_read_with_its_triggers_and_pulse_tables() {
+    let file = parse(SUBMODEL.as_bytes()).unwrap();
+    // The bus hold's and the fall back's tables are kept as text.
     let retained: Vec<_> = file
         .unknown
         .iter()
@@ -1423,23 +1459,415 @@ fn tables_after_a_submodel_belong_to_no_model() {
     assert_eq!(
         retained,
         [
-            (6, "Submodel"),
-            (9, "Pulldown"),
-            (12, "Ramp"),
-            (15, "Rising Waveform")
+            (110, "Pulldown"),
+            (118, "Pullup"),
+            (126, "Ramp"),
+            (138, "Pulldown"),
+            (142, "Ramp")
         ]
     );
+    assert!(file
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == Severity::Warning));
+    assert!(file.violations.is_empty(), "{:?}", file.violations);
+    assert_eq!(file.submodels.len(), 3);
     let model = &file.models[0];
-    assert!(model.pulldown.is_none() && model.ramp.is_none());
-    assert!(model.rising.is_empty() && model.falling.is_empty());
-    assert!(file.models[1].gnd_clamp.is_some());
-    // A keyword the submodel does not take still needs a [Model].
+    let rows: Vec<_> = model
+        .submodels
+        .iter()
+        .map(|added| (added.line, added.name, added.mode))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (58, "Dyn_clamp", SubmodelMode::All),
+            (59, "Bus_hold_1", SubmodelMode::NonDriving),
+            (60, "Fall_back_1", SubmodelMode::Driving)
+        ]
+    );
+    let [dynamic, bus_hold, fall_back] = &file.submodels[..] else {
+        panic!("three submodels");
+    };
+    assert_eq!((dynamic.line, dynamic.name), (63, "Dyn_clamp"));
+    assert_eq!(dynamic.submodel_type, Some("Dynamic_clamp"));
+    let spec = dynamic.spec.as_ref().unwrap();
+    assert_eq!(spec.line, 65);
+    assert_eq!(spec.v_trigger_f.as_ref().unwrap().value.typ, Some(1.4));
+    assert_eq!(spec.v_trigger_f.as_ref().unwrap().value.min, Some(1.2));
+    assert_eq!(spec.v_trigger_r.as_ref().unwrap().line, 68);
+    assert!(spec.off_delay.is_none());
+    let gnd_pulse = dynamic.gnd_pulse.as_ref().unwrap();
+    assert_eq!(gnd_pulse.line, 73);
+    assert_eq!(gnd_pulse.points.len(), 5);
+    assert_eq!(
+        (gnd_pulse.points[2].line, gnd_pulse.points[2].time),
+        (77, 2e-9)
+    );
+    assert_eq!(gnd_pulse.points[2].voltage, Corners::new(0.9, 0.8, 1.0));
+    assert_eq!(dynamic.power_pulse.as_ref().unwrap().line, 88);
+    let clamp = dynamic.gnd_clamp.as_ref().unwrap();
+    assert_eq!((clamp.line, clamp.rows.len()), (80, 5));
+    assert_eq!(clamp.rows[0].voltage, -3.3);
+    assert_eq!(dynamic.power_clamp.as_ref().unwrap().line, 95);
+    // The tables stay off the top-level model, which keeps its own.
+    assert_eq!(model.gnd_clamp.as_ref().unwrap().line, 45);
+    assert_eq!(model.gnd_clamp.as_ref().unwrap().rows.len(), 4);
+    assert_eq!(bus_hold.submodel_type, Some("Bus_hold"));
+    assert!(bus_hold.gnd_clamp.is_none() && bus_hold.gnd_pulse.is_none());
+    assert_eq!(fall_back.submodel_type, Some("Fall_back"));
+    // The [Submodel] the rows name, as the buffer module reads them.
+    let typed = file.models[0].model(&file.submodels);
+    let names: Vec<_> = typed
+        .submodels
+        .iter()
+        .map(|added| (added.submodel.name.as_str(), added.submodel.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Dyn_clamp", SubmodelType::DynamicClamp),
+            ("Bus_hold_1", SubmodelType::BusHold),
+            ("Fall_back_1", SubmodelType::FallBack)
+        ]
+    );
+    let clamp = &typed.submodels[0].submodel;
+    assert_eq!(clamp.v_trigger_r.unwrap().max, Some(4.3));
+    assert_eq!(clamp.gnd_clamp.as_ref().unwrap().len(), 5);
+    assert_eq!(clamp.power_pulse.as_ref().unwrap()[3].time, 10e-9);
+    assert_eq!(
+        clamp.power_pulse.as_ref().unwrap()[2].voltage,
+        Corners::new(-0.9, -1.0, -0.8)
+    );
+    assert!(typed.submodels[1].submodel.v_trigger_f.is_some());
+}
+
+#[test]
+fn submodel_references_names_and_types_report_their_line() {
+    let head = "[IBIS Ver] 7.2\n[Model] M\nModel_type I/O\nC_comp 1p NA NA\n\
+                [Voltage Range] 3.3 NA NA\n[Add Submodel]\n";
+    let tail = "[Submodel] S\nSubmodel_type Dynamic_clamp\n[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n";
+    // A row that names no [Submodel] is a violation at the row, in the
+    // model's name, and adds nothing to the model.
+    let text = format!("{head}S Non-Driving\nT All\n[End]\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let unknown: Vec<_> = file
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::UnknownSubmodel)
+        .map(|v| (v.line, v.item, v.owner))
+        .collect();
+    // Neither row names a [Submodel] of this file.
+    assert_eq!(unknown, [(7, "S", Some("M")), (8, "T", Some("M"))]);
+    let typed = file.models[0].model(&file.submodels);
+    assert_eq!(typed.submodels.len(), 0);
+    // A [Submodel] without its Submodel_type is a violation at its keyword,
+    // and one without a clamp or pulse table a second one.
+    let text = format!(
+        "{head}S Non-Driving\n[Submodel] S\n[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\n[End]\n"
+    );
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let items: Vec<_> = file
+        .violations
+        .iter()
+        .filter(|v| v.owner == Some("S"))
+        .map(|v| (v.line, v.kind, v.item, v.owner))
+        .collect();
+    assert_eq!(
+        items,
+        [(8, ViolationKind::Missing, "Submodel_type", Some("S"))]
+    );
+    let typed = file.models[0].model(&file.submodels);
+    assert!(typed.submodels.is_empty());
+    // Named by case (section 3.2 rule 1).
+    let text = format!("{head}s Non-Driving\n{tail}[End]\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file
+        .violations
+        .iter()
+        .any(|v| v.kind == ViolationKind::UnknownSubmodel && v.item == "s"));
+    // A dynamic clamp with a table meets the requirement; a submodel of
+    // another type needs none.
+    for (kind, required) in [
+        ("Dynamic_clamp", true),
+        ("Bus_hold", false),
+        ("Fall_back", false),
+    ] {
+        let text = format!("{head}S Non-Driving\n[Submodel] S\nSubmodel_type {kind}\n[End]\n");
+        let file = parse(text.as_bytes()).unwrap();
+        let missing = file
+            .violations
+            .iter()
+            .any(|v| v.line == 8 && v.item == "[GND Clamp]");
+        assert_eq!(required, missing, "{kind}");
+    }
+    let text = format!("{head}S Non-Driving\n{tail}{tail}");
+    assert_error(text.as_bytes(), 13, "Submodel", "duplicate [Submodel] name");
+    let name = "S".repeat(21);
+    let text =
+        format!("{head}S Non-Driving\n[Submodel] {name}\nSubmodel_type Dynamic_clamp\n[End]\n");
+    assert_error(text.as_bytes(), 8, "Submodel", "exceeds 20");
+    let text = format!("{head}S Non-Driving\n[Submodel] S\nSubmodel_type Dynamic\n[End]\n");
     assert_error(
-        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel] S\n[Voltage Range] 3.3 NA NA\n[End]\n",
-        4,
-        "Voltage Range",
+        text.as_bytes(),
+        9,
+        "Submodel",
+        "unknown Submodel_type value",
+    );
+    let text = format!("{head}S Non-Driving\n[Submodel] S\nC_comp 1p NA NA\n[End]\n");
+    assert_error(text.as_bytes(), 9, "Submodel", "unknown submodel parameter");
+}
+
+#[test]
+fn add_submodel_rows_take_a_name_and_a_mode_that_fit_the_model_type() {
+    let file = |model: &str, rows: &str| {
+        format!(
+            "[IBIS Ver] 7.2\n[File Name] f\n[File Rev] 1\n[Model] M\nModel_type {model}\n\
+             C_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n[Add Submodel]\n{rows}\
+             [Submodel] S\nSubmodel_type Dynamic_clamp\n[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n[End]\n"
+        )
+    };
+    // The mode cannot conflict with the model type (section 6.1).
+    for (kind, mode, reason) in [
+        ("Input", "Driving", "Driving mode conflicts"),
+        ("Input_diff", "Driving", "Driving mode conflicts"),
+        ("Terminator", "Driving", "Driving mode conflicts"),
+        ("Output", "Non-Driving", "Non-Driving mode conflicts"),
+        ("Output_diff", "Non-Driving", "Non-Driving mode conflicts"),
+    ] {
+        let text = file(kind, &format!("S {mode}\n"));
+        assert_error(text.as_bytes(), 9, "Add Submodel", reason);
+    }
+    for (kind, mode) in [
+        ("I/O", "Driving"),
+        ("I/O", "Non-Driving"),
+        ("3-state_diff", "All"),
+        ("Input", "Non-Driving"),
+        ("Input", "All"),
+        ("Output", "Driving"),
+        ("Output", "All"),
+        // An open output that is also an input has a non-driving state.
+        ("I/O_open_drain", "Non-Driving"),
+        ("I/O_open_sink", "Non-Driving"),
+        ("I/O_open_source", "Non-Driving"),
+    ] {
+        let text = file(kind, &format!("S {mode}\n"));
+        let parsed = parse(text.as_bytes()).unwrap();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{kind} {mode}: {:?}",
+            parsed.diagnostics
+        );
+        assert!(
+            parsed
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::UnknownSubmodel),
+            "{kind} {mode}: {:?}",
+            parsed.violations
+        );
+        assert_eq!(parsed.models[0].submodels[0].mode, mode_of(mode));
+    }
+    for (rows, reason) in [
+        ("S\n", "expected a submodel name and mode"),
+        ("S All extra\n", "expected a submodel name and mode"),
+        ("S Sometimes\n", "expected Driving, Non-Driving or All"),
+        ("S driving\n", "expected Driving, Non-Driving or All"),
+    ] {
+        let text = file("I/O", rows);
+        assert_error(text.as_bytes(), 9, "Add Submodel", reason);
+    }
+    for (kind, line, reason) in [
+        (
+            "Series",
+            6,
+            "not defined for a Series or Series_switch model",
+        ),
+        (
+            "Series_switch",
+            6,
+            "not defined for a Series or Series_switch model",
+        ),
+    ] {
+        let text = file(kind, "S All\n");
+        assert_error(text.as_bytes(), line + 2, "Add Submodel", reason);
+    }
+    let text = file("I/O", "S All\n[Add Submodel]\nS All\n");
+    assert_error(
+        text.as_bytes(),
+        10,
+        "Add Submodel",
+        "duplicate [Add Submodel]",
+    );
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Add Submodel]\nS All\n[End]\n",
+        2,
+        "Add Submodel",
         "preceding [Model]",
     );
+    // A bad row does not keep the good ones.
+    let text = file("I/O", "S All\nT Sometimes\n");
+    let parsed = parse(text.as_bytes()).unwrap_err().partial;
+    let names: Vec<_> = parsed.models[0]
+        .submodels
+        .iter()
+        .map(|added| added.name)
+        .collect();
+    assert_eq!(names, ["S"]);
+}
+
+#[test]
+fn submodel_spec_and_pulse_tables_report_their_line() {
+    let head = "[IBIS Ver] 7.2\n[Model] M\nModel_type I/O\nC_comp 1p NA NA\n\
+                [Voltage Range] 3.3 NA NA\n[Add Submodel]\nS All\n\
+                [Submodel] S\nSubmodel_type Dynamic_clamp\n";
+    let spec = "[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\nV_trigger_r 3.6 2.9 4.3\n";
+    let gnd_pulse = "[GND Pulse Table]\n0 0 0 0\n1n 0.9 0.8 1\n10n 0.9 0.8 1\n11n 0 0 0\n";
+    let clamp = "[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n";
+    for (keyword, text, line, reason) in [
+        (
+            "Submodel Spec",
+            format!("{spec}{spec}"),
+            13,
+            "duplicate [Submodel Spec]",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_f 1.4 1.2\n".to_owned(),
+            11,
+            "typ, min and max",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_f NA 1.2 1.6\n".to_owned(),
+            11,
+            "numeric typ",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_f = 1.4 1.2 1.6\n".to_owned(),
+            11,
+            "unexpected =",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_r 3.6 2.9 4.3\nV_trigger_r 3.6 2.9 4.3\n".to_owned(),
+            12,
+            "duplicate",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nOff_delay 5n 4n 6n\n".to_owned(),
+            11,
+            "Off_delay is only for a Bus_hold",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_x 1.4 1.2 1.6\n".to_owned(),
+            11,
+            "unknown submodel spec parameter",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 0 0\n".to_owned(),
+            10,
+            "at least 2 rows",
+        ),
+        (
+            "GND Pulse Table",
+            format!(
+                "[GND Pulse Table]\n{}",
+                (0..=100)
+                    .map(|k| format!("{k}n 0 0 0\n"))
+                    .collect::<String>()
+            ),
+            111,
+            "exceeds 100 rows",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 0 0\n1n 0.9 0.8 1\n1n 0 0 0\n".to_owned(),
+            13,
+            "must increase",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 0 0\n1n 0.9 0.8 1\n2n 0.5 0 0\n".to_owned(),
+            10,
+            "first and last typ offsets differ",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 NA NA\n1n 0 0.9 1\n2n 0 NA 0\n".to_owned(),
+            10,
+            "first and last max offsets differ",
+        ),
+        (
+            "GND Pulse Table",
+            format!("{gnd_pulse}{gnd_pulse}"),
+            15,
+            "duplicate [GND Pulse Table]",
+        ),
+        (
+            "GND Clamp",
+            format!("{clamp}{clamp}"),
+            13,
+            "duplicate [GND Clamp]",
+        ),
+    ] {
+        let text = format!("{head}{text}{clamp}[End]\n");
+        assert_error(text.as_bytes(), line, keyword, reason);
+    }
+    // A pulse table is started by its trigger, wherever the spec is.
+    for text in [
+        format!("{head}{spec}{gnd_pulse}"),
+        format!("{head}{gnd_pulse}{spec}"),
+    ] {
+        let text = format!("{text}{clamp}[End]\n");
+        let parsed = parse(text.as_bytes()).unwrap();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert!(parsed
+            .violations
+            .iter()
+            .all(|v| v.item != "[GND Clamp]" && v.item != "Submodel_type"));
+    }
+    let text = format!("{head}{gnd_pulse}{clamp}[End]\n");
+    assert_error(
+        text.as_bytes(),
+        8,
+        "Submodel",
+        "[GND Pulse Table] needs V_trigger_f",
+    );
+    // A trigger without its pulse table leaves the clamp static.
+    let text = format!("{head}{spec}{clamp}[End]\n");
+    let parsed = parse(text.as_bytes()).unwrap();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    // The submodel keywords need a [Submodel], and the model's a [Model].
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel Spec]\nV_trigger_f 1 1 1\n[End]\n",
+        3,
+        "Submodel Spec",
+        "preceding [Submodel]",
+    );
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Bus_hold\n[POWER Pulse Table]\n0 0 0 0\n1n 0 0 0\n[End]\n",
+        2,
+        "Submodel",
+        "needs V_trigger_r",
+    );
+    // Bus hold takes the Off_delay.
+    let bus = "[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Bus_hold\n[Submodel Spec]\nOff_delay 5n 4n 6n\n[End]\n";
+    assert!(parse(bus.as_bytes()).unwrap().diagnostics.is_empty());
+}
+
+fn mode_of(mode: &str) -> SubmodelMode {
+    match mode {
+        "Driving" => SubmodelMode::Driving,
+        "Non-Driving" => SubmodelMode::NonDriving,
+        _ => SubmodelMode::All,
+    }
 }
 
 #[test]
@@ -1808,7 +2236,8 @@ fn table_keywords_normalize_but_subparameter_names_do_not() {
 #[test]
 fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
     // linear.ibs states a [Ramp] and no waveform.
-    let model = parse(LINEAR.as_bytes()).unwrap().models[0].model();
+    let file = parse(LINEAR.as_bytes()).unwrap();
+    let model = file.models[0].model(&file.submodels);
     assert!(model.rising.is_empty() && model.falling.is_empty());
     assert_eq!(
         model.ramp,
@@ -1841,4 +2270,49 @@ fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
         derive_with_ramp(&model, Corner::Min, Edge::Rising),
         Err(Error::Missing(Missing::Table(TableKind::Pullup)))
     );
+}
+
+#[test]
+fn submodel_table_endpoints_and_structures_are_checked() {
+    let fixture = include_str!("fixtures/submodel.ibs");
+    let pulse = "[GND Pulse Table]\n0 0 NA 0\n1n 1 NA 1\n2n 0 NA 0\n";
+    let file = |table: &str| {
+        format!("[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Dynamic_clamp\n{table}[End]\n")
+    };
+    // A whole min or max column may be NA; an endpoint of a stated one, or
+    // of the typ column, may not.
+    let spec = "[Submodel Spec]\nV_trigger_f 1 NA NA\n";
+    assert!(parse(file(&format!("{spec}{pulse}")).as_bytes()).is_ok());
+    let text = file(&pulse.replace("1n 1 NA 1\n2n 0 NA 0", "1n 1 1 1\n2n 0 NA 0"));
+    assert_error(
+        text.as_bytes(),
+        5,
+        "GND Pulse Table",
+        "min value of an endpoint",
+    );
+    let text = file("[GND Clamp]\n-3.3 NA 0 0\n0 0 0 0\n");
+    assert_error(text.as_bytes(), 5, "GND Clamp", "typ value of an endpoint");
+    // A fall back has one output table, not both.
+    let text = fixture.replace(
+        "Submodel_type Fall_back\n",
+        "Submodel_type Fall_back\n[Pullup]\n0 0 NA NA\n1 -1m NA NA\n",
+    );
+    let parsed = parse(text.as_bytes()).unwrap();
+    assert!(parsed
+        .violations
+        .iter()
+        .any(|v| v.kind == ViolationKind::NotPermitted && v.owner == Some("Fall_back_1")));
+}
+
+#[test]
+fn duplicate_structural_submodel_keywords_report_the_second_line() {
+    for kind in ["Bus_hold", "Fall_back"] {
+        for keyword in ["Pullup", "Pulldown", "Ramp"] {
+            let text = format!(
+                "[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type {kind}\n\
+                [{keyword}]\n| first table\n[{keyword}]\n| second table\n[End]\n"
+            );
+            assert_error(text.as_bytes(), 6, keyword, "duplicate");
+        }
+    }
 }

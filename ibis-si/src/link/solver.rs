@@ -9,7 +9,7 @@ use super::{
     MAX_SAMPLES,
 };
 use crate::buffer::Missing as BufferMissing;
-use crate::buffer::{scan, time_fraction, Coefficients, Failure, Outside, Tables};
+use crate::buffer::{interval_fraction, scan, Coefficients, Failure, Outside, Tables};
 use crate::check::{Edge, TableKind};
 use crate::model::{Corner, Model};
 use Error::Invalid;
@@ -27,11 +27,15 @@ pub(super) struct Link<'a> {
     receivers: Vec<(usize, Reading)>,
 }
 
-/// Every node's pin trace, and the die trace of each node whose buffer sits
-/// behind a series element.
+/// Every node's pin trace, the die trace of each node whose buffer sits
+/// behind a series element, and each receiver's largest clamp current.
 pub(super) struct Traces {
     pub(super) pins: Vec<Vec<f64>>,
     pub(super) dies: Vec<Option<Vec<f64>>>,
+    /// For each receiver's node, the largest absolute clamp current its
+    /// die drew at a sample, with the dynamic clamps at the offset each
+    /// sample was solved with.
+    pub(super) clamp_peaks: Vec<Option<f64>>,
 }
 
 /// The rails and thresholds a receiver's report reads.
@@ -349,6 +353,22 @@ impl<'a> Link<'a> {
         if node.die.is_some() {
             return Err(Invalid("a node holds at most one buffer"));
         }
+        // A submodel that applies to the buffer's state here is either
+        // simulated, as a dynamic clamp on a receiver is, or refused.
+        let driving = !matches!(trace, Trace::Receiver(_));
+        if let Some(added) = model.unresolved_submodel(driving) {
+            return Err(Error::UnresolvedSubmodel {
+                name: added.name.clone(),
+                driving,
+            });
+        }
+        if let Some(added) = model.unsimulated_submodel(driving) {
+            return Err(Error::Submodel {
+                name: added.submodel.name.clone(),
+                kind: added.submodel.kind,
+                driving,
+            });
+        }
         let tables = match &trace {
             Trace::Receiver(corner) => Tables::clamps(model, *corner),
             Trace::Edge { coefficients, .. } => Tables::new(model, coefficients.corner),
@@ -382,6 +402,7 @@ impl<'a> Link<'a> {
             series,
             g_d: g_die,
             v: 0.0,
+            time_s: 0.0,
             cap_v: 0.0,
             inductor_i: 0.0,
         });
@@ -654,9 +675,10 @@ impl<'a> Link<'a> {
         }))
     }
 
-    /// Run every interval: each pin's trace, and each die's behind a
-    /// series element.
+    /// Run every interval: each pin's trace, each die's behind a series
+    /// element, and each receiver's largest clamp current.
     pub(super) fn trace(&mut self, samples: usize) -> Result<Traces, Error> {
+        let count = self.nodes.len();
         let mut traces = Traces {
             pins: self
                 .nodes
@@ -672,13 +694,37 @@ impl<'a> Link<'a> {
                         .and_then(|d| d.series.as_ref().map(|_| Vec::with_capacity(samples)))
                 })
                 .collect(),
+            clamp_peaks: vec![None; count],
         };
+        for &(index, _) in &self.receivers {
+            traces.clamp_peaks[index] = Some(0.0);
+        }
+        let mut step: Vec<(f64, Option<f64>)> = Vec::with_capacity(count);
         for k in 0..samples {
-            let step = self.step(k)?;
-            for ((pin, die), (v, v_die)) in traces.pins.iter_mut().zip(&mut traces.dies).zip(step) {
-                pin.push(v);
-                if let (Some(die), Some(v_die)) = (die, v_die) {
+            step.clear();
+            step.extend(self.step(k)?);
+            for (index, (v, v_die)) in step.drain(..).enumerate() {
+                traces.pins[index].push(v);
+                if let (Some(die), Some(v_die)) = (&mut traces.dies[index], v_die) {
                     die.push(v_die);
+                }
+                // The clamp current is read while the dynamic clamps hold
+                // the offset this sample was solved with.
+                if let Some(peak) = &mut traces.clamp_peaks[index] {
+                    let current = self.nodes[index]
+                        .die
+                        .as_ref()
+                        .ok_or(Invalid("a receiver lost its buffer"))?
+                        .tables
+                        .at(v_die.unwrap_or(v))
+                        .map_err(|outside| match outside {
+                            Outside::Table | Outside::NonFinite => Error::NonFinite,
+                        })?
+                        .clamps();
+                    if !current.is_finite() {
+                        return Err(Error::NonFinite);
+                    }
+                    *peak = peak.max(current.abs());
                 }
             }
         }
@@ -693,26 +739,13 @@ impl<'a> Link<'a> {
     ) -> Result<BTreeMap<String, ReceiverReport>, Error> {
         let mut reports = BTreeMap::new();
         for &(index, ref reading) in &self.receivers {
-            let die = self.nodes[index]
-                .die
-                .as_ref()
-                .ok_or(Invalid("a receiver lost its buffer"))?;
             let trace = traces.dies[index].as_deref().unwrap_or(&traces.pins[index]);
-            let mut clamp_peak_a = 0.0_f64;
-            for &v in trace {
-                let current = die
-                    .tables
-                    .at(v)
-                    .map_err(|outside| match outside {
-                        Outside::Table => Error::NonFinite,
-                        Outside::NonFinite => Error::NonFinite,
-                    })?
-                    .clamps();
-                if !current.is_finite() {
-                    return Err(Error::NonFinite);
-                }
-                clamp_peak_a = clamp_peak_a.max(current.abs());
-            }
+            let clamp_peak_a = traces
+                .clamp_peaks
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or(Invalid("a receiver lost its buffer"))?;
             let crossing = |threshold| Crossings::of(trace, net.step_s, threshold);
             reports.insert(
                 net.nodes[index].name.clone(),
@@ -1144,38 +1177,45 @@ impl<'a> Junction<'a> {
         if let Some(v) = self.pinned(drive) {
             self.v = v;
         } else if let Some(die) = &mut self.die {
+            die.enter(time_s);
             let state = die.trace.at(time_s);
-            match &die.series {
-                None => {
-                    // The buffer balances its tables at the midpoint time against
-                    // the rest of the node: its linear parts draw g·v − supply.
-                    let supply = self.incoming_i + self.g_source * drive - self.inductor_i;
-                    let capacitor = (self.g_c != 0.0).then_some((self.g_c, self.cap_v));
-                    self.v = die.tables.solve(
-                        &die.grid,
-                        die.range,
-                        state,
-                        capacitor,
-                        (self.g - self.g_c, supply),
-                    )?;
-                }
-                Some(series) => {
-                    // Behind a package the die balances its tables, its own
-                    // capacitance and the branch to the pin, which itself draws
-                    // what the node holds and the lines bring.
-                    let supply = self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
-                        - self.inductor_i;
-                    let (v_die, v_pin) = die.tables.solve_through(
-                        &die.grid,
-                        die.range,
-                        state,
-                        (die.g_d, die.cap_v),
-                        (series.g, series.bias * die.inductor_i),
-                        (self.g, supply),
-                    )?;
+            loop {
+                let (v_die, v_pin) = match &die.series {
+                    None => {
+                        let supply = self.incoming_i + self.g_source * drive - self.inductor_i;
+                        let capacitor = (self.g_c != 0.0).then_some((self.g_c, self.cap_v));
+                        let v = die.tables.solve(
+                            &die.grid,
+                            die.range,
+                            state,
+                            capacitor,
+                            (self.g - self.g_c, supply),
+                        )?;
+                        (v, v)
+                    }
+                    Some(series) => {
+                        // Behind a package the die balances its tables, its own
+                        // capacitance and the branch to the pin, which itself draws
+                        // what the node holds and the lines bring.
+                        let supply =
+                            self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
+                                - self.inductor_i;
+                        die.tables.solve_through(
+                            &die.grid,
+                            die.range,
+                            state,
+                            (die.g_d, die.cap_v),
+                            (series.g, series.bias * die.inductor_i),
+                            (self.g, supply),
+                        )?
+                    }
+                };
+                let Some(fraction) = die.next_crossing(v_die) else {
                     self.v = v_pin;
-                    die.advance(v_pin, v_die);
-                }
+                    die.commit(time_s, v_pin, v_die);
+                    break;
+                };
+                die.fire_at(fraction, time_s, v_die);
             }
         } else {
             self.v = self.supply(drive) / self.g;
@@ -1404,6 +1444,13 @@ impl Cluster {
                 b[row] += die.g_d * die.cap_v + source;
             }
         }
+        // The dynamic clamps are at the offset of this interval before the
+        // dies are read.
+        for &(j, _) in &self.dies {
+            if let Some(die) = &mut nodes[j].die {
+                die.enter(time_s);
+            }
+        }
         let mut v: Vec<f64> = self
             .inverse
             .iter()
@@ -1419,7 +1466,23 @@ impl Cluster {
                 .iter()
                 .map(|row| row.iter().zip(&open).map(|(g, v)| g * v).sum())
                 .collect();
-            let volts = self.solve_dies(nodes, &supply, time_s)?;
+            // Only commit the earliest event across the whole cluster.
+            // It can change the rest of every die's trial trajectory.
+            let volts = loop {
+                let volts = self.solve_dies(nodes, &supply, time_s)?;
+                let first = self
+                    .dies
+                    .iter()
+                    .zip(&volts)
+                    .filter_map(|(&(j, _), &v)| nodes[j].die.as_ref()?.next_crossing(v))
+                    .min_by(f64::total_cmp);
+                let Some(fraction) = first else { break volts };
+                for (&(j, _), &volt) in self.dies.iter().zip(&volts) {
+                    if let Some(die) = &mut nodes[j].die {
+                        die.fire_at(fraction, time_s, volt);
+                    }
+                }
+            };
             // What each die draws, from the linear side of its equation.
             let currents: Vec<f64> = self
                 .seen
@@ -1443,9 +1506,7 @@ impl Cluster {
         for &(j, row) in &self.dies {
             let pin = nodes[j].v;
             if let Some(die) = &mut nodes[j].die {
-                if die.series.is_some() {
-                    die.advance(pin, v[row]);
-                }
+                die.commit(time_s, pin, v[row]);
             }
         }
         for &c in &self.channels {
@@ -1616,8 +1677,10 @@ struct Die<'a> {
     series: Option<Series>,
     /// The die capacitance as `2C/dt`, when the die is behind a series element.
     g_d: f64,
-    /// The die voltage at the interval's midpoint.
+    /// Last accepted die voltage and time: the DC point, a midpoint, or an
+    /// interpolated crossing while solving the current interval.
     v: f64,
+    time_s: f64,
     /// The die capacitance's voltage at the start of the interval.
     cap_v: f64,
     /// The series inductor's current at the start of the interval, from the
@@ -1626,17 +1689,50 @@ struct Die<'a> {
 }
 
 impl Die<'_> {
-    /// Advance the states of a die behind a series element past an interval
-    /// with the pin at `v_pin` and the die at `v_die`.
-    fn advance(&mut self, v_pin: f64, v_die: f64) {
+    /// Bring the die's dynamic clamps into the interval whose midpoint is
+    /// `time_s`, at the offset this long since each trigger.
+    fn enter(&mut self, time_s: f64) {
+        if self.tables.retime(time_s) {
+            self.regrid();
+        }
+    }
+
+    fn next_crossing(&self, trial: f64) -> Option<f64> {
+        self.tables.next_crossing(self.v, trial)
+    }
+
+    /// Advance this die along the accepted part of the trial segment and
+    /// start any pulses at its end. Coupled dies advance to the same time,
+    /// including those whose own pulses did not fire.
+    fn fire_at(&mut self, fraction: f64, time_s: f64, trial: f64) {
+        let crossing_s = self.time_s + fraction * (time_s - self.time_s);
+        if self
+            .tables
+            .fire_at(self.v, trial, fraction, crossing_s, time_s)
+        {
+            self.regrid();
+        }
+        self.time_s = crossing_s;
+        self.v = (1.0 - fraction) * self.v + fraction * trial;
+    }
+
+    fn regrid(&mut self) {
+        let (low, high) = self.tables.range();
+        self.grid = self.tables.grid(low, high);
+    }
+
+    /// Save the midpoint and advance the reactive state once the interval
+    /// has been solved with all its triggers.
+    fn commit(&mut self, time_s: f64, v_pin: f64, v_die: f64) {
         self.v = v_die;
+        self.time_s = time_s;
         if let Some(series) = &self.series {
             if series.inductive {
                 let current = series.g * (v_pin - v_die) + series.bias * self.inductor_i;
                 self.inductor_i += 2.0 * (current - self.inductor_i);
             }
+            self.cap_v += 2.0 * (v_die - self.cap_v);
         }
-        self.cap_v += 2.0 * (v_die - self.cap_v);
     }
 }
 
@@ -1785,7 +1881,7 @@ impl Transition<'_> {
         let Some(continuation) = self.continuation.as_ref().filter(|_| trace_time < end_s) else {
             return self.coefficients.at(trace_time);
         };
-        let progress = time_fraction(trace_time, self.reference_s, end_s);
+        let progress = interval_fraction(trace_time, self.reference_s, end_s);
         let remaining = 1.0 - progress;
         match *continuation {
             Continuation::Matched { offset } => {
@@ -1869,7 +1965,7 @@ impl<'a> SwitchingEdge<'a> {
         // The crossing is on the segment immediately before the new
         // record, even if there were dips since the previous record.
         let before = after - 1;
-        let fraction = time_fraction(level, self.level_at(before), self.level_at(after));
+        let fraction = interval_fraction(level, self.level_at(before), self.level_at(after));
         let times = self.coefficients.times();
         let matched = (times[before] * (1.0 - fraction) + times[after] * fraction)
             .clamp(times[before], times[after]);
