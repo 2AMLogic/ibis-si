@@ -9,7 +9,7 @@ use ibis_si::check::Edge;
 use ibis_si::equalize::{Ctle, Dfe, Ffe};
 use ibis_si::eye::WaveformRequest;
 use ibis_si::link::{
-    simulate_json, Channel, Driver, Error, Line, Netlist, Node, Package, PatternDriver, Pole,
+    simulate_json, Channel, Driver, Error, Line, Netlist, Node, Package, Pair, PatternDriver, Pole,
     Receiver, Source, Waveform, MAX_SAMPLES,
 };
 use ibis_si::model::{
@@ -154,6 +154,7 @@ fn net(step_s: f64, samples: usize, nodes: Vec<Node>) -> Netlist {
         samples,
         nodes,
         lines: Vec::new(),
+        pair: None,
     }
 }
 
@@ -330,6 +331,24 @@ fn invalid_models_and_topologies_are_typed_errors() {
     let series = channel(&PAIR, &[(0, Some(1), Rl(1.0, 1e-9))]);
     let error = run(&floating, &series).unwrap_err();
     assert!(error.to_string().contains("undetermined"), "{error}");
+    // A coupled pair is the whole link, so it takes no channels.
+    let mut coupled = net(
+        1e-11,
+        10,
+        ["tx", "rx", "txn", "rxn"].map(|n| load(n, 50.0)).into(),
+    );
+    coupled.pair = Some(Pair {
+        from: ["tx".into(), "txn".into()],
+        to: ["rx".into(), "rxn".into()],
+        z_even_ohm: 60.0,
+        z_odd_ohm: 40.0,
+        delay_even_s: 1e-10,
+        delay_odd_s: 1e-10,
+        r_cross_ohm: None,
+    });
+    coupled.simulate().unwrap();
+    let error = run(&coupled, &good).unwrap_err();
+    assert!(error.to_string().contains("coupled pair"), "{error}");
 }
 
 /// `Re Y(jω)` of a one-port, directly from its terms.

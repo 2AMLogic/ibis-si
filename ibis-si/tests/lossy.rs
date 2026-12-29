@@ -76,6 +76,7 @@ fn stepped(rs: f64, volts: f64, load: Node, line: Line, dt: f64, samples: usize)
             load,
         ],
         lines: vec![line],
+        pair: None,
     }
 }
 

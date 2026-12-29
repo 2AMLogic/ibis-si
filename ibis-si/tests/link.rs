@@ -1,7 +1,7 @@
 use ibis_si::buffer::{Error as BufferError, Missing};
 use ibis_si::link::{
-    simulate_json, Error, Line, Netlist, Node, Package, Receiver, Source, Waveform, MAX_CROSSINGS,
-    MAX_SAMPLES,
+    simulate_json, Error, Line, Netlist, Node, Package, Pair, Receiver, Source, Waveform,
+    MAX_CROSSINGS, MAX_SAMPLES,
 };
 use ibis_si::model::{Corner, Corners, IvPoint, Model};
 use ibis_si::parse::{parse, PackageError};
@@ -40,6 +40,7 @@ fn single_line(rs: f64, load: Node) -> Netlist {
             load,
         ],
         lines: vec![line("tx", "rx", 50.0, 1e-9)],
+        pair: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn numerical_link_errors_report_the_failing_sample() {
             },
         ],
         lines: vec![line("tx", "rx", 50.0, step)],
+        pair: None,
     };
     // The incident voltage reaches rx just as its ideal source drives
     // the opposite voltage. Both node voltages are finite, but v - a is not.
@@ -1032,4 +1034,240 @@ fn receiver_from_a_file_runs_with_its_own_package_and_thresholds() {
     let a = serde_json::to_vec(&wave).unwrap();
     let b = serde_json::to_vec(&net.simulate_with(None, &[receiver]).unwrap()).unwrap();
     assert_eq!(a, b);
+}
+
+// The coupled pair of the analytic cases: the modes differ in impedance and
+// delay, and neither end is matched to either.
+const Z_EVEN: f64 = 75.0;
+const Z_ODD: f64 = 30.0;
+const EVEN_STEPS: usize = 15;
+const ODD_STEPS: usize = 10;
+const PAIR_RS: f64 = 50.0;
+const PAIR_RG: f64 = 100.0;
+
+fn coupled(volts: [f64; 2], r_cross_ohm: Option<f64>) -> Netlist {
+    let driven = |name: &str, volts| Node {
+        source: Some(Source {
+            volts,
+            r_ohm: PAIR_RS,
+            start: 0,
+            stop: None,
+        }),
+        ..node(name)
+    };
+    let loaded = |name: &str| Node {
+        r_ohm: Some(PAIR_RG),
+        ..node(name)
+    };
+    Netlist {
+        step_s: 1e-10,
+        samples: 120,
+        nodes: vec![
+            driven("txp", volts[0]),
+            driven("txn", volts[1]),
+            loaded("rxp"),
+            loaded("rxn"),
+        ],
+        lines: vec![],
+        pair: Some(Pair {
+            from: ["txp".into(), "txn".into()],
+            to: ["rxp".into(), "rxn".into()],
+            z_even_ohm: Z_EVEN,
+            z_odd_ohm: Z_ODD,
+            delay_even_s: EVEN_STEPS as f64 * 1e-10,
+            delay_odd_s: ODD_STEPS as f64 * 1e-10,
+            r_cross_ohm,
+        }),
+    }
+}
+
+/// The bounce diagram of one mode under a step of `volts`: the near and far
+/// voltages at sample `k`.
+fn bounce(volts: f64, z: f64, delay: usize, load: f64, k: usize) -> (f64, f64) {
+    let launched = volts * z / (z + PAIR_RS);
+    let gamma_l = (load - z) / (load + z);
+    let gamma_s = (PAIR_RS - z) / (PAIR_RS + z);
+    let (mut near, mut far) = (launched, 0.0);
+    let mut wave = launched;
+    let mut arrival = delay;
+    while arrival <= k {
+        far += wave * (1.0 + gamma_l);
+        if arrival + delay <= k {
+            near += wave * gamma_l * (1.0 + gamma_s);
+        }
+        wave *= gamma_l * gamma_s;
+        arrival += 2 * delay;
+    }
+    (near, far)
+}
+
+/// Every sample of all four conductor ends against the two bounce diagrams.
+fn check_modes(volts: [f64; 2], r_cross: Option<f64>) -> Waveform {
+    let w = coupled(volts, r_cross).simulate().unwrap();
+    let odd_load = r_cross.map_or(PAIR_RG, |rx| 1.0 / (1.0 / PAIR_RG + 2.0 / rx));
+    for k in 0..120 {
+        let even = bounce((volts[0] + volts[1]) / 2.0, Z_EVEN, EVEN_STEPS, PAIR_RG, k);
+        let odd = bounce((volts[0] - volts[1]) / 2.0, Z_ODD, ODD_STEPS, odd_load, k);
+        check(&w, "txp", k, even.0 + odd.0, 1e-12);
+        check(&w, "txn", k, even.0 - odd.0, 1e-12);
+        check(&w, "rxp", k, even.1 + odd.1, 1e-12);
+        check(&w, "rxn", k, even.1 - odd.1, 1e-12);
+    }
+    w
+}
+
+fn first_arrival(trace: &[f64]) -> Option<usize> {
+    trace.iter().position(|v| v.abs() > 1e-12)
+}
+
+#[test]
+fn coupled_modes_reflect_and_arrive_separately() {
+    for r_cross in [None, Some(120.0), Some(40.0)] {
+        // Balanced excitation is all odd mode.
+        let w = check_modes([1.0, -1.0], r_cross);
+        assert_eq!(first_arrival(&w.volts["rxp"]), Some(ODD_STEPS));
+        for (p, n) in w.volts["rxp"].iter().zip(&w.volts["rxn"]) {
+            assert!((p + n).abs() < 1e-12);
+        }
+        // Equal polarity is all even mode.
+        let w = check_modes([1.0, 1.0], r_cross);
+        assert_eq!(first_arrival(&w.volts["rxp"]), Some(EVEN_STEPS));
+        assert_eq!(w.volts["rxp"], w.volts["rxn"]);
+        // One driven conductor excites both, and both arrivals show.
+        let w = check_modes([1.0, 0.0], r_cross);
+        for name in ["rxp", "rxn"] {
+            let trace = &w.volts[name];
+            assert_eq!(first_arrival(trace), Some(ODD_STEPS));
+            assert!((trace[EVEN_STEPS] - trace[EVEN_STEPS - 1]).abs() > 0.1);
+        }
+    }
+}
+
+#[test]
+fn cross_resistor_loads_only_the_odd_mode() {
+    let run = |volts, rx| coupled(volts, rx).simulate().unwrap().volts;
+    let (a, b) = (run([1.0, -1.0], Some(120.0)), run([1.0, -1.0], Some(40.0)));
+    assert!((a["rxp"][ODD_STEPS] - b["rxp"][ODD_STEPS]).abs() > 0.1);
+    let open = run([1.0, 1.0], None);
+    for rx in [120.0, 40.0, 1e-9] {
+        for (name, trace) in run([1.0, 1.0], Some(rx)) {
+            for (v, expected) in trace.iter().zip(&open[&name]) {
+                assert!((v - expected).abs() < 1e-12, "{name} with {rx} ohms");
+            }
+        }
+    }
+}
+
+#[test]
+fn coupled_ends_with_a_short_or_ideal_source_on_one_conductor() {
+    // With equal modes the conductors are uncoupled 50 ohm lines. A short on
+    // rxn leaves rxp loaded by the cross resistor alone, which matches it.
+    let mut net = coupled([1.0, 0.0], Some(50.0));
+    let pair = net.pair.as_mut().unwrap();
+    (pair.z_even_ohm, pair.z_odd_ohm) = (50.0, 50.0);
+    pair.delay_even_s = pair.delay_odd_s;
+    for (live, shorted, volts) in [(2, 3, [1.0, 0.0]), (3, 2, [0.0, 1.0])] {
+        net.nodes[live].r_ohm = None;
+        net.nodes[shorted].r_ohm = Some(0.0);
+        for (node, volts) in net.nodes.iter_mut().zip(volts) {
+            node.source.as_mut().unwrap().volts = volts;
+        }
+        let w = net.simulate().unwrap();
+        let (live, shorted) = (&net.nodes[live].name, &net.nodes[shorted].name);
+        for k in 0..120 {
+            check(&w, shorted, k, 0.0, 0.0);
+            check(&w, live, k, if k < ODD_STEPS { 0.0 } else { 0.5 }, 1e-12);
+        }
+    }
+    // Ideal sources hold both near conductors whatever the pair draws.
+    let mut net = coupled([1.0, -1.0], Some(120.0));
+    for node in &mut net.nodes[..2] {
+        node.source.as_mut().unwrap().r_ohm = 0.0;
+    }
+    let w = net.simulate().unwrap();
+    for k in 0..120 {
+        check(&w, "txp", k, 1.0, 0.0);
+        check(&w, "txn", k, -1.0, 0.0);
+    }
+    // The doubled odd-mode wave into 100 ∥ 60 = 37.5 ohms.
+    check(&w, "rxp", ODD_STEPS, 2.0 * 37.5 / 67.5, 1e-12);
+}
+
+#[test]
+fn coupled_pair_from_json_matches_rust() {
+    let json = r#"{
+        "step_s": 1e-10, "samples": 120,
+        "nodes": [
+            {"name":"txp", "source":{"volts":1, "r_ohm":50}},
+            {"name":"txn", "source":{"volts":0, "r_ohm":50}},
+            {"name":"rxp", "r_ohm":100},
+            {"name":"rxn", "r_ohm":100}
+        ],
+        "lines": [],
+        "pair": {"from":["txp","txn"], "to":["rxp","rxn"],
+            "z_even_ohm":75, "z_odd_ohm":30,
+            "delay_even_s":1.5e-9, "delay_odd_s":1e-9, "r_cross_ohm":120}
+    }"#;
+    let expected = coupled([1.0, 0.0], Some(120.0)).simulate().unwrap();
+    assert_eq!(
+        simulate_json(json).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    for (from, to) in [
+        (r#""from":["txp","txn"]"#, r#""from":["txp"]"#),
+        (r#""from":["txp","txn"]"#, r#""from":["txp","txn","rxp"]"#),
+        (r#""z_odd_ohm":30,"#, ""),
+        (r#""r_cross_ohm":120"#, r#""r_cross":120"#),
+    ] {
+        assert!(json.contains(from));
+        assert!(matches!(
+            simulate_json(&json.replace(from, to)),
+            Err(Error::Json(_))
+        ));
+    }
+}
+
+#[test]
+fn coupled_pair_rejects_invalid_parameters_and_topologies() {
+    let rejected = |edit: &dyn Fn(&mut Netlist)| {
+        let mut net = coupled([1.0, -1.0], Some(100.0));
+        edit(&mut net);
+        assert!(matches!(net.simulate(), Err(Error::Invalid(_))));
+    };
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        rejected(&|net| net.pair.as_mut().unwrap().z_even_ohm = bad);
+        rejected(&|net| net.pair.as_mut().unwrap().z_odd_ohm = bad);
+        rejected(&|net| net.pair.as_mut().unwrap().r_cross_ohm = Some(bad));
+    }
+    for bad in [0.0, -1e-9, 0.99e-10, f64::NAN, f64::INFINITY] {
+        rejected(&|net| net.pair.as_mut().unwrap().delay_even_s = bad);
+        rejected(&|net| net.pair.as_mut().unwrap().delay_odd_s = bad);
+    }
+    // Repeated within an end and across them, and a name with no node.
+    rejected(&|net| net.pair.as_mut().unwrap().from[1] = "txp".into());
+    rejected(&|net| net.pair.as_mut().unwrap().to[0] = "txp".into());
+    rejected(&|net| net.pair.as_mut().unwrap().to[1] = "gone".into());
+    rejected(&|net| net.lines.push(line("txp", "rxp", 50.0, 1e-9)));
+    rejected(&|net| net.nodes.push(node("extra")));
+    rejected(&|net| {
+        net.nodes.pop();
+    });
+    // Four nodes and no lines is not a link without a pair.
+    rejected(&|net| net.pair = None);
+    // Buffers on a pair are not simulated, and never silently dropped.
+    let model = Model::default();
+    let receiver = Receiver {
+        node: "rxp",
+        model: &model,
+        corner: Corner::Typ,
+        package: None,
+        vinl: None,
+        vinh: None,
+    };
+    assert!(matches!(
+        coupled([1.0, -1.0], None).simulate_with(None, &[receiver]),
+        Err(Error::Invalid(
+            "buffers on a coupled pair are not supported"
+        ))
+    ));
 }
