@@ -1,5 +1,5 @@
-//! Check an eye against a keep-out polygon and voltage rails, with the four
-//! high-speed templates of USB 2.0.
+//! Check an eye against a keep-out polygon and voltage rails, with the
+//! high-speed and full-speed templates of USB 2.0.
 //!
 //! ```
 //! use ibis_si::eye::{mask, WaveformRequest};
@@ -28,8 +28,10 @@
 //! Mask voltages are compared directly with the eye's voltages, so both must
 //! have the same reference. For USB high speed that is the differential
 //! voltage `D+ - D-` at the template's test plane: levels such as
-//! `low_v = -0.4` and `high_v = 0.4`, and a threshold of zero. A
-//! single-ended or unscaled eye gives a meaningless result.
+//! `low_v = -0.4` and `high_v = 0.4`, and a threshold of zero. For USB full
+//! speed it is one conductor against ground ([USB 2.0 full
+//! speed](#usb-20-full-speed)). An eye on another reference, or unscaled,
+//! gives a meaningless result.
 //!
 //! # Phase
 //!
@@ -101,6 +103,64 @@
 //!
 //! A passing report says the supplied signal meets the template's geometry.
 //! It is not certification, and not a test that a receiver recovers data.
+//!
+//! # USB 2.0 full speed
+//!
+//! [`usb_full_speed`] gives the full-speed transmit template of USB-IF
+//! Compliance Update 93: a keep-out hexagon and rails of −0.90 V and
+//! 4.40 V. Its chart starts at the nominal bit boundary, so a vertex's
+//! phase is its chart time over the nominal UI of `1 / 12e6` s. The left
+//! slope takes 12.95 ns and the right 5.20 ns, so the template is not
+//! symmetric in time.
+//!
+//! The eye is one conductor, `D+` or `D-`, in absolute volts against local
+//! ground at the probe point of the USB-IF setup for the direction under
+//! test, from the [USB-IF Full and Low Speed Compliance Test Procedure](https://usb.org/sites/default/files/USB-IFTestProc1_3.pdf),
+//! Rev. 1.3:
+//!
+//! - a device transmitting upstream (§ B.6.3.1): the device reaches
+//!   section 1 of the SQiDD board through a known-good 5 m full-speed
+//!   cable, and the probes are that section's `D+` and `D-`;
+//! - a host or hub transmitting downstream (§§ B.3.3.2 and B.5.3.2): the
+//!   port under test reaches section 3 of the SQiDD board through a 5 m
+//!   cable, the probes are that section's, and a full-speed test device
+//!   is downstream of it. The procedure reports a hub's eye for
+//!   information only.
+//!
+//! Supply volts as a calibrated oscilloscope reads them at the probe
+//! point, with any probe attenuation divided out. The procedure warms the
+//! scope up, runs its signal path compensation and zeroes the channels
+//! before capturing. In `bits`, a one is a bit time with the conductor
+//! high and a zero one with it low, whatever the line state: for `D+` a
+//! one is the J state, for `D-` the K state. Supply `1 / 12e6` as `ui_s`
+//! and put the nominal bit boundary at phase 0, which for a [waveform
+//! eye](super::WaveformRequest) is a `center_s` of zero with the right
+//! `alignment_delay_s`. Do not supply `D+ - D-`.
+//!
+//! ```
+//! # use ibis_si::eye::{mask, WaveformRequest};
+//! // D+ in volts against ground at the probe point, eight samples per UI.
+//! # let bits = [false, true, false, true, false];
+//! # let samples: Vec<f64> = bits
+//! #     .iter()
+//! #     .flat_map(|&bit| [if bit { 3.3 } else { 0.3 }; 8])
+//! #     .collect();
+//! let ui_s = 1.0 / 12e6;
+//! let request = WaveformRequest {
+//!     samples: &samples, bits: &bits, step_s: ui_s / 8.0, ui_s,
+//!     first_sample_s: 0.0, alignment_delay_s: 0.0,
+//!     skip_bits: 1, threshold_v: 1.8,
+//! };
+//! let envelopes = request.envelopes(0.0)?;
+//! let report = mask::usb_full_speed().check(&envelopes.eye(ui_s, 0.0))?;
+//! assert!(report.pass);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A passing report describes the geometry of the supplied eye against the
+//! template. The procedure also judges crossover, EOP, the receiver, the
+//! signal rate and jitter, with analysis software of its own. A pass here
+//! is none of those, and is not certification.
 
 use std::{fmt, ops::RangeInclusive};
 
@@ -180,6 +240,31 @@ pub fn usb_high_speed(template: Template) -> Mask {
         ],
         lower_rail_v: Some(-rail),
         upper_rail_v: Some(rail),
+    }
+}
+
+/// The full-speed transmit template of USB-IF Compliance Update 93, in the
+/// volts of one conductor against ground. See [USB 2.0 full
+/// speed](#usb-20-full-speed) in the module documentation.
+pub fn usb_full_speed() -> Mask {
+    // Chart time in ns of one unit interval at 12 Mb/s.
+    const UI_NS: f64 = 1e9 / 12e6;
+    let vertex = |t_ns: f64, voltage_v: f64| Vertex {
+        phase_ui: t_ns / UI_NS,
+        voltage_v,
+    };
+    // The keep-out outline in chart order, from the nominal bit boundary.
+    Mask {
+        polygon: vec![
+            vertex(8.20, 1.65),
+            vertex(21.15, 2.50),
+            vertex(69.93, 2.50),
+            vertex(75.13, 1.65),
+            vertex(69.93, 0.80),
+            vertex(21.15, 0.80),
+        ],
+        lower_rail_v: Some(-0.90),
+        upper_rail_v: Some(4.40),
     }
 }
 
