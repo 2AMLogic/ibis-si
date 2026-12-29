@@ -31,7 +31,8 @@ class Recipes(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # The guides compare physical paths; TMPDIR may be a symlink.
+        self.root = Path(tmp.name).resolve()
         self.repo = self.root / "primary"
         self.land = self.root / "tooling"
         self.apply = self.root / "update-tools-loom-fixture" / "worktree"

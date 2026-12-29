@@ -87,7 +87,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   release_prune_locks() {
     local i
     for ((i=${#held_locks[@]}-1; i>=0; i--)); do
-      release_lock "${held_locks[i]}" || echo "Could not release ${held_locks[i]}" >&2
+      release_lock "${held_locks[i]}" || echo "Could not release lock directory ${held_locks[i]%/*}" >&2
     done
   }
   take_lock() {
@@ -251,6 +251,15 @@ commit and its ref in place.
 
 - The repository-wide writer lock covers the occupancy checks, ref deletion and
   config cleanup. A busy or stale lock returns KEEP. Only its owner releases it.
+  **These locks are directories**, so `rm -f .git/index.lock` does not clear
+  one. A run killed before its cleanup (`SIGKILL`, out of memory, host loss)
+  leaves them behind. Confirm no prune, landing or Git process is still using
+  the repository, then remove the reported lock with `rmdir`, marker first:
+  `rmdir -- <lock>/owner.<suffix> <lock>`. If it has no `owner.*` entry, use
+  `rmdir -- <lock>`. Check `<common-git-dir>/repo-worktree-write.lock`,
+  `<common-git-dir>/config.lock`, `<common-git-dir>/index.lock` and
+  `<common-git-dir>/worktrees/<name>/index.lock`. A lock that is a regular file
+  belongs to Git or another tool, not to this block.
   The block also holds the existing worktrees' index locks through the scan
   and ref deletion. A busy index keeps the branch, including when `git switch`
   is paused in a checkout filter and has yet to update `HEAD`.

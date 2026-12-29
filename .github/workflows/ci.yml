@@ -91,6 +91,14 @@ jobs:
         env:
           IBISCHK: ibischk
 
+  repo-skills:
+    name: repo skills regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/repo-skills-regression.py -v
+
   licence:
     name: licence gate
     runs-on: ubuntu-24.04
