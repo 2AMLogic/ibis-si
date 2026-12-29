@@ -57,13 +57,14 @@
 //! first subtract the target from the mass of the levels below the threshold
 //! plus half the mass of any level on it, which is that level's exact
 //! contribution. Then we add the noise tails of the levels above and
-//! subtract those of the levels below. Equal masses at equal distances on
-//! the two sides cancel and are left out. A small tail is therefore not
-//! rounded away against a much larger mass. If the mass equals the target,
-//! the two tail sums are compared by their logarithms, which do not
-//! underflow. The
-//! bathtub reports each probability as a direct lower-tail sum in `f64`, so
-//! with noise it can round to the target on a phase that is not open.
+//! subtract those of the levels below. Levels at equal distances share
+//! the same Gaussian tail, so their masses are subtracted before evaluating
+//! that tail. If the discrete mass equals the target, we divide every
+//! surviving term by the Gaussian tail of the nearest surviving level.
+//! These ratios remain useful even when the absolute tails underflow.
+//! A tie with voltage distances outside the finite range may return an
+//! error. The bathtub reports each probability as a direct lower-tail sum
+//! in `f64`, so an above-budget error can round to the target.
 //!
 //! Height is the greatest signed difference (one boundary minus zero
 //! boundary), with the peak analysis's phase tie rule. Width is the
@@ -98,6 +99,7 @@
 
 use super::{Error, Pulse, Request, Width};
 use serde::Serialize;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -237,39 +239,57 @@ fn normal_tail(z: f64) -> f64 {
 /// Relative distance from a target within which a discrete mass equals it.
 const TIE: f64 = f64::EPSILON / (1u64 << 28) as f64; // 2^-80
 
-/// A probability mass as an unevaluated sum `hi + lo` (double-double), so
-/// that sums of many binary fractions can still be compared with a target.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Mass {
+/// An unevaluated sum `hi + lo` (double-double). The second component keeps
+/// small probability residuals and the rounding error of voltage differences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+struct DoubleDouble {
     hi: f64,
     lo: f64,
 }
 
-impl Mass {
+type Mass = DoubleDouble;
+
+impl DoubleDouble {
     fn new(hi: f64, lo: f64) -> Self {
         let sum = hi + lo;
-        Mass {
+        Self {
             hi: sum,
             lo: lo - (sum - hi),
         }
     }
 
-    fn add(self, other: Mass) -> Self {
+    fn add(self, other: Self) -> Self {
         let sum = self.hi + other.hi;
         let part = sum - self.hi;
         let error = (self.hi - (sum - part)) + (other.hi - part);
-        Mass::new(sum, error + self.lo + other.lo)
+        Self::new(sum, error + self.lo + other.lo)
+    }
+
+    fn sub(self, other: Self) -> Self {
+        self.add(Self {
+            hi: -other.hi,
+            lo: -other.lo,
+        })
+    }
+
+    fn distance(upper: f64, lower: f64) -> Self {
+        let hi = upper - lower;
+        if hi.is_finite() {
+            Self::new(upper, 0.0).sub(Self::new(lower, 0.0))
+        } else {
+            Self { hi, lo: 0.0 }
+        }
     }
 
     fn scale(self, factor: f64) -> Self {
         let product = self.hi * factor;
         let error = self.hi.mul_add(factor, -product);
-        Mass::new(product, self.lo.mul_add(factor, error))
+        Self::new(product, self.lo.mul_add(factor, error))
     }
 
-    fn times(self, other: Mass) -> Self {
+    fn times(self, other: Self) -> Self {
         let product = self.scale(other.hi);
-        Mass::new(product.hi, self.hi.mul_add(other.lo, product.lo))
+        Self::new(product.hi, self.hi.mul_add(other.lo, product.lo))
     }
 }
 
@@ -335,7 +355,7 @@ impl Histogram {
                 total = total.add(p);
                 Ok(Atom {
                     level,
-                    mass: p.hi,
+                    mass: p,
                     cumulative: total,
                 })
             })
@@ -347,7 +367,7 @@ impl Histogram {
 struct Atom {
     /// Voltage before addition of independent Gaussian noise.
     level: f64,
-    mass: f64,
+    mass: Mass,
     /// Mass at this level and all lower ones.
     cumulative: Mass,
 }
@@ -373,7 +393,7 @@ impl Rail {
         } else {
             self.atoms
                 .iter()
-                .map(|a| a.mass * normal_tail((a.level - threshold) / sigma))
+                .map(|a| a.mass.hi * normal_tail((a.level - threshold) / sigma))
                 .sum()
         };
         sum.min(1.0)
@@ -381,7 +401,7 @@ impl Rail {
 
     /// Whether [`Self::cdf`] is at most `target`, decided without adding
     /// small noise tails to a much larger mass.
-    fn meets(&self, threshold: f64, sigma: f64, target: f64) -> bool {
+    fn meets(&self, threshold: f64, sigma: f64, target: f64) -> Result<bool, Error> {
         let start = self.atoms.partition_point(|a| a.level < threshold);
         let end = self.atoms.partition_point(|a| a.level <= threshold);
         let mass = if sigma == 0.0 {
@@ -390,49 +410,44 @@ impl Rail {
             // A level on the threshold counts exactly half its mass.
             self.cumulative(start).add(self.cumulative(end)).scale(0.5)
         };
-        let mut excess = mass.add(Mass::new(-target, 0.0)).hi;
-        if excess.abs() <= target * TIE {
-            excess = 0.0;
-        }
+        let excess = mass.sub(Mass::new(target, 0.0));
+        let tied = excess.hi.abs() <= target * TIE;
         if sigma == 0.0 {
-            return excess <= 0.0;
+            return Ok(tied || excess.hi < 0.0);
         }
-        // Distance to each level in noise standard deviations.
-        let z = |a: &Atom| (a.level - threshold).abs() / sigma;
-        let (below, above) = (&self.atoms[..start], &self.atoms[end..]);
-        // The nearest pairs that cancel exactly would only hide smaller terms.
-        let pairs = below
-            .iter()
-            .rev()
-            .zip(above)
-            .take_while(|&(b, a)| b.mass == a.mass && z(b) == z(a))
-            .count();
-        let (below, above) = (&below[..below.len() - pairs], &above[pairs..]);
-        if excess != 0.0 {
-            let tails =
-                |atoms: &[Atom]| -> f64 { atoms.iter().map(|a| a.mass * normal_tail(z(a))).sum() };
-            excess + tails(above) - tails(below) <= 0.0
-        } else {
-            let ln_tails = |atoms: &[Atom]| {
-                ln_sum(
-                    atoms
-                        .iter()
-                        .map(|a| libm::log(a.mass) + ln_normal_tail(z(a))),
-                )
-            };
-            ln_tails(above) <= ln_tails(below)
+
+        let mut terms = noise_terms(&self.atoms[..start], &self.atoms[end..], threshold);
+        if !tied {
+            let total = terms.fold(excess, |sum, (distance, mass)| {
+                sum.add(mass.scale(normal_tail(distance.hi / sigma)))
+            });
+            return Ok(total.hi <= 0.0);
         }
+
+        let Some((nearest, mass)) = terms.next() else {
+            return Ok(true);
+        };
+        // Shift the masses up by a power of two so subnormal probabilities
+        // retain their weight in the relative sum.
+        const SCALE: f64 = 1.0 / f64::MIN_POSITIVE;
+        let total = terms.try_fold(mass.scale(SCALE), |sum, (distance, mass)| {
+            if !distance.hi.is_finite() {
+                return Err(Invalid("noise tail comparison overflows voltage distance"));
+            }
+            Ok(sum.add(relative_tail(mass.scale(SCALE), distance, nearest, sigma)))
+        })?;
+        Ok(total.hi <= 0.0)
     }
 
     /// Limiting threshold at which the lower tail stays within `target`.
     fn boundary(&self, target: f64, sigma: f64) -> Result<f64, Error> {
         if sigma == 0.0 {
-            return self
-                .atoms
-                .iter()
-                .find(|a| !self.meets(a.level, 0.0, target))
-                .map(|a| a.level)
-                .ok_or(Invalid("conditional probability mass is below the target"));
+            for atom in &self.atoms {
+                if !self.meets(atom.level, 0.0, target)? {
+                    return Ok(atom.level);
+                }
+            }
+            return Err(Invalid("conditional probability mass is below the target"));
         }
         // Q(40) underflows even for the smallest positive f64 target.
         let mut lo = finite(
@@ -445,7 +460,7 @@ impl Rail {
             if mid == lo || mid == hi {
                 return Ok(mid);
             }
-            if self.meets(mid, sigma, target) {
+            if self.meets(mid, sigma, target)? {
                 lo = mid;
             } else {
                 hi = mid;
@@ -454,24 +469,104 @@ impl Rail {
     }
 }
 
-/// Natural logarithm of [`normal_tail`] for `z >= 0`.
-fn ln_normal_tail(z: f64) -> f64 {
-    if z <= 37.0 {
-        return libm::log(normal_tail(z));
-    }
-    // Asymptotic series; the first omitted term is below 1e-12 here.
-    let u = 1.0 / (z * z);
-    let series = 1.0 - u * (1.0 - u * (3.0 - u * (15.0 - u * 105.0)));
-    -0.5 * z * z - libm::log(z * (2.0 * std::f64::consts::PI).sqrt()) + libm::log(series)
+/// Signed Gaussian corrections in increasing order of distance. At a
+/// shared distance, subtract the two masses before multiplying by Q.
+fn noise_terms<'a>(
+    below: &'a [Atom],
+    above: &'a [Atom],
+    threshold: f64,
+) -> impl Iterator<Item = (DoubleDouble, Mass)> + 'a {
+    let mut below = below
+        .iter()
+        .rev()
+        .map(move |a| (DoubleDouble::distance(threshold, a.level), a.mass))
+        .peekable();
+    let mut above = above
+        .iter()
+        .map(move |a| (DoubleDouble::distance(a.level, threshold), a.mass))
+        .peekable();
+    std::iter::from_fn(move || {
+        let order = match (above.peek(), below.peek()) {
+            (Some((a, _)), Some((b, _))) => a.partial_cmp(b).unwrap(),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return None,
+        };
+        match order {
+            Ordering::Less => above.next(),
+            Ordering::Greater => below.next().map(|(d, p)| (d, Mass::default().sub(p))),
+            Ordering::Equal => {
+                let (d, a) = above.next().unwrap();
+                let (_, b) = below.next().unwrap();
+                Some((d, a.sub(b)))
+            }
+        }
+    })
+    .filter(|(_, mass)| mass.hi != 0.0)
 }
 
-/// Logarithm of a sum of terms given by their logarithms.
-fn ln_sum(terms: impl Iterator<Item = f64> + Clone) -> f64 {
-    let max = terms.clone().fold(f64::NEG_INFINITY, f64::max);
-    if max == f64::NEG_INFINITY {
-        return max;
+/// Mass times Q(distance/σ) / Q(nearest/σ), without forming either absolute
+/// tail or squaring either standardized distance.
+fn relative_tail(mass: Mass, distance: DoubleDouble, nearest: DoubleDouble, sigma: f64) -> Mass {
+    if distance == nearest {
+        return mass;
     }
-    max + libm::log(terms.map(|t| libm::exp(t - max)).sum())
+    let z = distance.hi / sigma;
+    let z0 = nearest.hi / sigma;
+    // (z² - z0²)/2 = ((distance - nearest)/σ) * ((distance + nearest)/2σ).
+    // Keep the small difference in volts before dividing. If the mean
+    // over σ would overflow, multiply by the gap first.
+    let gap = distance.sub(nearest).hi / sigma;
+    let mean = distance.hi.midpoint(nearest.hi);
+    let mean_z = mean / sigma;
+    let decay = if mean_z.is_finite() {
+        gap * mean_z
+    } else {
+        (gap * mean) / sigma
+    };
+    if gap <= 1e-8 && decay <= 1e-8 {
+        // Q(z)/Q(z0) is almost one here. Integrate the intervening
+        // density by its midpoint, keeping the loss separate so it can
+        // survive cancellation. The relative midpoint error is O(decay²
+        // + gap²) on this interval.
+        let half_gap_squared = 0.5 * gap * gap;
+        let loss = if z0 > 37.0 {
+            (decay - half_gap_squared) / mills_series(z0)
+        } else {
+            gap / ((2.0 * std::f64::consts::PI).sqrt() * scaled_tail(z0))
+        };
+        let loss = loss * libm::exp(0.25 * half_gap_squared - 0.5 * decay);
+        return mass.sub(mass.scale(loss));
+    }
+    let ratio = if z0 > 37.0 {
+        (nearest.hi / distance.hi) * (mills_series(z) / mills_series(z0))
+    } else {
+        scaled_tail(z) / scaled_tail(z0)
+    };
+    let mass = mass.scale(ratio);
+    if decay > 700.0 {
+        // Keep the exponential from underflowing before the mass can scale it.
+        let half = libm::exp(-0.5 * decay);
+        mass.scale(half).scale(half)
+    } else {
+        mass.scale(libm::exp(-decay))
+    }
+}
+
+/// Q(z) with its Gaussian exponential factored out.
+fn scaled_tail(z: f64) -> f64 {
+    if z <= 37.0 {
+        normal_tail(z) * libm::exp(0.5 * z * z)
+    } else {
+        mills_series(z) * (1.0 / z) / (2.0 * std::f64::consts::PI).sqrt()
+    }
+}
+
+fn mills_series(z: f64) -> f64 {
+    // The first omitted term is below 1e-12 for z > 37.
+    let inverse = 1.0 / z;
+    let u = inverse * inverse;
+    1.0 - u * (1.0 - u * (3.0 - u * (15.0 - u * 105.0)))
 }
 
 impl Request<'_> {
@@ -500,8 +595,8 @@ impl Request<'_> {
             for ((contour, open), &target) in contours.iter_mut().zip(&mut open).zip(options.bers) {
                 let sigma = options.noise_sigma_v;
                 open.push(
-                    zero.meets(-self.threshold_v, sigma, target)
-                        && one.meets(self.threshold_v, sigma, target),
+                    zero.meets(-self.threshold_v, sigma, target)?
+                        && one.meets(self.threshold_v, sigma, target)?,
                 );
                 let zero_v = -zero.boundary(target, options.noise_sigma_v)?;
                 let one_v = one.boundary(target, options.noise_sigma_v)?;

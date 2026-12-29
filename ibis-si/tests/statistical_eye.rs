@@ -567,14 +567,16 @@ fn a_small_noise_tail_still_closes_a_threshold_on_a_voltage_level() {
     let width = r.statistical(&opt).unwrap().eyes[0].width;
     assert_eq!((width.open, width.width_s), (None, 0.0));
 
-    // Zero levels 0, 1/4, 1 and 5/4 V. Halfway between the first two, their
-    // tails cancel and the two far levels put the error over 0.25.
+    // Zero levels 0, 1/4, 1 and 5/4 V. Halfway between the highest two,
+    // their tails cancel and the two lower levels put the error over 0.25.
     let samples: Vec<f64> = [0.25, 2.0, 1.0].iter().flat_map(|&t| [t; 3]).collect();
     r = pulse(&samples, 3.0);
-    r.threshold_v = 0.125;
     opt.noise_sigma_v = 1.0 / 16.0;
-    let width = r.statistical(&opt).unwrap().eyes[0].width;
-    assert_eq!((width.open, width.width_s), (None, 0.0));
+    for threshold in [0.125, 1.125] {
+        r.threshold_v = threshold;
+        let width = r.statistical(&opt).unwrap().eyes[0].width;
+        assert_eq!((width.open, width.width_s), (None, 0.0));
+    }
 }
 
 #[test]
@@ -592,4 +594,81 @@ fn half_the_mass_of_a_level_on_the_threshold_can_equal_the_budget() {
     opt.noise_sigma_v = 1.0 / 640.0;
     let width = r.statistical(&opt).unwrap().eyes[0].width;
     assert_eq!((width.open, width.width_s), (None, 0.0));
+}
+
+#[test]
+fn gaussian_width_preserves_the_residual_of_almost_balanced_tails() {
+    let mut taps = vec![1.0 / 2048.0; 60];
+    taps.extend([31.0 / 2048.0; 39]);
+    taps.insert(30, 1.0);
+    let samples: Vec<f64> = taps.iter().flat_map(|&t| [t; 3]).collect();
+    let mut r = pulse(&samples, 3.0);
+    r.threshold_v = 1239.0 / 2048.0;
+    let budget = 0.5f64.powi(40);
+    let rates = [budget, budget.next_up()];
+    let mut opt = options(&rates);
+    opt.bin_width_v = 1.0 / 2048.0;
+    opt.noise_sigma_v = 1.0 / 4096.0;
+    let report = r.statistical(&opt).unwrap();
+
+    // With all 39 large bits set, the small bits and noise are symmetric
+    // about the threshold and contribute exactly 2^-40. The patterns with a
+    // large bit clear add strictly positive error (about 1.52e-30 in all),
+    // less than the gap between the two requested budgets.
+    assert_eq!(report.eyes[0].width.open, None);
+    assert_eq!(report.eyes[1].width.open, Some((-1.0, 1.0)));
+}
+
+#[test]
+fn gaussian_contour_resolves_tails_when_squared_distances_overflow() {
+    let samples: Vec<f64> = [0.25, 2.0, 1.0].iter().flat_map(|&t| [t; 3]).collect();
+    let mut r = pulse(&samples, 3.0);
+    r.threshold_v = 1.125;
+    let mut opt = options(&[0.25]);
+    opt.bin_width_v = 1.0 / 32.0;
+
+    // The two nearest levels on each rail have equal mass. The other two
+    // levels shift the exact boundaries toward the open eye by less than
+    // one representable step at these noise amplitudes.
+    for sigma in [1.0 / 16.0, 1e-200, 1e-310] {
+        opt.noise_sigma_v = sigma;
+        let eye = &r.statistical(&opt).unwrap().eyes[0];
+        let centre = eye.contour.len() / 2;
+        for slice in &eye.contour[centre - 1..=centre + 1] {
+            assert!(
+                (1.125..=1.125_f64.next_up()).contains(&slice.zero_v),
+                "sigma {sigma:e}: {slice:?}"
+            );
+            assert!(
+                (2.125_f64.next_down()..=2.125).contains(&slice.one_v),
+                "sigma {sigma:e}: {slice:?}"
+            );
+        }
+        assert_eq!(eye.width.open, None);
+    }
+}
+
+#[test]
+fn gaussian_contour_preserves_a_small_shift_from_balanced_levels() {
+    let samples: Vec<f64> = [0.25, 2.0, 1.0].iter().flat_map(|&t| [t; 3]).collect();
+    let mut r = pulse(&samples, 3.0);
+    r.low_v = -1.125;
+    r.high_v = -0.125;
+    r.threshold_v = 0.0;
+    let mut opt = options(&[0.25]);
+    opt.bin_width_v = 1.0 / 32.0;
+    opt.noise_sigma_v = 1.0 / 16.0;
+
+    // The two nearest zero levels are at ±2σ. At zero the two farther
+    // levels add (Q(14) + Q(18))/4 to the budget. The slope is -φ(2)/(2σ);
+    // the voltage change is small enough that higher orders are negligible.
+    let density = (-2.0_f64).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let expected = opt.noise_sigma_v * (q(14.0) + q(18.0)) / (2.0 * density);
+    let report = r.statistical(&opt).unwrap();
+    let centre = report.bathtub.len() / 2;
+    let actual = report.eyes[0].contour[centre].zero_v;
+    assert!(
+        (actual / expected - 1.0).abs() < 1e-12,
+        "expected {expected:e}, got {actual:e}"
+    );
 }
