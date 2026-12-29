@@ -35,6 +35,19 @@ inductance between pin and die, and capacitance at the pin.
 `[Package]` and `[Pin]` for the selected corner. It returns an error if
 the component names a package model that overrides those values.
 
+A `[Submodel]` (IBIS 7.2 §6.2) that a model's `[Add Submodel]` row uses in
+the non-driving state, with mode `Non-Driving` or `All`, is simulated on a
+receiver when it is a `Dynamic_clamp`: its clamp tables add to the model's
+own, and a `[GND Pulse Table]` or `[POWER Pulse Table]` shifts its clamp
+along the voltage axis from the moment the die voltage crosses its
+`V_trigger_f` or `V_trigger_r`, as §6.2 has the offsets added to and
+subtracted from the clamp voltages. One used in the driving state only
+leaves a receiver unchanged. No link silently ignores the rest: a `Bus_hold`
+or `Fall_back` that applies to a receiver, and any submodel that applies to
+a driver, is refused with an error naming the submodel, as the switching
+coefficients of a driver are derived from its V-T data alone, which §6.1
+takes with every submodel removed.
+
 A link can also join its nodes with fitted channels: passive N-port
 admittances `Y(s) = D + s·E + Σ R/(s − p)` of up to 8 ports and 64 poles,
 in the terms of `sparam`'s `RationalAdmittance`, from Rust or the
@@ -159,18 +172,25 @@ I-V table has 2 to 100 rows and a waveform table 2 to 1000, with at most
 100 waveforms of an edge in a model. A waveform gives `R_fixture` and
 `V_fixture` before its first row, and `[Ramp]` gives `dV/dt_r` and
 `dV/dt_f` as `voltage/time`. Each table keyword line and row keeps its line
-number, and an I-V voltage keeps its keyword's own reference. Other
-unsupported sections, `[Submodel]` and the tables after it included, are
-retained as text with a warning.
+number, and an I-V voltage keeps its keyword's own reference. A `[Submodel]`
+(§6.2) is read with its `Submodel_type`, `[Submodel Spec]`, clamp tables and
+the `[GND Pulse Table]` and `[POWER Pulse Table]` that shift them, and the
+`[Add Submodel]` rows of a `[Model]` name one with a mode, `Driving`,
+`Non-Driving` or `All`, that shall not conflict with the `Model_type`. The
+tables a bus hold or a fall back submodel holds are retained as text with a
+warning, as other unsupported sections are.
 
 `inspect` reports under `violations` each item that §§4–6.1 require and the
 file lacks: `[File Name]`, `[File Rev]`, a component's `[Manufacturer]`,
 `[Package]` (`R_pkg`, `L_pkg`, `C_pkg`) and `[Pin]`, a model's `Model_type`,
 `C_comp` (or any one `C_comp_*`) and, unless it is an input, terminator or
-series model, `[Ramp]`. It also lists each `[Pin]` or `[Model Selector]` entry
-whose model does not exist. `POWER`, `GND`, `NC` and `CIRCUITCALL` pins need
-none. A missing item reports the line of its `[Component]` or `[Model]`, or
-line 1 for the file. A `[Component]` or `[Model]` itself is not required.
+series model, `[Ramp]`; and of §6.2, a submodel's `Submodel_type` and, for a
+`Dynamic_clamp`, one of its clamp or pulse tables. It also lists each `[Pin]`
+or `[Model Selector]` entry whose model does not exist, and each
+`[Add Submodel]` row whose submodel does not. `POWER`, `GND`, `NC` and
+`CIRCUITCALL` pins need none. A missing item reports the line of its
+`[Component]`, `[Model]` or `[Submodel]`, or line 1 for the file. A
+`[Component]` or `[Model]` itself is not required.
 
 `inspect` then runs the [checker](ibis-si/src/check/mod.rs) on every
 `[Model]` and reports each finding and skipped check under `check` with the

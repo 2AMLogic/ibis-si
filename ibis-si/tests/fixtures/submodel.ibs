@@ -1,0 +1,146 @@
+| Synthetic I/O buffer with a dynamic clamp, a bus hold and a fall back.
+[IBIS Ver] 7.2
+[File Name] submodel.ibs
+[File Rev] 1.1
+[Component] Driver
+[Manufacturer] Example Lab
+[Package]
+R_pkg 1m NA NA
+L_pkg 1n NA NA
+C_pkg 1p NA NA
+[Pin] signal_name model_name
+A OUT Linear
+[Model] Linear
+Model_type I/O
+Vinh = 2.0
+Vinl = 0.8
+Vmeas = 1.5
+Rref = 1MOhm
+Vref = 0
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[Pullup]
+| V    typ   min  max
+-3.6  90m   NA   NA
+-1.8  45m   NA   NA
+0     0     NA   NA
+1     -25m  NA   NA
+2     -50m  NA   NA
+3.6   -90m  NA   NA
+7.2   -180m NA   NA
+[Pulldown]
+| V    typ    min  max
+-3.6  -144m  NA   NA
+-1.8  -72m   NA   NA
+0     0      NA   NA
+1     40m    NA   NA
+2     80m    NA   NA
+3.6   144m   NA   NA
+7.2   288m   NA   NA
+[POWER Clamp]
+| V    typ   min  max
+-3.6  360m  NA   NA
+-1.8  180m  NA   NA
+0     0     NA   NA
+[GND Clamp]
+| V    typ   min  max
+-3.6  0     NA   NA
+0     0     NA   NA
+1     100m  NA   NA
+3.6   360m  NA   NA
+[Ramp]
+| variable  typ    min  max
+dV/dt_r     2.0/1n  NA   NA
+dV/dt_f     2.0/1n  NA   NA
+R_load = 50
+[Add Submodel]
+| Submodel_name        Mode
+Dyn_clamp             All       | the dynamic clamp, in every state
+Bus_hold_1            Non-Driving
+Fall_back_1           Driving
+|
+| Dynamic_clamp Model with both dynamic GND and POWER clamps (section 6.2).
+[Submodel] Dyn_clamp
+Submodel_type Dynamic_clamp
+[Submodel Spec]
+|   Subparameter          typ        min        max
+V_trigger_f               1.4        1.2        1.6  | Falling edge trigger
+V_trigger_r               3.6        2.9        4.3  | Rising edge trigger
+|                         typ        min        max
+| [Voltage Range]         5.0        4.5        5.5
+| Note, the actual voltage range and reference voltages are inherited from
+| the top-level model.
+[GND Pulse Table]                                    | GND Clamp offset table
+|    Time          V(typ)       V(min)        V(max)
+       0             0            0             0
+    1e-9             0            0             0
+    2e-9           0.9          0.8           1.0
+   10e-9           0.9          0.8           1.0
+   11e-9             0            0             0
+[GND Clamp]                                          | Table to be offset
+|  Voltage        I(typ)       I(min)        I(max)
+|  A 20 ohm clamp below ground, in the top-level model's reference.
+    -3.3     -1.650e-01    -2.000e-01    -1.400e-01
+    -1.0     -5.000e-02    -6.000e-02    -4.200e-02
+    -0.1     -5.000e-03    -6.000e-03    -4.200e-03
+     0.0      0.000e+00     0.000e+00     0.000e+00
+     5.0      0.000e+00     0.000e+00     0.000e+00
+[POWER Pulse Table]                                 | POWER Clamp offset table
+|    Time          V(typ)       V(min)        V(max)
+       0             0            0             0
+    1e-9             0            0             0
+    2e-9          -0.9         -1.0          -0.8
+   10e-9          -0.9         -1.0          -0.8
+   11e-9             0            0             0
+[POWER Clamp]                                       | Table to be offset
+|  Voltage        I(typ)       I(min)        I(max)
+    -5.0      1.150e+01     1.100e+01     1.150e+01
+    -2.0      1.100e+00     8.750e-01     1.300e+00
+    -0.6      5.400e-05     1.550e-04     1.200e-05
+    -0.2      0.000e+00     8.400e-08     0.000e+00
+     0.0      0.000e+00     0.000e+00     0.000e+00
+|
+| Complete Bus Hold Model Example (section 6.2).
+[Submodel] Bus_hold_1
+Submodel_type Bus_hold
+[Submodel Spec]
+|   Subparameter          typ        min        max
+V_trigger_f               1.3        1.2        1.4  | Falling edge trigger
+V_trigger_r               3.1        2.6        4.6  | Rising edge trigger
+[Pulldown]
+-5V     -100uA     -80uA     -120uA
+-1V     -30uA      -25uA     -40uA
+0V       0           0         0
+1V       30uA       25uA      40uA
+3V       50uA       45uA      50uA
+5V       100uA      80uA      120uA
+10v      120uA      90uA      150uA
+[Pullup]
+-5V      100uA      80uA      120uA
+-1V      30uA       25uA      40uA
+0V       0           0         0
+1V      -30uA      -25uA     -40uA
+3V      -50uA      -45uA     -50uA
+5V      -100uA     -80uA     -120uA
+10v     -120uA     -90uA     -150uA
+[Ramp]
+|                       typ             min             max
+dV/dt_r                 2.0/0.50n       2.0/0.75n       2.0/0.35n
+dV/dt_f                 2.0/0.50n       2.0/0.75n       2.0/0.35n
+R_load = 500
+|
+| A Fall_back submodel with a pulldown table alone.
+[Submodel] Fall_back_1
+Submodel_type Fall_back
+[Submodel Spec]
+V_trigger_f               1.3        1.2        1.4
+V_trigger_r               3.1        2.6        4.6
+[Pulldown]
+-5V     -100uA     -80uA     -120uA
+0V       0           0         0
+5V       100uA      80uA      120uA
+[Ramp]
+dV/dt_r                 2.0/0.50n       2.0/0.75n       2.0/0.35n
+dV/dt_f                 2.0/0.50n       2.0/0.75n       2.0/0.35n
+R_load = 500
+[End]

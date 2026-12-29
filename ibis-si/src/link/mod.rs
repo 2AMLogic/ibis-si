@@ -369,6 +369,25 @@
 //! node has a solution at any voltage, and an overdriven line can drive
 //! it there.
 //!
+//! A `Dynamic_clamp` submodel (IBIS 7.2 §6.2) that the model's
+//! `[Add Submodel]` rows use in the non-driving state adds its clamp tables
+//! to the receiver's. Each stands where §6.2's static mode puts it until
+//! the die voltage crosses its trigger, `V_trigger_r` on a rising edge for
+//! a `[POWER Pulse Table]` and `V_trigger_f` on a falling one for a `[GND
+//! Pulse Table]`; from that crossing the pulse table's offset moves the
+//! clamp along the voltage axis, linearly between its points, and the clamp
+//! is `I_clamp(v − offset)`, as the ground offset is added to and the power
+//! offset subtracted from voltages that measure down from the reference.
+//! The crossing is found between the midpoints of two consecutive
+//! intervals, and the pulse restarts at each new crossing, so a step held
+//! across a trigger retriggers its own clamp. Before any trigger the clamp
+//! stands unshifted, which is also the link's DC operating point. A
+//! submodel used in the driving state only does not apply to a receiver.
+//! No other submodel is simulated: a `Bus_hold` or `Fall_back` that applies
+//! to a receiver, and any submodel that applies to a driver, gives
+//! [`Error::Submodel`] naming it, since a driver's coefficients come from
+//! its V-T data alone, which §6.1 takes with every submodel removed.
+//!
 //! A [`Package`] goes between a node, which is the pin, and the die where
 //! the buffer sits. The lines and the node's own elements connect at the
 //! pin. The specification gives the lumped package as the die-to-pin
@@ -578,7 +597,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buffer::Coefficients;
 use crate::check::Edge;
-use crate::model::{Corner, Model};
+use crate::model::{Corner, Model, SubmodelType};
 use crate::parse::DiffPin;
 
 /// Maximum number of voltage values in one report, across all pins and
@@ -714,7 +733,9 @@ impl Package {
 
 /// An IBIS buffer in its non-driving state at one node: the model's clamp
 /// tables and die capacitance in one corner, behind a package when it has
-/// one. See the module documentation for the report.
+/// one, and the dynamic clamps of the submodels the model uses in this
+/// state. A `Bus_hold` or `Fall_back` used in this state is refused. See
+/// the module documentation for the report.
 #[derive(Clone, Copy, Debug)]
 pub struct Receiver<'a> {
     /// The loaded node, by name.
@@ -1149,6 +1170,14 @@ pub enum Error {
         channel: usize,
         f_hz: f64,
     },
+    /// A buffer's model has a submodel (IBIS 7.2 §6.2) that applies to the
+    /// state the buffer is in here and is not simulated: the submodel's
+    /// name and `Submodel_type`, and whether the buffer drives.
+    Submodel {
+        name: String,
+        kind: SubmodelType,
+        driving: bool,
+    },
     /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
@@ -1204,6 +1233,11 @@ impl fmt::Display for Error {
             Self::ChannelUncertified { channel, f_hz } => write!(
                 f,
                 "cannot certify passivity of channel {channel} near {f_hz:.6e} Hz"
+            ),
+            Self::Submodel { name, kind, driving } => write!(
+                f,
+                "the submodel {name} ({kind:?}) applies to this {} buffer and is not simulated",
+                if *driving { "driving" } else { "non-driving" }
             ),
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }

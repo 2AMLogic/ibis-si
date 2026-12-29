@@ -13,7 +13,93 @@ use std::{
 };
 
 const LINEAR: &str = include_str!("fixtures/linear.ibs");
+const SUBMODEL: &str = include_str!("fixtures/submodel.ibs");
 const DISAGREEMENTS: &str = include_str!("../../docs/ibischk.md");
+
+/// Edits of `submodel.ibs` that ibischk fails, each breaking a rule of §6.1
+/// or §6.2 on `[Add Submodel]`, `[Submodel]`, `[Submodel Spec]` or a pulse
+/// table.
+const SUBMODEL_VARIANTS: &[(&str, &[(&str, &str)])] = &[
+    // §6.1: the mode cannot conflict with the top-level model type, and
+    // is not defined for a Series model.
+    (
+        "mode-conflict",
+        &[
+            ("Model_type I/O\n", "Model_type Output\n"),
+            ("Dyn_clamp             All", "Dyn_clamp             Non-Driving"),
+        ],
+    ),
+    (
+        "driving-input",
+        &[
+            ("Model_type I/O\n", "Model_type Input\n"),
+            ("Dyn_clamp             All", "Dyn_clamp             Driving"),
+        ],
+    ),
+    ("series", &[("Model_type I/O\n", "Model_type Series\n")]),
+    ("mode-unknown", &[("Dyn_clamp             All", "Dyn_clamp             Sometimes")]),
+    (
+        "add-three-items",
+        &[(
+            "Dyn_clamp             All       | the dynamic clamp, in every state\n",
+            "Dyn_clamp All extra\n",
+        )],
+    ),
+    (
+        "add-twice",
+        &[
+            ("[Submodel] Dyn_clamp\n", "[Add Submodel]\nDyn_clamp All\n[Submodel] Dyn_clamp\n"),
+        ],
+    ),
+    // §6.2: each name needs a [Submodel], once, with a listed type.
+    ("missing", &[("[Submodel] Dyn_clamp\n", "[Submodel] Dyn_clamp2\n")]),
+    (
+        "duplicate",
+        &[("[End]\n", "[Submodel] Dyn_clamp\nSubmodel_type Dynamic_clamp\n[End]\n")],
+    ),
+    ("type-unknown", &[("Submodel_type Dynamic_clamp\n", "Submodel_type Dynamic\n")]),
+    ("type-missing", &[("Submodel_type Dynamic_clamp\n", "")]),
+    ("c-comp-in-submodel", &[("Submodel_type Dynamic_clamp\n", "Submodel_type Dynamic_clamp\nC_comp 1p NA NA\n")]),
+    ("voltage-range-in-submodel", &[(
+        "Submodel_type Dynamic_clamp\n",
+        "Submodel_type Dynamic_clamp\n[Voltage Range] 3.3 NA NA\n",
+    )]),
+    // §6.2: the [Submodel Spec] and the pulse tables.
+    ("spec-three-columns", &[(
+        "V_trigger_f               1.4        1.2        1.6",
+        "V_trigger_f               1.4        1.2",
+    )]),
+    ("spec-off-delay", &[(
+        "V_trigger_r               3.6        2.9        4.3  | Rising edge trigger\n",
+        "V_trigger_r               3.6        2.9        4.3  | Rising edge trigger\nOff_delay                 5n         4n         6n\n",
+    )]),
+    ("spec-equals", &[("V_trigger_f               1.4", "V_trigger_f = 1.4")]),
+    ("pulse-without-trigger", &[("V_trigger_f               1.4        1.2        1.6  | Falling edge trigger\n", "")]),
+    ("pulse-first-last", &[(
+        "   11e-9             0            0             0\n[GND Clamp]",
+        "   11e-9           0.5          0.5           0.5\n[GND Clamp]",
+    )]),
+    ("pulse-time-decreases", &[(
+        "    2e-9           0.9          0.8           1.0\n   10e-9",
+        "    2e-9           0.9          0.8           1.0\n    1e-9",
+    )]),
+    ("pulse-twice", &[(
+        "[GND Clamp]                                          | Table to be offset\n",
+        "[GND Pulse Table]\n0 0 0 0\n1n 0 0 0\n[GND Clamp]                                          | Table to be offset\n",
+    )]),
+    ("clamp-twice", &[(
+        "[POWER Pulse Table]                                 | POWER Clamp offset table\n",
+        "[GND Clamp]\n-3.3 -165m NA NA\n0 0 NA NA\n[POWER Pulse Table]                                 | POWER Clamp offset table\n",
+    )]),
+    ("spec-twice", &[(
+        "[GND Pulse Table]",
+        "[Submodel Spec]\nV_trigger_r 3.6 2.9 4.3\n[GND Pulse Table]",
+    )]),
+    ("spec-in-model", &[(
+        "[Voltage Range] 3.3 NA NA\n",
+        "[Voltage Range] 3.3 NA NA\n[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\n",
+    )]),
+];
 
 /// Single edits of `linear.ibs`, which ibischk passes unedited.
 const VARIANTS: &[(&str, &[(&str, &str)])] = &[
@@ -1032,6 +1118,25 @@ fn cases() -> Vec<Case> {
         path,
         bytes: text.into_bytes(),
     });
+    for (name, edits) in SUBMODEL_VARIANTS {
+        let mut text = SUBMODEL.to_owned();
+        for (from, to) in edits.iter() {
+            assert!(
+                text.contains(from),
+                "{name}: {from:?} is not in submodel.ibs"
+            );
+            text = text.replace(from, to);
+        }
+        assert_ne!(text, SUBMODEL, "{name}: no edit applied");
+        fs::create_dir_all(root.join(name)).unwrap();
+        let path = root.join(name).join("submodel.ibs");
+        fs::write(&path, &text).unwrap();
+        cases.push(Case {
+            name: format!("submodel:{name}"),
+            path,
+            bytes: text.into_bytes(),
+        });
+    }
     let names: BTreeSet<_> = cases.iter().map(|case| &case.name).collect();
     assert_eq!(names.len(), cases.len(), "two cases share a name");
     cases

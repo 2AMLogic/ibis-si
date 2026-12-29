@@ -27,14 +27,22 @@ pub(super) const C_COMP: [&str; 5] = [
     "C_comp_gnd_clamp",
 ];
 pub(super) const PACKAGE: [&str; 3] = ["R_pkg", "L_pkg", "C_pkg"];
+/// §6.2: a `Dynamic_clamp` submodel has at least one of these.
+pub(super) const SUBMODEL_TABLES: [&str; 4] = [
+    "[GND Clamp]",
+    "[POWER Clamp]",
+    "[GND Pulse Table]",
+    "[POWER Pulse Table]",
+];
 
-/// The names of the required items a `[Component]` or `[Model]` states,
-/// whether or not their values could be read. An item that is present but
-/// malformed has its own diagnostic and is not also missing.
+/// The names of the required items a `[Component]`, `[Model]` or `[Submodel]`
+/// states, whether or not their values could be read. An item that is
+/// present but malformed has its own diagnostic and is not also missing.
 pub(super) type Stated = HashSet<&'static str>;
 
-/// The violations of `file` in line order. `components` and `models` hold
-/// what each entry of the file's lists states, in the same order.
+/// The violations of `file` in line order. `components`, `models` and
+/// `submodels` hold what each entry of the file's lists states, in the same
+/// order.
 ///
 /// `[Voltage Range]` and the reference keywords are the checker's
 /// `missing_reference` finding.
@@ -42,6 +50,7 @@ pub(super) fn violations<'a>(
     file: &IbisFile<'a>,
     components: &[Stated],
     models: &[Stated],
+    submodels: &[Stated],
 ) -> Vec<Violation<'a>> {
     let mut found = Vec::new();
     let mut missing = |line, item, owner| {
@@ -87,9 +96,30 @@ pub(super) fn violations<'a>(
             require("[Ramp]");
         }
     }
+    for (submodel, stated) in file.submodels.iter().zip(submodels) {
+        let dynamic = submodel.submodel_type == Some("Dynamic_clamp");
+        if !stated.contains("Submodel_type") {
+            found.push(Violation {
+                line: submodel.line,
+                kind: ViolationKind::Missing,
+                item: "Submodel_type",
+                owner: Some(submodel.name),
+            });
+        }
+        // §6.2: a dynamic clamp has at least one clamp or pulse table.
+        if dynamic && SUBMODEL_TABLES.iter().all(|item| !stated.contains(item)) {
+            found.push(Violation {
+                line: submodel.line,
+                kind: ViolationKind::Missing,
+                item: SUBMODEL_TABLES[0],
+                owner: Some(submodel.name),
+            });
+        }
+    }
 
-    // §3.2 rule 1: model names are content, so they match by case.
+    // §3.2 rule 1: model and submodel names are content, so they match by case.
     let models: HashSet<_> = file.models.iter().map(|model| model.name).collect();
+    let submodel_names: HashSet<_> = file.submodels.iter().map(|s| s.name).collect();
     let selectors: HashSet<_> = file.model_selectors.iter().map(|s| s.name).collect();
     let pins = file.components.iter().flat_map(|component| {
         component.pins.iter().filter_map(|pin| {
@@ -111,6 +141,19 @@ pub(super) fn violations<'a>(
     found.extend(pins.chain(entries).map(|(line, item, owner)| Violation {
         line,
         kind: ViolationKind::UnknownModel,
+        item,
+        owner: Some(owner),
+    }));
+    let added = file.models.iter().flat_map(|model| {
+        model
+            .submodels
+            .iter()
+            .filter(|added| !submodel_names.contains(added.name))
+            .map(move |added| (added.line, added.name, model.name))
+    });
+    found.extend(added.map(|(line, item, owner)| Violation {
+        line,
+        kind: ViolationKind::UnknownSubmodel,
         item,
         owner: Some(owner),
     }));

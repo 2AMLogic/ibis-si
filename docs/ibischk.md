@@ -49,10 +49,16 @@ or `ngspice` therefore fails that job.
 
 ## What is compared
 
-The cases are every `.ibs` file in `ibis-si/tests/fixtures` and the variants
-of `linear.ibs` defined in the test, each named `linear:` and its variant
-name. `linear.ibs` is a complete buffer that ibischk passes; a variant
-changes a few lines of it.
+The cases are every `.ibs` file in `ibis-si/tests/fixtures`, the variants of
+`linear.ibs` defined in the test, each named `linear:` and its variant name,
+and the variants of `submodel.ibs` defined in the test, each named
+`submodel:` and its variant name. `linear.ibs` is a complete buffer that
+ibischk passes; a variant changes a few lines of it. `submodel.ibs` is that
+buffer with a `Dynamic_clamp`, a `Bus_hold` and a `Fall_back` submodel
+(IBIS 7.2 §6.2) written from the specification's own examples, which ibischk
+passes; each of its variants breaks one rule of §6.1 or §6.2 on `[Add
+Submodel]`, `[Submodel]`, `[Submodel Spec]` or a pulse table, and both tools
+reject it on the same line or with ibischk's first error carrying no line.
 
 For each case the test records whether each tool accepts the file and the line
 of its first error.
@@ -113,3 +119,21 @@ Section numbers refer to [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf).
 | `linear:diff-reserved-gnd` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
 | `linear:diff-reserved-nc` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
 | `linear:diff-reserved-circuitcall` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
+
+## Submodel rules the cases do not reach
+
+On `[Submodel]` (§6.2) the reader follows the specification where ibischk
+8.0.0 is silent, so a file that exercised one of these would disagree and
+need a row above. No fixture or variant does.
+
+- §6.1 has an `[Add Submodel]` mode conflict with the top-level model type
+  for every input and every open or output type. ibischk rejects `Driving`
+  under `Input`, `Input_ECL` and `Terminator` and `Non-Driving` under
+  `Output`, `Output_ECL`, `Open_drain`, `Open_sink` and `Open_source`, but
+  accepts `Input_diff` with `Driving` and `Output_diff`, `I/O_open_drain`,
+  `I/O_open_sink` and `I/O_open_source` with `Non-Driving`; the reader
+  rejects those too.
+- §6.2 limits a submodel name to 20 characters; ibischk does not check it.
+- §6.2 lists `[Initial Delay]` among the keywords a `[Submodel]` may hold;
+  read with the rules of 7.2, ibischk reports it as unknown under a
+  `[Submodel]`, while the reader keeps it as text with a warning.
