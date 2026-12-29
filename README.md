@@ -28,6 +28,13 @@ inductance between pin and die, and capacitance at the pin.
 [`Component::package`](ibis-si/src/parse/mod.rs) reads those values from
 `[Package]` and `[Pin]` for the selected corner. It returns an error if
 the component names a package model that overrides those values.
+
+A link can also join its nodes with fitted channels: passive N-port
+admittances `Y(s) = D + s·E + Σ R/(s − p)` of up to 8 ports and 64 poles,
+in the terms of `sparam`'s `RationalAdmittance`, from Rust or the
+`channels` array of the JSON netlist. Passivity is certified over the whole
+frequency axis before the run, and a model that cannot be certified is
+refused. `ibis-si` reads no Touchstone data and fits nothing.
 Each receiver reports the die's overshoot beyond each rail, the largest
 clamp current and the times it crosses `Vinl` and `Vinh`. The report
 counts every crossing and lists the first 4,096 per threshold.
@@ -209,6 +216,10 @@ loads. Each fit's error and frequency band are reported. A line must meet
 its fit tolerance, residue limit and a passivity bound on the discrete
 two-port for the requested run. Tests measure the energy returned to the
 source from the pin voltage after a pulse into an open-ended line.
+Channel tests compare real-pole and complex-pair models with closed-form
+step responses, check the energy returned by open, short and mismatched
+terminations, and compare a linear link and a bit pattern through packaged
+buffers with `ngspice`.
 Buffer tests recover closed-form coefficients from
 synthetic waveforms, replay each source fixture on both edges and all three
 corners, and compare a load that was not used in the derivation, and a buffer

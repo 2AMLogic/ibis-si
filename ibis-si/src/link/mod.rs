@@ -1,5 +1,5 @@
 //! Fixed-step transients for a chain of transmission lines, ideal or
-//! lossy, with at most one stub.
+//! lossy, with at most one stub, and N-port rational-admittance channels.
 //!
 //! The JSON fields use SI units. All elements at a node connect in parallel
 //! to ground. Omit loads for an open end, or set `r_ohm` to zero for a short.
@@ -123,6 +123,85 @@
 //! lines' DC two-ports and the buffers' tables, by a piecewise-linear
 //! search; one operating point is found, and a link with several is not
 //! told apart, unlike a link of ideal lines.
+//!
+//! # Rational-admittance channels
+//!
+//! A [`Channel`] is a passive macromodel
+//! `Y(s) = D + s·E + Σ R/(s − p)` of up to [`MAX_CHANNEL_PORTS`] ports and
+//! [`MAX_CHANNEL_POLES`] poles, each port between a named node and ground:
+//! the form an S-parameter channel takes once another tool has fitted it,
+//! with the terms and units of `sparam`'s `RationalAdmittance`. This module
+//! reads no Touchstone data and fits nothing. In JSON they are the
+//! `channels` array; from Rust, [`Netlist::with_channels`]:
+//!
+//! ```
+//! use ibis_si::link::{simulate_json, Channel, Netlist, Node, Pole, Source};
+//!
+//! // A series 10 ohm, 10 nH element between the two ports:
+//! // Y(s) = (1/L)/(s + R/L) · [[1, −1], [−1, 1]].
+//! let json = r#"{
+//!   "step_s": 1e-11, "samples": 2000,
+//!   "nodes": [{"name":"tx", "source":{"volts":1.0, "r_ohm":50}}, {"name":"rx", "r_ohm":50}],
+//!   "channels": [{"ports":["tx","rx"], "d":[[0,0],[0,0]], "e":[[0,0],[0,0]],
+//!     "poles":[{"re_rad_s":-1e9, "residue_re":[[1e8,-1e8],[-1e8,1e8]]}]}]
+//! }"#;
+//! let wave: serde_json::Value = serde_json::from_slice(&simulate_json(json)?).unwrap();
+//! assert!((wave["volts"]["rx"][1999].as_f64().unwrap() - 50.0 / 110.0).abs() < 1e-7);
+//!
+//! let matrix = |v: f64| vec![vec![v, -v], vec![-v, v]];
+//! let channel = Channel {
+//!     ports: vec!["tx".into(), "rx".into()],
+//!     d: matrix(0.0),
+//!     e: matrix(0.0),
+//!     poles: vec![Pole { re_rad_s: -1e9, residue_re: matrix(1e8), ..Pole::default() }],
+//! };
+//! let net = Netlist {
+//!     step_s: 1e-11,
+//!     samples: 2000,
+//!     nodes: vec![
+//!         Node { name: "tx".into(), source: Some(Source { volts: 1.0, r_ohm: 50.0, start: 0, stop: None }), ..Node::default() },
+//!         Node { name: "rx".into(), r_ohm: Some(50.0), ..Node::default() },
+//!     ],
+//!     lines: vec![],
+//! };
+//! let same = net.with_channels(std::slice::from_ref(&channel)).simulate()?;
+//! assert_eq!(same.volts["rx"][1999], wave["volts"]["rx"][1999].as_f64().unwrap());
+//! # Ok::<(), ibis_si::link::Error>(())
+//! ```
+//!
+//! **Topology.** Lines and channels together form a tree over the nodes: a
+//! line joins its two, an N-port channel joins its N, and nothing is joined
+//! twice, so the lines and `Σ(N − 1)` number one less than the nodes. A
+//! line across two ports of a channel, two channels sharing two nodes, and
+//! a repeated port are refused. A one-port channel is a load. The stub
+//! limit counts lines only. At most [`MAX_CHANNELS`] channels are allowed.
+//!
+//! **Checks.** Before the run each channel's shapes, symmetry, finiteness,
+//! stable poles, conjugate pairs, semidefinite `E` and the passivity of
+//! `Re Y(jω)` over `[0, ∞]` are verified; a model that fails, or that the
+//! certificate cannot prove, gives a typed error and no waveform. The
+//! certificate allows `Re Y ⪰ −τ` with `τ` 1e-9 of the model's size,
+//! `‖D‖ + Σ‖R/p‖`. A passive model can be refused when `Re Y` is singular
+//! at every frequency in a direction that turns with frequency.
+//!
+//! **Stepping and solve.** Channel states and `E` advance by the same
+//! implicit midpoint rule as capacitors, which keeps a passive model
+//! passive at any step. Channels couple their nodes within a step, so the
+//! nodes joined by channels are solved together: the linear network is
+//! reduced to the dies on it, and the piecewise-linear equations of those
+//! dies are solved as for one node, or, for several, by Katzenelson's
+//! method. With several dies whose tables are not monotonic, a sample whose
+//! uniqueness cannot be shown is [`Error::AmbiguousSolution`]. A group of
+//! nodes with no conductance to ground at all, such as two open ends joined
+//! by a series element, has no solution and is refused.
+//!
+//! **DC.** A channel is `Y(0) = D − Σ R/p`, which may be singular. The
+//! operating point is then found as with lossy lines, over all pins, and
+//! one is found; a link with several is not told apart. A link nothing
+//! excites rests at 0 V; so does a pin with no DC path to anything, as
+//! behind a series capacitor to an open end. A DC system otherwise singular
+//! is [`Error::NoOperatingPoint`]. With channels, each group of pins joined
+//! by ideal lines allows one short, ideal source or inductor.
 //!
 //! # IBIS driver
 //!
@@ -396,11 +475,13 @@
 //! [`Coefficients::start_s`]: crate::buffer::Coefficients::start_s
 //! [`Coefficients::end_s`]: crate::buffer::Coefficients::end_s
 
+mod channel;
 mod fit;
 mod lossy;
 mod passivity;
 mod solver;
 
+pub use channel::{Channel, Pole, MAX_CHANNELS, MAX_CHANNEL_POLES, MAX_CHANNEL_PORTS};
 use solver::Placed;
 use std::{collections::BTreeMap, fmt};
 
@@ -822,6 +903,23 @@ pub enum Error {
         line: usize,
         gain: f64,
     },
+    /// A channel's model or ports are invalid: its index among the
+    /// channels and what is wrong.
+    Channel {
+        channel: usize,
+        reason: &'static str,
+    },
+    /// The Hermitian part of a channel's `Y(jω)` is indefinite, here at
+    /// `f_hz`, which may be infinite.
+    ChannelNotPassive {
+        channel: usize,
+        f_hz: f64,
+    },
+    /// A channel could not be proven passive near `f_hz`.
+    ChannelUncertified {
+        channel: usize,
+        f_hz: f64,
+    },
     /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
@@ -869,6 +967,15 @@ impl fmt::Display for Error {
                 f,
                 "cannot certify passivity of line {line} over the run: discrete wave gain bound {gain} exceeds one"
             ),
+            Self::Channel { channel, reason } => write!(f, "channel {channel}: {reason}"),
+            Self::ChannelNotPassive { channel, f_hz } => write!(
+                f,
+                "channel {channel} is not passive: the Hermitian part of Y is indefinite at {f_hz:.6e} Hz"
+            ),
+            Self::ChannelUncertified { channel, f_hz } => write!(
+                f,
+                "cannot certify passivity of channel {channel} near {f_hz:.6e} Hz"
+            ),
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }
     }
@@ -881,11 +988,93 @@ pub fn simulate_json(input: &str) -> Result<Vec<u8>, Error> {
     if input.len() > 64 * 1024 {
         return Err(Error::Invalid("netlist exceeds 64 KiB"));
     }
-    let net: Netlist = serde_json::from_str(input).map_err(Error::Json)?;
-    serde_json::to_vec(&net.simulate()?).map_err(Error::Json)
+    let input: Input = serde_json::from_str(input).map_err(Error::Json)?;
+    let net = Netlist {
+        step_s: input.step_s,
+        samples: input.samples,
+        nodes: input.nodes,
+        lines: input.lines,
+    };
+    let wave = net.with_channels(&input.channels).simulate()?;
+    serde_json::to_vec(&wave).map_err(Error::Json)
+}
+
+/// The JSON form of a [`Netlist`] with its channels.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    step_s: f64,
+    samples: usize,
+    nodes: Vec<Node>,
+    #[serde(default)]
+    lines: Vec<Line>,
+    #[serde(default)]
+    channels: Vec<Channel>,
+}
+
+/// A [`Netlist`] with [`Channel`]s between its nodes, from
+/// [`Netlist::with_channels`]. Each method is the one of [`Netlist`] with
+/// the same name.
+#[derive(Clone, Copy, Debug)]
+pub struct WithChannels<'a> {
+    net: &'a Netlist,
+    channels: &'a [Channel],
+}
+
+impl WithChannels<'_> {
+    /// See [`Netlist::simulate`].
+    pub fn simulate(&self) -> Result<Waveform, Error> {
+        self.simulate_with(None, &[])
+    }
+
+    /// See [`Netlist::drive`].
+    pub fn drive(&self, driver: Driver<'_>) -> Result<Waveform, Error> {
+        self.simulate_with(Some(&driver), &[])
+    }
+
+    /// See [`Netlist::simulate_with`].
+    pub fn simulate_with(
+        &self,
+        driver: Option<&Driver<'_>>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.net.run(
+            self.channels,
+            driver.map(Placed::edge).transpose()?,
+            receivers,
+        )
+    }
+
+    /// See [`Netlist::drive_pattern`].
+    pub fn drive_pattern(&self, driver: PatternDriver<'_>) -> Result<Waveform, Error> {
+        self.drive_pattern_with(driver, None, &[])
+    }
+
+    /// See [`Netlist::drive_pattern_with`].
+    pub fn drive_pattern_with(
+        &self,
+        driver: PatternDriver<'_>,
+        package: Option<Package>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.net.run(
+            self.channels,
+            Some(Placed::pattern(&driver, package)?),
+            receivers,
+        )
+    }
 }
 
 impl Netlist {
+    /// The link with `channels` between its nodes. Lines and channels
+    /// together must form a tree: see the module documentation.
+    pub fn with_channels<'a>(&'a self, channels: &'a [Channel]) -> WithChannels<'a> {
+        WithChannels {
+            net: self,
+            channels,
+        }
+    }
+
     /// Validate the link and simulate all requested intervals. Returns
     /// [`Error::SampleLimit`] before allocating histories for an oversized run.
     pub fn simulate(&self) -> Result<Waveform, Error> {
@@ -909,7 +1098,7 @@ impl Netlist {
         driver: Option<&Driver<'_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        self.run(driver.map(Placed::edge).transpose()?, receivers)
+        self.with_channels(&[]).simulate_with(driver, receivers)
     }
 
     /// Drive the link from its first bit's DC state, switching at each
@@ -927,15 +1116,17 @@ impl Netlist {
         package: Option<Package>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        self.run(Some(Placed::pattern(&driver, package)?), receivers)
+        self.with_channels(&[])
+            .drive_pattern_with(driver, package, receivers)
     }
 
     fn run(
         &self,
+        channels: &[Channel],
         driver: Option<Placed<'_, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        let mut link = solver::Link::new(self, driver, receivers)?;
+        let mut link = solver::Link::new(self, channels, driver, receivers)?;
         let traces = link.trace(self.samples)?;
         let receivers = link.reports(self, &traces)?;
         let lines = link.fits(self);

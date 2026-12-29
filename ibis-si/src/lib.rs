@@ -9,7 +9,8 @@
 //! Thévenin sources or by an IBIS buffer playing a single edge or a bit
 //! pattern, and reports the frequency band and error of each lossy
 //! line's fit.
-//! Receiver buffers load the link through their packages.
+//! Receiver buffers load the link through their packages, and passive
+//! N-port rational-admittance channels, fitted elsewhere, join its nodes.
 //! The [`pattern`] module generates pseudo-random bit patterns. The
 //! [`eye`] module measures the eye of a bit pattern or estimates the worst case
 //! from a pulse response, and the [`equalize`] module applies transmit and

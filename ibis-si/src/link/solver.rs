@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::channel::{positive_definite, Channel, Stepper, MAX_CHANNELS};
 use super::fit::Term;
 use super::lossy;
 use super::{
@@ -15,6 +16,9 @@ use Error::Invalid;
 pub(super) struct Link<'a> {
     nodes: Vec<Junction<'a>>,
     lines: Vec<Segment>,
+    channels: Vec<Stepper>,
+    /// The groups of nodes that channels couple within a step.
+    clusters: Vec<Cluster>,
     dt: f64,
     /// Each receiver's node and what its report reads.
     receivers: Vec<(usize, Reading)>,
@@ -108,6 +112,7 @@ fn rails(model: &Model, corner: Corner) -> Result<(f64, f64), Error> {
 impl<'a> Link<'a> {
     pub(super) fn new(
         net: &Netlist,
+        channels: &[Channel],
         driver: Option<Placed<'a, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Self, Error> {
@@ -118,8 +123,24 @@ impl<'a> Link<'a> {
             Some(_) => (1, "expected 1–64 nodes and one fewer line than nodes"),
             None => (2, "expected 2–64 nodes and one fewer line than nodes"),
         };
-        if !(minimum..=64).contains(&count) || net.lines.len() != count - 1 {
-            return Err(Invalid(expected));
+        if channels.is_empty() {
+            if !(minimum..=64).contains(&count) || net.lines.len() != count - 1 {
+                return Err(Invalid(expected));
+            }
+        } else {
+            if channels.len() > MAX_CHANNELS {
+                return Err(Invalid("at most 64 channels are allowed"));
+            }
+            // A channel of N ports joins as N − 1 lines would.
+            let joins: usize = channels
+                .iter()
+                .map(|c| c.ports.len().saturating_sub(1))
+                .sum();
+            if !(1..=64).contains(&count) || net.lines.len().saturating_add(joins) != count - 1 {
+                return Err(Invalid(
+                    "expected 1–64 nodes, with lines and channels forming a tree over them",
+                ));
+            }
         }
         let packages = || {
             driver
@@ -180,6 +201,36 @@ impl<'a> Link<'a> {
             }
             lines.push(segment);
         }
+        let mut steppers = Vec::with_capacity(channels.len());
+        for (index, channel) in channels.iter().enumerate() {
+            let bad = |reason| Error::Channel {
+                channel: index,
+                reason,
+            };
+            if channel.ports.len() > super::MAX_CHANNEL_PORTS {
+                return Err(bad("a channel has 1 to 8 ports"));
+            }
+            let mut ports = Vec::with_capacity(channel.ports.len());
+            for name in &channel.ports {
+                let &node = names.get(name).ok_or(bad("unknown port node"))?;
+                if ports.contains(&node) {
+                    return Err(bad("repeated port node"));
+                }
+                ports.push(node);
+            }
+            for &node in ports.iter().skip(1) {
+                let (left, right) = (component[ports[0]], component[node]);
+                if left == right {
+                    return Err(bad("its ports are already joined: a cycle"));
+                }
+                for id in &mut component {
+                    if *id == right {
+                        *id = left;
+                    }
+                }
+            }
+            steppers.push(Stepper::new(channel, index, ports, dt)?);
+        }
         if degree.iter().any(|&d| d > 3) || degree.iter().filter(|&&d| d == 3).count() > 1 {
             return Err(Invalid("only one stub is supported"));
         }
@@ -187,6 +238,8 @@ impl<'a> Link<'a> {
         let mut link = Self {
             nodes,
             lines,
+            channels: steppers,
+            clusters: Vec::new(),
             dt,
             receivers: Vec::new(),
         };
@@ -219,6 +272,7 @@ impl<'a> Link<'a> {
                 },
             ));
         }
+        link.clusters = Cluster::all(&link.nodes, &link.channels)?;
         // A driven link starts from its operating point. Without a driver
         // the link rests at zero unless some die draws current there.
         if driven.is_some() || link.draws_at_zero()? {
@@ -329,12 +383,13 @@ impl<'a> Link<'a> {
             .filter(|(_, n)| n.is_sink())
             .map(|(j, _)| j)
             .collect();
-        if sinks.len() > 1 {
+        if self.channels.is_empty() && sinks.len() > 1 {
             return Err(Invalid(
                 "a driven link allows at most one short, ideal source or inductor",
             ));
         }
-        let shorts = self.lines.iter().all(|segment| segment.dc().is_none());
+        let shorts =
+            self.channels.is_empty() && self.lines.iter().all(|segment| segment.dc().is_none());
         let g: f64 = self.nodes.iter().map(|n| n.g_dc).sum();
         let count = self.nodes.len();
         let voltages = match sinks.first() {
@@ -345,7 +400,7 @@ impl<'a> Link<'a> {
                 vec![0.0; count]
             }
             None if shorts => vec![self.solve_dc(g, driver)?; count],
-            _ => self.solve_network(sinks.first().copied())?,
+            _ => self.solve_network(&sinks)?,
         };
         // What each node draws at its voltage: its resistive loads, at a
         // die what the die draws through its package, and at a line that
@@ -372,13 +427,29 @@ impl<'a> Link<'a> {
                 draw[b] += ib;
             }
         }
-        // Root the tree at the sink, or else at the driver, so that each
-        // line carries the draw of the node hanging off it and that node's
-        // subtree: the children accumulate into their parents, leaves first.
-        let root = sinks.first().copied().or(driver).unwrap_or(0);
-        let (order, parent) = self.tree(root);
-        for &j in order[1..].iter().rev() {
-            draw[parent[j]] += draw[j];
+        for channel in &self.channels {
+            for (&node, row) in channel.ports.iter().zip(&channel.dc) {
+                draw[node] += row
+                    .iter()
+                    .zip(&channel.ports)
+                    .map(|(y, &other)| y * voltages[other])
+                    .sum::<f64>();
+            }
+        }
+        // Root each tree of lines at its sink, or else at the driver, so
+        // that each line carries the draw of the node hanging off it and that
+        // node's subtree: the children accumulate into their parents, leaves
+        // first.
+        let roots = sinks
+            .iter()
+            .copied()
+            .chain(driver)
+            .chain(0..self.nodes.len());
+        let (order, parent) = self.forest(roots);
+        for &j in order.iter().rev() {
+            if parent[j] != j {
+                draw[parent[j]] += draw[j];
+            }
         }
         for (node, &v) in self.nodes.iter_mut().zip(&voltages) {
             node.v = v;
@@ -393,8 +464,14 @@ impl<'a> Link<'a> {
                 }
             }
         }
-        if self.nodes[root].g_l > 0.0 {
-            self.nodes[root].inductor_i = -draw[root];
+        for &sink in &sinks {
+            if self.nodes[sink].g_l > 0.0 {
+                self.nodes[sink].inductor_i = -draw[sink];
+            }
+        }
+        for channel in &mut self.channels {
+            let volts: Vec<f64> = channel.ports.iter().map(|&j| voltages[j]).collect();
+            channel.rest(&volts);
         }
         for segment in &mut self.lines {
             let [a, b] = segment.ends();
@@ -499,8 +576,15 @@ impl<'a> Link<'a> {
         for line in &mut self.lines {
             line.receive(&mut self.nodes).map_err(failure)?;
         }
-        for node in &mut self.nodes {
-            node.solve(k, time_s).map_err(failure)?;
+        for (j, node) in self.nodes.iter_mut().enumerate() {
+            if !self.clusters.iter().any(|c| c.nodes.contains(&j)) {
+                node.solve(k, time_s).map_err(failure)?;
+            }
+        }
+        for cluster in &mut self.clusters {
+            cluster
+                .solve(&mut self.nodes, &mut self.channels, k, time_s)
+                .map_err(failure)?;
         }
         for line in &mut self.lines {
             line.send(&self.nodes).map_err(failure)?;
@@ -622,7 +706,7 @@ impl<'a> Link<'a> {
     /// die changes slope. A step that leaves a driver's output tables
     /// has no operating point. One operating point is found; a link with
     /// several is not told apart, unlike the one-voltage case above.
-    fn solve_network(&self, sink: Option<usize>) -> Result<Vec<f64>, Error> {
+    fn solve_network(&self, sinks: &[usize]) -> Result<Vec<f64>, Error> {
         let count = self.nodes.len();
         let mut group: Vec<usize> = (0..count).collect();
         for segment in &self.lines {
@@ -647,7 +731,14 @@ impl<'a> Link<'a> {
             }
         }
         let row = |j: usize| row_of[group[j]];
-        let pinned = sink.map(row).unwrap_or(usize::MAX);
+        let mut pinned = vec![false; rows];
+        for &sink in sinks {
+            if std::mem::replace(&mut pinned[row(sink)], true) {
+                return Err(Invalid(
+                    "a driven link allows at most one short, ideal source or inductor among pins joined by ideal lines",
+                ));
+            }
+        }
         // The linear part: the resistive loads, and each line's series and
         // shunt admittance.
         let mut linear = vec![vec![0.0; rows]; rows];
@@ -664,18 +755,34 @@ impl<'a> Link<'a> {
                 }
             }
         }
-        // Each die outside the pinned group, as the current it draws at
+        for channel in &self.channels {
+            for (&a, values) in channel.ports.iter().zip(&channel.dc) {
+                for (&b, y) in channel.ports.iter().zip(values) {
+                    linear[row(a)][row(b)] += y;
+                }
+            }
+        }
+        // Each die outside the pinned groups, as the current it draws at
         // its pin. A die in the pinned group sits at zero.
         let mut pieces = Vec::new();
         for (j, node) in self.nodes.iter().enumerate() {
             let Some(die) = &node.die else {
                 continue;
             };
-            if row(j) == pinned {
+            if pinned[row(j)] {
                 node.die_dc(0.0)?;
                 continue;
             }
-            pieces.extend(Piece::new(die, row(j))?);
+            let series = die.series.as_ref().and_then(Series::dc);
+            pieces.extend(Piece::new(die, row(j), die.trace.start_state(), series)?);
+        }
+        // A pin with no DC path to anything rests at zero.
+        if !self.channels.is_empty() {
+            for g in 0..rows {
+                let isolated = linear[g].iter().all(|&y| y == 0.0)
+                    && pieces.iter().all(|piece| piece.row != g);
+                pinned[g] |= isolated;
+            }
         }
         let mut v = vec![0.0; rows];
         for piece in &mut pieces {
@@ -689,13 +796,15 @@ impl<'a> Link<'a> {
             let mut jacobian = linear.clone();
             let mut residual = vec![0.0; rows];
             let mut rounding = vec![0.0; rows];
-            if pinned < rows {
-                jacobian[pinned] = vec![0.0; rows];
-                jacobian[pinned][pinned] = 1.0;
+            for (g, row) in jacobian.iter_mut().enumerate() {
+                if pinned[g] {
+                    row.fill(0.0);
+                    row[g] = 1.0;
+                }
             }
             for (j, node) in self.nodes.iter().enumerate() {
                 let g = row(j);
-                if g == pinned {
+                if pinned[g] {
                     continue;
                 }
                 let term = node.g_dc * v[g];
@@ -708,7 +817,20 @@ impl<'a> Link<'a> {
                     continue;
                 };
                 for (g, term) in port_rows.into_iter().zip(currents) {
-                    if g != pinned {
+                    if !pinned[g] {
+                        residual[g] += term;
+                        rounding[g] += term.abs();
+                    }
+                }
+            }
+            for channel in &self.channels {
+                for (&a, values) in channel.ports.iter().zip(&channel.dc) {
+                    let g = row(a);
+                    if pinned[g] {
+                        continue;
+                    }
+                    for (&b, y) in channel.ports.iter().zip(values) {
+                        let term = y * v[row(b)];
                         residual[g] += term;
                         rounding[g] += term.abs();
                     }
@@ -744,66 +866,25 @@ impl<'a> Link<'a> {
                     .map(|(j, _)| v[row(j)])
                     .collect());
             }
+            // Rounding can hide a channel's singular DC matrix from the
+            // elimination's absolute threshold.
+            if !self.channels.is_empty() && rank_deficient(&jacobian) {
+                return Err(Error::NoOperatingPoint);
+            }
             let Some(delta) =
                 solve_linear(jacobian, &residual.iter().map(|r| -r).collect::<Vec<_>>())
             else {
                 return Err(Error::NoOperatingPoint);
             };
-            // How far the step goes before a die leaves its interval.
-            let mut reach = 1.0;
-            let mut crossing: Vec<usize> = Vec::new();
-            for (index, piece) in pieces.iter().enumerate() {
-                let step = delta[piece.row];
-                let Some(boundary) = piece.boundary(step) else {
-                    continue;
-                };
-                let t = ((boundary - v[piece.row]) / step).max(0.0);
-                if t < reach {
-                    reach = t;
-                    crossing.clear();
-                }
-                if t <= reach {
-                    crossing.push(index);
-                }
-            }
-            for (x, d) in v.iter_mut().zip(&delta) {
-                *x += reach * d;
-            }
-            if reach >= 1.0 {
-                for piece in &mut pieces {
-                    let x = v[piece.row];
-                    piece.locate(x);
-                }
-                continue;
-            }
-            for index in crossing {
-                let piece = &mut pieces[index];
-                let step = delta[piece.row];
-                let boundary = piece.boundary(step).ok_or(Error::NoOperatingPoint)?;
-                v[piece.row] = boundary;
-                piece.interval = if step > 0.0 {
-                    piece.interval + 1
-                } else {
-                    piece.interval - 1
-                };
-                // Beyond its tables a die holds its end current, unless
-                // they are a driver's, which end.
-                let beyond = if step > 0.0 {
-                    piece.interval == piece.xs.len() && !piece.flat[1]
-                } else {
-                    piece.interval == 0 && !piece.flat[0]
-                };
-                if beyond {
-                    return Err(Error::NoOperatingPoint);
-                }
-            }
+            advance_pieces(&mut pieces, &mut v, &delta).ok_or(Error::NoOperatingPoint)?;
         }
         Err(Error::NoOperatingPoint)
     }
 
-    /// The nodes in breadth-first order from `root`, and each node's parent,
-    /// the root being its own.
-    fn tree(&self, root: usize) -> (Vec<usize>, Vec<usize>) {
+    /// The nodes in breadth-first order over the lines, a tree from each of
+    /// `roots` not already reached, and each node's parent, a root being its
+    /// own.
+    fn forest(&self, roots: impl Iterator<Item = usize>) -> (Vec<usize>, Vec<usize>) {
         let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         for line in &self.lines {
             let [a, b] = line.ends();
@@ -811,17 +892,23 @@ impl<'a> Link<'a> {
             neighbours[b].push(a);
         }
         let mut parent = vec![usize::MAX; self.nodes.len()];
-        parent[root] = root;
-        let mut order = vec![root];
-        let mut next = 0;
-        while let Some(&j) = order.get(next) {
-            for &c in &neighbours[j] {
-                if parent[c] == usize::MAX {
-                    parent[c] = j;
-                    order.push(c);
-                }
+        let mut order = Vec::with_capacity(self.nodes.len());
+        for root in roots {
+            if parent[root] != usize::MAX {
+                continue;
             }
-            next += 1;
+            parent[root] = root;
+            let mut next = order.len();
+            order.push(root);
+            while let Some(&j) = order.get(next) {
+                for &c in &neighbours[j] {
+                    if parent[c] == usize::MAX {
+                        parent[c] = j;
+                        order.push(c);
+                    }
+                }
+                next += 1;
+            }
         }
         (order, parent)
     }
@@ -941,11 +1028,20 @@ impl<'a> Junction<'a> {
         Ok((g_s * (v - v_die), v_die))
     }
 
-    fn solve(&mut self, k: usize, time_s: f64) -> Result<(), StepFailure> {
-        let drive = self
-            .source
+    /// The source's voltage in interval `k`.
+    fn drive(&self, k: usize) -> f64 {
+        self.source
             .filter(|s| k >= s.start && s.stop.is_none_or(|end| k < end))
-            .map_or(0.0, |s| s.volts);
+            .map_or(0.0, |s| s.volts)
+    }
+
+    /// Whether a short or an ideal source sets the pin's voltage.
+    fn held(&self) -> bool {
+        self.short || (self.source.is_some() && self.g_source == 0.0)
+    }
+
+    fn solve(&mut self, k: usize, time_s: f64) -> Result<(), StepFailure> {
+        let drive = self.drive(k);
 
         // Each port injects (2a - v)/Z. At the interval midpoint the shunt
         // currents are (2C/dt)(v - cap_v) and inductor_i + (dt/2L)v.
@@ -984,12 +1080,7 @@ impl<'a> Junction<'a> {
                         (self.g, supply),
                     )?;
                     self.v = v_pin;
-                    die.v = v_die;
-                    if series.inductive {
-                        let current = series.g * (v_pin - v_die) + series.bias * die.inductor_i;
-                        die.inductor_i += 2.0 * (current - die.inductor_i);
-                    }
-                    die.cap_v += 2.0 * (v_die - die.cap_v);
+                    die.advance(v_pin, v_die);
                 }
             }
         } else {
@@ -997,6 +1088,11 @@ impl<'a> Junction<'a> {
                 - self.inductor_i)
                 / self.g;
         }
+        self.advance()
+    }
+
+    /// Advance the node's own states past an interval solved at `v`.
+    fn advance(&mut self) -> Result<(), StepFailure> {
         self.incoming_i = 0.0;
         if self.g_c > 0.0 {
             self.cap_v += 2.0 * (self.v - self.cap_v);
@@ -1012,6 +1108,365 @@ impl<'a> Junction<'a> {
         }
         Ok(())
     }
+}
+
+/// The nodes that channels join, solved together at each step. The linear
+/// part of their KCL, `M·v = b` less the dies' currents, has a constant
+/// matrix, so its inverse is found once. The unknowns are the free pins and
+/// then each die behind a series element.
+struct Cluster {
+    /// Every node of the cluster.
+    nodes: Vec<usize>,
+    channels: Vec<usize>,
+    /// The nodes whose pin voltage is unknown, a row each.
+    free: Vec<usize>,
+    /// Each die's node and row.
+    dies: Vec<(usize, usize)>,
+    /// `M⁻¹`.
+    inverse: Vec<Vec<f64>>,
+    /// The inverse of `M⁻¹` on the dies' rows: the conductance matrix the
+    /// dies see.
+    seen: Vec<Vec<f64>>,
+    /// `M`'s entries from each free row to the pins that are held.
+    held: Vec<Vec<(usize, f64)>>,
+    /// The die voltages of the last interval, where the search starts.
+    last: Vec<f64>,
+}
+
+impl Cluster {
+    fn all(nodes: &[Junction], channels: &[Stepper]) -> Result<Vec<Self>, Error> {
+        // Channels that share a node belong to one cluster.
+        let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+        for (index, channel) in channels.iter().enumerate() {
+            let mut joined = (channel.ports.clone(), vec![index]);
+            groups.retain_mut(|(members, list)| {
+                if members.iter().any(|j| channel.ports.contains(j)) {
+                    joined.0.append(members);
+                    joined.1.append(list);
+                    false
+                } else {
+                    true
+                }
+            });
+            joined.0.sort_unstable();
+            joined.0.dedup();
+            joined.1.sort_unstable();
+            groups.push(joined);
+        }
+        groups
+            .into_iter()
+            .map(|(members, list)| Self::new(nodes, channels, members, list))
+            .collect()
+    }
+
+    fn new(
+        nodes: &[Junction],
+        channels: &[Stepper],
+        members: Vec<usize>,
+        list: Vec<usize>,
+    ) -> Result<Self, Error> {
+        let free: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&j| !nodes[j].held())
+            .collect();
+        let row = |j: usize| free.iter().position(|&f| f == j);
+        let separate = free
+            .iter()
+            .filter(|&&j| nodes[j].die.as_ref().is_some_and(|d| d.series.is_some()))
+            .count();
+        let size = free.len() + separate;
+        let mut m = vec![vec![0.0; size]; size];
+        let mut held = vec![Vec::new(); free.len()];
+        for (i, &j) in free.iter().enumerate() {
+            m[i][i] += nodes[j].g;
+        }
+        for &c in &list {
+            let channel = &channels[c];
+            for (&a, values) in channel.ports.iter().zip(&channel.g) {
+                let Some(i) = row(a) else {
+                    continue;
+                };
+                for (&b, &g) in channel.ports.iter().zip(values) {
+                    match row(b) {
+                        Some(k) => m[i][k] += g,
+                        None => held[i].push((b, g)),
+                    }
+                }
+            }
+        }
+        let mut dies = Vec::new();
+        let mut next = free.len();
+        for (i, &j) in free.iter().enumerate() {
+            let Some(die) = &nodes[j].die else {
+                continue;
+            };
+            match &die.series {
+                None => dies.push((j, i)),
+                Some(series) => {
+                    m[i][i] += series.g;
+                    m[next][next] += series.g + die.g_d;
+                    m[i][next] -= series.g;
+                    m[next][i] -= series.g;
+                    dies.push((j, next));
+                    next += 1;
+                }
+            }
+        }
+        if !positive_definite(&m, 0.0, 1e-12) {
+            return Err(Invalid(
+                "nodes joined by a channel have no conductance to ground: their voltages are undetermined",
+            ));
+        }
+        let inverse = invert(&m).ok_or(Error::NonFinite)?;
+        let on_dies: Vec<Vec<f64>> = dies
+            .iter()
+            .map(|&(_, a)| dies.iter().map(|&(_, b)| inverse[a][b]).collect())
+            .collect();
+        let mut seen = invert(&on_dies).ok_or(Error::NonFinite)?;
+        for i in 0..seen.len() {
+            for k in 0..i {
+                let mean = 0.5 * (seen[i][k] + seen[k][i]);
+                seen[i][k] = mean;
+                seen[k][i] = mean;
+            }
+        }
+        Ok(Self {
+            last: vec![0.0; dies.len()],
+            nodes: members,
+            channels: list,
+            free,
+            dies,
+            inverse,
+            seen,
+            held,
+        })
+    }
+
+    fn solve(
+        &mut self,
+        nodes: &mut [Junction],
+        channels: &mut [Stepper],
+        k: usize,
+        time_s: f64,
+    ) -> Result<(), StepFailure> {
+        // The pins a short or an ideal source holds.
+        for &j in &self.nodes {
+            let node = &mut nodes[j];
+            if node.held() {
+                node.v = if node.short { 0.0 } else { node.drive(k) };
+            }
+        }
+        let mut b = vec![0.0; self.inverse.len()];
+        for (i, &j) in self.free.iter().enumerate() {
+            let node = &nodes[j];
+            b[i] += node.incoming_i + node.g_source * node.drive(k) + node.g_c * node.cap_v
+                - node.inductor_i;
+            for &(other, g) in &self.held[i] {
+                b[i] -= g * nodes[other].v;
+            }
+        }
+        for &c in &self.channels {
+            let channel = &channels[c];
+            for (&node, history) in channel.ports.iter().zip(channel.history()) {
+                if let Some(i) = self.free.iter().position(|&f| f == node) {
+                    b[i] -= history;
+                }
+            }
+        }
+        for &(j, row) in &self.dies {
+            let Some(die) = &nodes[j].die else {
+                continue;
+            };
+            if let Some(series) = &die.series {
+                let source = series.bias * die.inductor_i;
+                if let Some(i) = self.free.iter().position(|&f| f == j) {
+                    b[i] -= source;
+                }
+                b[row] += die.g_d * die.cap_v + source;
+            }
+        }
+        let mut v: Vec<f64> = self
+            .inverse
+            .iter()
+            .map(|row| row.iter().zip(&b).map(|(z, b)| z * b).sum())
+            .collect();
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(StepFailure::Numerical("channel node solution overflow"));
+        }
+        if !self.dies.is_empty() {
+            let open: Vec<f64> = self.dies.iter().map(|&(_, row)| v[row]).collect();
+            let supply: Vec<f64> = self
+                .seen
+                .iter()
+                .map(|row| row.iter().zip(&open).map(|(g, v)| g * v).sum())
+                .collect();
+            let volts = self.solve_dies(nodes, &supply, time_s)?;
+            // What each die draws, from the linear side of its equation.
+            let currents: Vec<f64> = self
+                .seen
+                .iter()
+                .zip(&supply)
+                .map(|(row, s)| s - row.iter().zip(&volts).map(|(g, v)| g * v).sum::<f64>())
+                .collect();
+            for (value, row) in v.iter_mut().zip(&self.inverse) {
+                for (&(_, at), current) in self.dies.iter().zip(&currents) {
+                    *value -= row[at] * current;
+                }
+            }
+            for (&(_, row), &volt) in self.dies.iter().zip(&volts) {
+                v[row] = volt;
+            }
+            self.last = volts;
+        }
+        for (i, &j) in self.free.iter().enumerate() {
+            nodes[j].v = v[i];
+        }
+        for &(j, row) in &self.dies {
+            let pin = nodes[j].v;
+            if let Some(die) = &mut nodes[j].die {
+                if die.series.is_some() {
+                    die.advance(pin, v[row]);
+                }
+            }
+        }
+        for &c in &self.channels {
+            let channel = &mut channels[c];
+            let volts: Vec<f64> = channel.ports.iter().map(|&j| nodes[j].v).collect();
+            if !channel.advance(&volts) {
+                return Err(StepFailure::Numerical("channel state overflow"));
+            }
+        }
+        for &j in &self.nodes {
+            nodes[j].advance()?;
+        }
+        Ok(())
+    }
+
+    /// The die voltages at which each die's tables draw
+    /// `supply − seen·v`.
+    fn solve_dies(
+        &self,
+        nodes: &[Junction],
+        supply: &[f64],
+        time_s: f64,
+    ) -> Result<Vec<f64>, StepFailure> {
+        let dies: Vec<&Die> = self
+            .dies
+            .iter()
+            .filter_map(|&(j, _)| nodes[j].die.as_ref())
+            .collect();
+        if let [die] = dies[..] {
+            // One die: the scan that also tells several solutions apart.
+            let v = die.tables.solve(
+                &die.grid,
+                die.range,
+                die.trace.at(time_s),
+                None,
+                (self.seen[0][0], supply[0]),
+            )?;
+            return Ok(vec![v]);
+        }
+        let mut pieces = Vec::new();
+        for (row, die) in dies.iter().enumerate() {
+            let state = die.trace.at(time_s);
+            let piece = Piece::new(die, row, state, None).map_err(|e| match e {
+                Error::NoOperatingPoint => StepFailure::NoSolution,
+                _ => StepFailure::Numerical("buffer node equation is not finite"),
+            })?;
+            pieces.extend(piece);
+        }
+        // The equations have one solution when they are strictly monotone.
+        let mut lowest = self.seen.clone();
+        for piece in &pieces {
+            lowest[piece.row][piece.row] += piece.lowest_slope();
+        }
+        if !positive_definite(&lowest, 0.0, 0.0) {
+            return Err(StepFailure::Ambiguous);
+        }
+        let mut v = self.last.clone();
+        for piece in &mut pieces {
+            // Start inside a driver's tables.
+            let row = piece.row;
+            v[row] = v[row].clamp(dies[row].range.0, dies[row].range.1);
+            piece.locate(v[row]);
+        }
+        let limit = 4 * pieces.iter().map(|piece| piece.xs.len()).sum::<usize>() + 64;
+        for _ in 0..limit {
+            let mut jacobian = self.seen.clone();
+            let mut residual: Vec<f64> = self
+                .seen
+                .iter()
+                .zip(supply)
+                .map(|(row, s)| s - row.iter().zip(&v).map(|(g, v)| g * v).sum::<f64>())
+                .collect();
+            for piece in &pieces {
+                residual[piece.row] -= piece.at(v[piece.row]);
+                jacobian[piece.row][piece.row] += piece.slope();
+            }
+            let delta = solve_linear(jacobian, &residual).ok_or(StepFailure::NoSolution)?;
+            if advance_pieces(&mut pieces, &mut v, &delta).ok_or(StepFailure::NoSolution)? {
+                return Ok(v);
+            }
+        }
+        Err(StepFailure::NoSolution)
+    }
+}
+
+/// Take the step `delta`, up to the first interval boundary it meets, and
+/// move the pieces that meet it into their next interval. True when the
+/// whole step stayed inside every interval, `None` when it left a driver's
+/// tables.
+fn advance_pieces(pieces: &mut [Piece], v: &mut [f64], delta: &[f64]) -> Option<bool> {
+    // How far the step goes before a die leaves its interval.
+    let mut reach = 1.0;
+    let mut crossing: Vec<usize> = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let step = delta[piece.row];
+        let Some(boundary) = piece.boundary(step) else {
+            continue;
+        };
+        let t = ((boundary - v[piece.row]) / step).max(0.0);
+        if t < reach {
+            reach = t;
+            crossing.clear();
+        }
+        if t <= reach {
+            crossing.push(index);
+        }
+    }
+    for (x, d) in v.iter_mut().zip(delta) {
+        *x += reach * d;
+    }
+    if reach >= 1.0 {
+        for piece in pieces {
+            let x = v[piece.row];
+            piece.locate(x);
+        }
+        return Some(true);
+    }
+    for index in crossing {
+        let piece = &mut pieces[index];
+        let step = delta[piece.row];
+        let boundary = piece.boundary(step)?;
+        v[piece.row] = boundary;
+        piece.interval = if step > 0.0 {
+            piece.interval + 1
+        } else {
+            piece.interval - 1
+        };
+        // Beyond its tables a die holds its end current, unless they are a
+        // driver's, which end.
+        let beyond = if step > 0.0 {
+            piece.interval == piece.xs.len() && !piece.flat[1]
+        } else {
+            piece.interval == 0 && !piece.flat[0]
+        };
+        if beyond {
+            return None;
+        }
+    }
+    Some(false)
 }
 
 /// The buffer's tables, switching state and package at a node.
@@ -1031,6 +1486,21 @@ struct Die<'a> {
     /// The series inductor's current at the start of the interval, from the
     /// pin into the die.
     inductor_i: f64,
+}
+
+impl Die<'_> {
+    /// Advance the states of a die behind a series element past an interval
+    /// with the pin at `v_pin` and the die at `v_die`.
+    fn advance(&mut self, v_pin: f64, v_die: f64) {
+        self.v = v_die;
+        if let Some(series) = &self.series {
+            if series.inductive {
+                let current = series.g * (v_pin - v_die) + series.bias * self.inductor_i;
+                self.inductor_i += 2.0 * (current - self.inductor_i);
+            }
+        }
+        self.cap_v += 2.0 * (v_die - self.cap_v);
+    }
 }
 
 /// The series resistance and inductance between a pin and its die, by the
@@ -1882,14 +2352,17 @@ struct Piece {
 impl Piece {
     /// `None` for a die with no table points: it draws no current at any
     /// voltage, so it has no term in the DC system.
-    fn new(die: &Die, row: usize) -> Result<Option<Self>, Error> {
-        let (ku, kd) = die.trace.start_state();
+    fn new(
+        die: &Die,
+        row: usize,
+        (ku, kd): (f64, f64),
+        series: Option<f64>,
+    ) -> Result<Option<Self>, Error> {
         let points = [die.range.0]
             .into_iter()
             .chain(die.grid.iter().copied())
             .chain([die.range.1])
             .filter(|b| b.is_finite());
-        let series = die.series.as_ref().and_then(Series::dc);
         let mut xs = Vec::new();
         let mut ys = Vec::new();
         for b in points {
@@ -1935,6 +2408,15 @@ impl Piece {
             k if k == self.xs.len() => 0.0,
             k => (self.ys[k] - self.ys[k - 1]) / (self.xs[k] - self.xs[k - 1]),
         }
+    }
+
+    /// The least slope anywhere, never above zero.
+    fn lowest_slope(&self) -> f64 {
+        self.xs
+            .windows(2)
+            .zip(self.ys.windows(2))
+            .map(|(x, y)| (y[1] - y[0]) / (x[1] - x[0]))
+            .fold(0.0, f64::min)
     }
 
     /// The current at `v` on the interval's line.
@@ -1992,6 +2474,52 @@ fn solve_linear(mut a: Vec<Vec<f64>>, b: &[f64]) -> Option<Vec<f64>> {
     Some(x)
 }
 
+/// The inverse of a matrix, or `None` when it is singular.
+fn invert(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let n = a.len();
+    // Scale to a unit diagonal, so that the elimination's threshold is
+    // relative to the conductances at hand.
+    let scale: Vec<f64> = (0..n).map(|i| 1.0 / a[i][i].abs().sqrt()).collect();
+    let unit: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| a[i][j] * scale[i] * scale[j]).collect())
+        .collect();
+    let mut inverse = vec![vec![0.0; n]; n];
+    for column in 0..n {
+        let mut e = vec![0.0; n];
+        e[column] = 1.0;
+        let x = solve_linear(unit.clone(), &e)?;
+        for (row, value) in x.into_iter().enumerate() {
+            inverse[row][column] = value * scale[row] * scale[column];
+        }
+    }
+    Some(inverse)
+}
+
+/// Whether some column of `a` is, to rounding, a combination of the others.
+fn rank_deficient(a: &[Vec<f64>]) -> bool {
+    let n = a.len();
+    let sizes: Vec<f64> = (0..n)
+        .map(|j| a.iter().fold(0.0_f64, |m, row| m.max(row[j].abs())))
+        .collect();
+    let mut a = a.to_vec();
+    for k in 0..n {
+        let Some(pivot) = (k..n).max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs())) else {
+            return true;
+        };
+        if a[pivot][k].abs() <= 1e-12 * sizes[k] {
+            return true;
+        }
+        a.swap(k, pivot);
+        for i in k + 1..n {
+            let factor = a[i][k] / a[k][k];
+            for j in k..n {
+                a[i][j] -= factor * a[k][j];
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2035,7 +2563,7 @@ mod tests {
         let tol = initial * 1e-12;
         for delay_steps in [10.0, 10.25] {
             net.lines[0].delay_s = Some(delay_steps * net.step_s);
-            let mut link = Link::new(&net, None, &[]).unwrap();
+            let mut link = Link::new(&net, &[], None, &[]).unwrap();
             let mut previous = initial;
             for k in 0..net.samples {
                 let (tx, _) = link.step(k).unwrap().next().unwrap();
