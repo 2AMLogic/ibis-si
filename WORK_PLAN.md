@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-28T06:21:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-29T10:37:27Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -25,15 +25,13 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#60**: Add a simulate command: an IBIS driver, a link and IBIS receivers from the command line
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#44**: Simulate lossy transmission lines
-- **#46**: Compute a statistical eye and bit-error-rate contours from a pulse response
-- **#48**: Apply transmit and receive equalization to a pulse response and search for the best settings
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -45,7 +43,10 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#45**: Let an IBIS receiver load a link
+- **#46**: Compute a statistical eye and bit-error-rate contours from a pulse response
+- **#60**: Add a simulate command: an IBIS driver, a link and IBIS receivers from the command line
+- **#94**: Read IBIS package models and use them for the pin parasitics
+- **#95**: Read [Submodel] and simulate dynamic clamps and bus hold
 
 ## PRs Awaiting Review
 
@@ -57,21 +58,27 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#47**: Bump Repo Skills 0.30.6 -> 0.31.11
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#44**: Simulate lossy transmission lines *(curated)*
-- **#45**: Let an IBIS receiver load a link *(curated)*
 - **#46**: Compute a statistical eye and bit-error-rate contours from a pulse response *(curated)*
-- **#48**: Apply transmit and receive equalization to a pulse response and search for the best settings *(curated)*
+- **#60**: Add a simulate command: an IBIS driver, a link and IBIS receivers from the command line *(curated)*
+- **#94**: Read IBIS package models and use them for the pin parasitics *(curated)*
+- **#95**: Read [Submodel] and simulate dynamic clamps and bus hold *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#49**: Recognize and store waveform fixture parameters with one lookup *(hermit)*
-- **#51**: Share the case-insensitive NA check across IBIS numeric and ramp columns *(hermit)*
+- **#64**: Stream the voltage root scan without a temporary vector *(hermit)*
+- **#65**: Record link die voltages using the traces already allocated *(hermit)*
+- **#70**: Build the checker’s combined I–V curve in one buffer *(hermit)*
+- **#71**: Reuse validated topology during link initialization *(hermit)*
+- **#73**: Run the Linux x86 test suite once with both oracles *(hermit)*
+- **#79**: Reuse the transmit buffer in the receive equalizer *(hermit)*
+- **#91**: Eliminate per-step heap allocation for channel port vectors *(hermit)*
+- **#92**: Share the link test fixtures across four test targets *(hermit)*
 
 ## Epics
 
@@ -83,13 +90,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 0 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 3 |
-| In Progress (`loom:building`) | 1 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 4 |
-| Architect / Hermit proposals | 2 |
+| Architect / Hermit proposals | 8 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
