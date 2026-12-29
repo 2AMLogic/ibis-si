@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use super::fit::Term;
 use super::lossy;
 use super::{
-    Crossings, Driver, Error, Line, LineFit, Netlist, Node, Overshoot, Package, PatternDriver,
-    Receiver, ReceiverReport, Rlgc, Source, DEFAULT_FIT_TOLERANCE, MAX_BITS, MAX_SAMPLES,
+    Crossings, Driver, Error, Line, LineFit, Netlist, Node, Overshoot, Package, Pair,
+    PatternDriver, Receiver, ReceiverReport, Rlgc, Source, DEFAULT_FIT_TOLERANCE, MAX_BITS,
+    MAX_SAMPLES,
 };
 use crate::buffer::Missing as BufferMissing;
 use crate::buffer::{scan, time_fraction, Coefficients, Failure, Outside, Tables};
@@ -15,6 +16,8 @@ use Error::Invalid;
 pub(super) struct Link<'a> {
     nodes: Vec<Junction<'a>>,
     lines: Vec<Segment>,
+    /// The coupled pair, which then is the whole link: there are no lines.
+    pair: Option<Coupled>,
     dt: f64,
     /// Each receiver's node and what its report reads.
     receivers: Vec<(usize, Reading)>,
@@ -118,7 +121,16 @@ impl<'a> Link<'a> {
             Some(_) => (1, "expected 1–64 nodes and one fewer line than nodes"),
             None => (2, "expected 2–64 nodes and one fewer line than nodes"),
         };
-        if !(minimum..=64).contains(&count) || net.lines.len() != count - 1 {
+        if net.pair.is_some() {
+            if driver.is_some() || !receivers.is_empty() {
+                return Err(Invalid("buffers on a coupled pair are not supported"));
+            }
+            if count != 4 || !net.lines.is_empty() {
+                return Err(Invalid(
+                    "a coupled pair takes exactly its four nodes and no lines",
+                ));
+            }
+        } else if !(minimum..=64).contains(&count) || net.lines.len() != count - 1 {
             return Err(Invalid(expected));
         }
         let packages = || {
@@ -151,6 +163,12 @@ impl<'a> Link<'a> {
             }
             nodes.push(Junction::new(node, dt)?);
         }
+
+        let pair = net
+            .pair
+            .as_ref()
+            .map(|pair| Coupled::new(pair, &names, &mut nodes, dt, net.samples))
+            .transpose()?;
 
         // Joining distinct components with exactly count - 1 lines gives a tree.
         let mut component: Vec<_> = (0..count).collect();
@@ -187,6 +205,7 @@ impl<'a> Link<'a> {
         let mut link = Self {
             nodes,
             lines,
+            pair,
             dt,
             receivers: Vec::new(),
         };
@@ -495,15 +514,19 @@ impl<'a> Link<'a> {
                 reason,
             },
         };
-        // Read every port before writing any new waves, even at one-step delays.
-        for line in &mut self.lines {
-            line.receive(&mut self.nodes).map_err(failure)?;
-        }
-        for node in &mut self.nodes {
-            node.solve(k, time_s).map_err(failure)?;
-        }
-        for line in &mut self.lines {
-            line.send(&self.nodes).map_err(failure)?;
+        if let Some(pair) = &mut self.pair {
+            pair.step(&mut self.nodes, k).map_err(failure)?;
+        } else {
+            // Read every port before writing any new waves, even at one-step delays.
+            for line in &mut self.lines {
+                line.receive(&mut self.nodes).map_err(failure)?;
+            }
+            for node in &mut self.nodes {
+                node.solve(k, time_s).map_err(failure)?;
+            }
+            for line in &mut self.lines {
+                line.send(&self.nodes).map_err(failure)?;
+            }
         }
         Ok(self.nodes.iter().map(|n| {
             (
@@ -941,18 +964,35 @@ impl<'a> Junction<'a> {
         Ok((g_s * (v - v_die), v_die))
     }
 
-    fn solve(&mut self, k: usize, time_s: f64) -> Result<(), StepFailure> {
-        let drive = self
-            .source
+    /// The source's open-circuit voltage during interval `k`.
+    fn drive(&self, k: usize) -> f64 {
+        self.source
             .filter(|s| k >= s.start && s.stop.is_none_or(|end| k < end))
-            .map_or(0.0, |s| s.volts);
+            .map_or(0.0, |s| s.volts)
+    }
+
+    /// The voltage a short or an ideal source holds the node at.
+    fn pinned(&self, drive: f64) -> Option<f64> {
+        if self.short {
+            Some(0.0)
+        } else {
+            (self.source.is_some() && self.g_source == 0.0).then_some(drive)
+        }
+    }
+
+    /// The current the lines, the source and the reactive loads' histories
+    /// push into the node, so that its linear parts draw `g·v − supply`.
+    fn supply(&self, drive: f64) -> f64 {
+        self.incoming_i + self.g_source * drive + self.g_c * self.cap_v - self.inductor_i
+    }
+
+    fn solve(&mut self, k: usize, time_s: f64) -> Result<(), StepFailure> {
+        let drive = self.drive(k);
 
         // Each port injects (2a - v)/Z. At the interval midpoint the shunt
         // currents are (2C/dt)(v - cap_v) and inductor_i + (dt/2L)v.
-        if self.short {
-            self.v = 0.0;
-        } else if self.source.is_some() && self.g_source == 0.0 {
-            self.v = drive;
+        if let Some(v) = self.pinned(drive) {
+            self.v = v;
         } else if let Some(die) = &mut self.die {
             let state = die.trace.at(time_s);
             match &die.series {
@@ -993,10 +1033,13 @@ impl<'a> Junction<'a> {
                 }
             }
         } else {
-            self.v = (self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
-                - self.inductor_i)
-                / self.g;
+            self.v = self.supply(drive) / self.g;
         }
+        self.advance()
+    }
+
+    /// Carry the reactive states to the end of the interval solved for `v`.
+    fn advance(&mut self) -> Result<(), StepFailure> {
         self.incoming_i = 0.0;
         if self.g_c > 0.0 {
             self.cap_v += 2.0 * (self.v - self.cap_v);
@@ -1346,7 +1389,6 @@ impl<'a> Schedule<'a> {
 }
 
 struct Delay {
-    ends: [usize; 2],
     g: f64,
     fraction: f64,
     // Each slot holds both travelling voltages, indexed by destination.
@@ -1359,7 +1401,7 @@ struct Delay {
 /// A line between two nodes: ideal, by Bergeron's method, or lossy, by
 /// the fitted functions of its per-length parameters.
 enum Segment {
-    Ideal(Delay),
+    Ideal([usize; 2], Delay),
     Lossy(Box<Lossy>),
 }
 
@@ -1373,7 +1415,10 @@ impl Segment {
     ) -> Result<Self, Error> {
         match (line.z_ohm, line.delay_s, &line.rlgc) {
             (Some(z_ohm), Some(delay_s), None) => {
-                Delay::new(z_ohm, delay_s, ends, dt, samples).map(Self::Ideal)
+                if !delay_s.is_finite() || delay_s < dt {
+                    return Err(Invalid("delay_s must be finite and at least one step"));
+                }
+                Delay::new(z_ohm, delay_s, dt, samples).map(|delay| Self::Ideal(ends, delay))
             }
             (None, None, Some(rlgc)) => {
                 Lossy::new(rlgc, index, ends, dt, samples).map(|lossy| Self::Lossy(Box::new(lossy)))
@@ -1386,7 +1431,7 @@ impl Segment {
 
     fn ends(&self) -> [usize; 2] {
         match self {
-            Self::Ideal(delay) => delay.ends,
+            Self::Ideal(ends, _) => *ends,
             Self::Lossy(lossy) => lossy.ends,
         }
     }
@@ -1394,7 +1439,7 @@ impl Segment {
     /// The conductance each end's node sees.
     fn g(&self) -> f64 {
         match self {
-            Self::Ideal(delay) => delay.g,
+            Self::Ideal(_, delay) => delay.g,
             Self::Lossy(lossy) => lossy.g,
         }
     }
@@ -1402,7 +1447,7 @@ impl Segment {
     /// The line at DC: `None` for a short, or its π network.
     fn dc(&self) -> Option<(f64, f64)> {
         match self {
-            Self::Ideal(_) => None,
+            Self::Ideal(..) => None,
             Self::Lossy(lossy) => lossy.dc,
         }
     }
@@ -1418,15 +1463,17 @@ impl Segment {
     /// larger error and the poles of each.
     fn fit(&self) -> Option<((f64, f64), f64, usize)> {
         match self {
-            Self::Ideal(_) => None,
+            Self::Ideal(..) => None,
             Self::Lossy(lossy) => Some(lossy.report),
         }
     }
 
     fn receive(&mut self, nodes: &mut [Junction]) -> Result<(), StepFailure> {
         match self {
-            Self::Ideal(delay) => {
-                delay.receive(nodes);
+            Self::Ideal(ends, delay) => {
+                for (&i, current) in ends.iter().zip(delay.receive()) {
+                    nodes[i].incoming_i += current;
+                }
                 Ok(())
             }
             Self::Lossy(lossy) => {
@@ -1441,7 +1488,7 @@ impl Segment {
 
     fn send(&mut self, nodes: &[Junction]) -> Result<(), StepFailure> {
         match self {
-            Self::Ideal(delay) => delay.send(nodes),
+            Self::Ideal(ends, delay) => delay.send(ends.map(|i| nodes[i].v)),
             Self::Lossy(lossy) => lossy.send(lossy.ends.map(|i| nodes[i].v)),
         }
     }
@@ -1449,30 +1496,20 @@ impl Segment {
     /// Hold each port at its operating voltage and inward current.
     fn rest(&mut self, voltages: [f64; 2], currents: [f64; 2]) {
         match self {
-            Self::Ideal(delay) => delay.rest(voltages, currents[0]),
+            Self::Ideal(_, delay) => delay.rest(voltages, currents[0]),
             Self::Lossy(lossy) => lossy.rest(voltages, currents),
         }
     }
 }
 
 impl Delay {
-    fn new(
-        z_ohm: f64,
-        delay_s: f64,
-        ends: [usize; 2],
-        dt: f64,
-        samples: usize,
-    ) -> Result<Self, Error> {
-        if !delay_s.is_finite() || delay_s < dt {
-            return Err(Invalid("delay_s must be finite and at least one step"));
-        }
+    fn new(z_ohm: f64, delay_s: f64, dt: f64, samples: usize) -> Result<Self, Error> {
         // No wave launched during the run can return from beyond its horizon.
         let mut steps = (delay_s / dt).min(samples as f64);
         if (steps - steps.round()).abs() <= 4.0 * f64::EPSILON * steps {
             steps = steps.round();
         }
         Ok(Self {
-            ends,
             g: conductance(z_ohm)?,
             fraction: steps.fract(),
             history: vec![[0.0; 2]; steps as usize],
@@ -1482,19 +1519,19 @@ impl Delay {
         })
     }
 
-    fn receive(&mut self, nodes: &mut [Junction]) {
+    /// The current each port's arriving wave pushes into its node.
+    fn receive(&mut self) -> [f64; 2] {
         let next = self.history[self.head];
-        for (p, &i) in self.ends.iter().enumerate() {
-            self.incoming[p] = (1.0 - self.fraction) * next[p] + self.fraction * self.older[p];
-            nodes[i].incoming_i += 2.0 * (self.g * self.incoming[p]);
+        for (p, &wave) in next.iter().enumerate() {
+            self.incoming[p] = (1.0 - self.fraction) * wave + self.fraction * self.older[p];
         }
         self.older = next;
+        self.incoming.map(|wave| 2.0 * (self.g * wave))
     }
 
-    fn send(&mut self, nodes: &[Junction]) -> Result<(), StepFailure> {
+    fn send(&mut self, [a, b]: [f64; 2]) -> Result<(), StepFailure> {
         // v = incident + reflected. Deliver each reflection to the opposite port.
-        let [a, b] = self.ends;
-        let waves = [nodes[b].v - self.incoming[1], nodes[a].v - self.incoming[0]];
+        let waves = [b - self.incoming[1], a - self.incoming[0]];
         if !waves.iter().all(|v| v.is_finite()) {
             return Err(StepFailure::Numerical("travelling wave overflow"));
         }
@@ -1513,6 +1550,137 @@ impl Delay {
         self.older = waves;
         self.incoming = waves;
     }
+}
+
+/// A symmetric coupled pair by its two modes, each an ideal line whose two
+/// ports are the pair's ends. With `v_even = (vp + vn)/2` and
+/// `v_odd = (vp − vn)/2`, the current from an end into the conductors is
+/// `ip = i_even + i_odd` and `in = i_even − i_odd`, each mode's current
+/// obeying its own line. So an end is a symmetric 2×2 conductance, with
+/// `(G_even + G_odd)/2` on each conductor's diagonal and
+/// `(G_even − G_odd)/2` between them: that is `G_even` from each conductor
+/// to ground and `(G_odd − G_even)/2` from one to the other, with which the
+/// cross resistor at the far end is in parallel. The two nodes of an end are
+/// solved together.
+struct Coupled {
+    /// The positive and negative conductors' nodes at each end.
+    ends: [[usize; 2]; 2],
+    /// The conductance between each end's two nodes: the lines' and, at the
+    /// far end, the cross resistor's.
+    between: [f64; 2],
+    /// What each conductor's line adds from its node to ground beyond the
+    /// node's own `g`, which holds the diagonal: `(G_even − G_odd)/2`.
+    mutual: f64,
+    even: Delay,
+    odd: Delay,
+}
+
+impl Coupled {
+    fn new(
+        pair: &Pair,
+        names: &BTreeMap<&String, usize>,
+        nodes: &mut [Junction],
+        dt: f64,
+        samples: usize,
+    ) -> Result<Self, Error> {
+        let mut ends = [[0; 2]; 2];
+        for (end, conductors) in ends.iter_mut().zip([&pair.from, &pair.to]) {
+            for (index, name) in end.iter_mut().zip(conductors) {
+                *index = *names.get(name).ok_or(Invalid("unknown pair node"))?;
+            }
+        }
+        let mut used = ends.concat();
+        used.sort_unstable();
+        used.dedup();
+        if used.len() != 4 {
+            return Err(Invalid(
+                "a pair's four conductor endpoints must be distinct",
+            ));
+        }
+        let mode = |z_ohm, delay_s: f64| {
+            if !delay_s.is_finite() || delay_s < dt {
+                return Err(Invalid("mode delays must be finite and at least one step"));
+            }
+            Delay::new(z_ohm, delay_s, dt, samples)
+        };
+        let even = mode(pair.z_even_ohm, pair.delay_even_s)?;
+        let odd = mode(pair.z_odd_ohm, pair.delay_odd_s)?;
+        let cross = pair.r_cross_ohm.map_or(Ok(0.0), conductance)?;
+        let own = 0.5 * even.g + 0.5 * odd.g;
+        let mutual = 0.5 * even.g - 0.5 * odd.g;
+        for i in ends.concat() {
+            nodes[i].g += own;
+            if !nodes[i].g.is_finite() {
+                return Err(Invalid("node conductance overflow"));
+            }
+        }
+        Ok(Self {
+            ends,
+            between: [-mutual, cross - mutual],
+            mutual,
+            even,
+            odd,
+        })
+    }
+
+    fn step(&mut self, nodes: &mut [Junction], k: usize) -> Result<(), StepFailure> {
+        // Read both modes' ports before writing any new waves.
+        let (even, odd) = (self.even.receive(), self.odd.receive());
+        for (side, &[p, n]) in self.ends.iter().enumerate() {
+            nodes[p].incoming_i += even[side] + odd[side];
+            nodes[n].incoming_i += even[side] - odd[side];
+        }
+        for (&[p, n], &between) in self.ends.iter().zip(&self.between) {
+            let ends = [&nodes[p], &nodes[n]];
+            let [v_p, v_n] = solve_pair(ends, ends.map(|node| node.g + self.mutual), between, k)?;
+            for (i, v) in [(p, v_p), (n, v_n)] {
+                nodes[i].v = v;
+                nodes[i].advance()?;
+            }
+        }
+        // Halve before combining, so that finite voltages give finite modes.
+        let volts = self.ends.map(|end| end.map(|i| 0.5 * nodes[i].v));
+        self.even.send(volts.map(|[p, n]| p + n))?;
+        self.odd.send(volts.map(|[p, n]| p - n))
+    }
+}
+
+/// The voltages of two buffer-less nodes with conductances `g_p` and `g_n`
+/// to ground and `g_x` between them:
+/// `g_p·vp + g_x·(vp − vn) = supply_p`, and likewise for `vn`, where a short
+/// or an ideal source replaces its own node's equation. `g_x` can be
+/// negative, by less than half the smaller of the other two. Ground and
+/// between conductances stay apart, so that a near short between the nodes
+/// cancels nothing.
+fn solve_pair(
+    [p, n]: [&Junction; 2],
+    [g_p, g_n]: [f64; 2],
+    g_x: f64,
+    k: usize,
+) -> Result<[f64; 2], StepFailure> {
+    let (drive_p, drive_n) = (p.drive(k), n.drive(k));
+    let (s_p, s_n) = (p.supply(drive_p), n.supply(drive_n));
+    let quotient = |current: f64, g: f64| {
+        if g > 0.0 && g.is_finite() {
+            Ok(current / g)
+        } else {
+            Err(StepFailure::Numerical("coupled node equations overflow"))
+        }
+    };
+    Ok(match (p.pinned(drive_p), n.pinned(drive_n)) {
+        (Some(v_p), Some(v_n)) => [v_p, v_n],
+        (Some(v_p), None) => [v_p, quotient(s_n + g_x * v_p, g_n + g_x)?],
+        (None, Some(v_n)) => [quotient(s_p + g_x * v_n, g_p + g_x)?, v_n],
+        // Cramer's rule, divided through by the other node's conductance so
+        // that no two conductances are multiplied.
+        (None, None) => {
+            let sum = s_p + s_n;
+            [
+                quotient(s_p + g_x / g_n * sum, g_p + g_x * (1.0 + g_p / g_n))?,
+                quotient(s_n + g_x / g_p * sum, g_n + g_x * (1.0 + g_n / g_p))?,
+            ]
+        }
+    })
 }
 
 /// The section counts tried, in order, for a line whose single fit is
@@ -2002,7 +2170,7 @@ mod tests {
     fn stored_joules(net: &Netlist, link: &Link) -> f64 {
         let mut energy = 0.0;
         for (line, segment) in net.lines.iter().zip(&link.lines) {
-            let Segment::Ideal(state) = segment else {
+            let Segment::Ideal(_, state) = segment else {
                 continue;
             };
             let square = |[a, b]: &[f64; 2]| a * a + b * b;
