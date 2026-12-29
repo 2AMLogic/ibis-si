@@ -1,7 +1,7 @@
 //! CLI checks using synthetic IBIS 7.2 §§3–6 input.
 
 use ibis_si::check::{check_model, MAX_FINDINGS};
-use ibis_si::parse::{parse, MAX_ITEMS};
+use ibis_si::parse::{parse, Severity, MAX_ITEMS};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -406,5 +406,242 @@ fn usage_and_io_failures_do_not_emit_a_report() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
+    }
+}
+
+/// `linear.ibs` with the pins `rows` added after pin `A` and then a
+/// `[Diff Pin]` of `columns` and `pairs`.
+fn differential(rows: &str, columns: &str, pairs: &str) -> String {
+    edited(&[(
+        "A OUT Linear\n",
+        &format!("A OUT Linear\n{rows}[Diff Pin] {columns}\n{pairs}"),
+    )])
+}
+
+const FOUR: &str = "inv_pin vdiff tdelay_typ";
+const SIX: &str = "inv_pin vdiff tdelay_typ tdelay_min tdelay_max";
+const MATES: &str = "Z OUTN Linear\nC CLK Linear\nD CLKN Linear\n";
+
+#[test]
+fn diff_pairs_resolve_signs_and_na_defaults() {
+    // Row, then vdiff and the typ, min and max delays it stands for.
+    let cases = [
+        (FOUR, "A Z -150mV -1ns", [0.15, -1e-9, 0.0, -1e-9]),
+        (FOUR, "A Z 150mV 1ns", [0.15, 1e-9, 0.0, 1e-9]),
+        (FOUR, "A Z NA NA", [0.2, 0.0, 0.0, 0.0]),
+        (SIX, "A Z 0V 1ns", [0.0, 1e-9, 0.0, 1e-9]),
+        (SIX, "A Z na 1ns NA NA", [0.2, 1e-9, 0.0, 1e-9]),
+        (SIX, "A Z 1V NA -1ns -2ns", [1.0, 0.0, -1e-9, -2e-9]),
+        (SIX, "A Z 1V 1ns NA 2ns", [1.0, 1e-9, 0.0, 2e-9]),
+        (SIX, "A Z 1V 1ns 3ns NA", [1.0, 1e-9, 3e-9, 1e-9]),
+    ];
+    for (columns, row, expected) in cases {
+        // The values do not depend on the model type.
+        for model_type in ["I/O", "Input", "Output"] {
+            let text = differential(MATES, columns, &format!("{row}\n"))
+                .replace("Model_type I/O", &format!("Model_type {model_type}"));
+            let file = parse(text.as_bytes()).unwrap();
+            let pair = file.components[0].diff_pins[0];
+            assert_eq!((pair.pin, pair.inv_pin), ("A", "Z"), "{row}");
+            assert_eq!(pair.line, line_of(&text, row), "{row}");
+            let values = [
+                pair.vdiff,
+                pair.tdelay_typ,
+                pair.tdelay_min,
+                pair.tdelay_max,
+            ];
+            for (value, expected) in values.into_iter().zip(expected) {
+                assert!((value - expected).abs() < 1e-18, "{row}: {values:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_pair_preview_is_bounded_and_the_keyword_is_optional() {
+    let count = MAX_ITEMS + 1;
+    let pins: String = (0..count)
+        .map(|i| format!("P{i} P Linear\nN{i} N Linear\n"))
+        .collect();
+    let pairs: String = (0..count).map(|i| format!("P{i} N{i} NA NA\n")).collect();
+    let output = scratch("diff-many", &differential(&pins, FOUR, &pairs));
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["diagnostics"]["total"], 0);
+    let preview = &report["components"]["items"][0]["diff_pins"];
+    assert_eq!(preview["total"], count);
+    assert_eq!(preview["limit"], MAX_ITEMS);
+    let items = preview["items"].as_array().unwrap();
+    assert_eq!(items.len(), MAX_ITEMS);
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(item["pin"], format!("P{i}"));
+        assert_eq!(item["inv_pin"], format!("N{i}"));
+    }
+    assert_eq!(items[0]["vdiff"], 0.2);
+
+    let output = inspect(Path::new("tests/fixtures/linear.ibs"));
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["components"]["items"][0]["diff_pins"]["total"], 0);
+}
+
+/// Asserts that `inspect` fails on `text` with its first diagnostic an error
+/// on `line` whose message is `message`.
+fn rejected(text: &str, line: usize, message: &str) {
+    let output = scratch("diff-bad", text);
+    assert_eq!(output.status.code(), Some(1), "{message}: {text}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let first = &report["diagnostics"]["items"][0];
+    assert_eq!(first["severity"], "error", "{message}: {text}");
+    assert_eq!(first["line"], line, "{message}: {text}");
+    assert_eq!(first["message"], message, "{text}");
+}
+
+#[test]
+fn a_bad_diff_pin_row_or_header_is_named_by_line() {
+    let undeclared = "pin is not declared in [Pin]";
+    let reused = "pin already belongs to a differential pair";
+    let columns = "expected four or six columns";
+    let long = "number exceeds 9 characters";
+    let number = "expected a finite number";
+    let mates = format!("{MATES}ABCDE E Linear\n");
+    // Header columns and rows; the last row is the bad one.
+    for (header, rows, message) in [
+        (FOUR, "A Q 0V 1ns", undeclared),
+        (FOUR, "Q Z 0V 1ns", undeclared),
+        (FOUR, "a Z 0V 1ns", undeclared),
+        (FOUR, "A z 0V 1ns", undeclared),
+        (FOUR, "A A 0V 1ns", "a pin cannot pair with itself"),
+        (FOUR, "A Z 0V 1ns\nA C 0V 1ns", reused),
+        (FOUR, "A Z 0V 1ns\nC Z 0V 1ns", reused),
+        (FOUR, "A Z 0V 1ns\nZ A 0V 1ns", reused),
+        (FOUR, "A Z 0V 1ns\nA Z 0V 1ns", reused),
+        (FOUR, "A Z 0V", columns),
+        (SIX, "A Z 0V 1ns NA", columns),
+        (SIX, "A Z 0V 1ns NA NA NA", columns),
+        (
+            FOUR,
+            "A Z 0V 1ns NA NA",
+            "six columns need tdelay_min and tdelay_max headers",
+        ),
+        (FOUR, "ABCDEF Z 0V 1ns", "pin name exceeds 5 characters"),
+        (FOUR, "A ABCDEF 0V 1ns", "pin name exceeds 5 characters"),
+        (FOUR, "A Z 0.1500000V 1ns", long),
+        (FOUR, "A Z 0V 1.000000ns", long),
+        (SIX, "A Z 0V 1ns 1.000000ns NA", long),
+        (SIX, "A Z 0V 1ns NA 1.000000ns", long),
+        (FOUR, "A Z abc 1ns", number),
+        (FOUR, "A Z 0V 1e-", number),
+        (SIX, "A Z 0V 1ns x NA", number),
+        (SIX, "A Z 0V 1ns NA x", number),
+    ] {
+        let text = differential(&mates, header, &format!("{rows}\n"));
+        // The line before [Model] is the last row.
+        rejected(&text, line_of(&text, "[Model]") - 1, message);
+    }
+
+    // Exactly five and nine characters are within the limits.
+    let text = differential(&mates, FOUR, "A ABCDE 0.150000V 1.00000ns\n");
+    assert_eq!(
+        parse(text.as_bytes()).unwrap().components[0]
+            .diff_pins
+            .len(),
+        1
+    );
+
+    for model in ["POWER", "gnd", "Nc", "CircuitCall"] {
+        for row in ["A Z 0V 1ns", "Z A 0V 1ns"] {
+            let text = differential(&format!("Z X {model}\n"), FOUR, &format!("{row}\n"));
+            rejected(&text, line_of(&text, row), "pin has a reserved model name");
+        }
+    }
+
+    let headers = "expected inv_pin vdiff tdelay_typ and optional tdelay_min tdelay_max headers";
+    for header in [
+        "",
+        "inv_pin vdiff",
+        "inv vdiff tdelay_typ",
+        "Inv_pin vdiff tdelay_typ",
+        "inv_pin vdiff tdelay_typ tdelay_min",
+        "inv_pin vdiff tdelay_typ tdelay_max",
+        "inv_pin vdiff tdelay_typ tdelay_max tdelay_min",
+    ] {
+        let text = differential(MATES, header, "A Z 0V 1ns\n");
+        rejected(&text, line_of(&text, "[Diff Pin]"), headers);
+    }
+    let text = differential(MATES, FOUR, "");
+    rejected(&text, line_of(&text, "[Diff Pin]"), "empty table");
+    let text = differential(
+        MATES,
+        FOUR,
+        &format!("A Z 0V 1ns\n[Diff Pin] {FOUR}\nC D 0V 1ns\n"),
+    );
+    rejected(
+        &text,
+        line_of(&text, "[Diff Pin]") + 2,
+        "duplicate [Diff Pin]",
+    );
+
+    // Pins are those the same component has already declared.
+    let other = format!(
+        "[Component] Other\n[Manufacturer] Example Lab\n{PACKAGE}[Pin] signal_name model_name\n\
+         Y OUT Linear\n[Diff Pin] {FOUR}\nA Y 0V 1ns\n[Model] Linear"
+    );
+    let text = edited(&[("[Model] Linear", &other)]);
+    rejected(&text, line_of(&text, "A Y"), undeclared);
+    let text = edited(&[("[Pin]", &format!("[Diff Pin] {FOUR}\nA Z 0V 1ns\n[Pin]"))]);
+    rejected(&text, line_of(&text, "A Z"), undeclared);
+}
+
+#[test]
+fn a_retained_top_level_declaration_ends_the_component() {
+    let extension = format!("[Diff Pin] {FOUR}\nA Z -150mV -1ns\n");
+    let pins = "A OUT Linear\nZ INV Linear\n";
+    for keyword in [
+        "[Test Data] Data1",
+        "[Test Load] Load1",
+        "[External Circuit] Circuit1",
+        "[Define Package Model] Package1",
+        "[Interconnect Model Set] Set1",
+    ] {
+        let inside = format!("{pins}{extension}{keyword}\n");
+        let text = edited(&[("A OUT Linear\n", &inside)]);
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.components[0].diff_pins.len(), 1, "{keyword}");
+
+        let outside = format!("{pins}{keyword}\n{extension}");
+        let text = edited(&[("A OUT Linear\n", &outside)]);
+        let file = parse(text.as_bytes()).unwrap_err().partial;
+        // The retained keyword warns first; the header is the only error.
+        let errors: Vec<_> = file
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| (d.line, d.message.as_ref()))
+            .collect();
+        let header = line_of(&text, "[Diff Pin]");
+        assert_eq!(
+            errors,
+            [(header, "expected a preceding [Component]")],
+            "{keyword}"
+        );
+        assert!(file.components[0].diff_pins.is_empty(), "{keyword}");
+    }
+}
+
+#[test]
+fn a_retained_definition_keeps_its_own_manufacturer() {
+    for keyword in ["Define Package Model", "Interconnect Model Set"] {
+        let block = format!("[{keyword}] Block1\n[Manufacturer] Other Lab\n[End]");
+        let text = edited(&[("[End]", &block)]);
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.components[0].manufacturer, Some("Example Lab"));
+        assert!(
+            file.diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Warning),
+            "{keyword}: {:?}",
+            file.diagnostics
+        );
     }
 }

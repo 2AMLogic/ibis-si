@@ -3,12 +3,13 @@
 //! tables).
 
 use super::lexer::{number, optional, optional_number};
-use super::require::{self, Stated, C_COMP, PACKAGE};
+use super::require::{self, Stated, C_COMP, PACKAGE, RESERVED_MODELS};
 use super::{
-    Component, Corners, Diagnostic, FixtureSection, IbisFile, IvRow, IvSection, Located,
+    Component, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile, IvRow, IvSection, Located,
     ModelSection, ModelSelector, Package, Pin, RampSection, Row, Section, Selection, Severity,
     WaveformRow, WaveformSection,
 };
+use std::collections::{HashMap, HashSet};
 
 type Diagnostics<'a> = Vec<Diagnostic<'a>>;
 
@@ -30,6 +31,13 @@ const VERSIONS: [&str; 18] = [
 const NAME_LENGTH: usize = 40;
 /// §5 `[Pin]`: "5 characters max".
 const PIN_NAME_LENGTH: usize = 5;
+/// §5 `[Diff Pin]`: the column headers on the keyword line. The last two are
+/// listed together or not at all.
+const DIFF_COLUMNS: [&str; 5] = ["inv_pin", "vdiff", "tdelay_typ", "tdelay_min", "tdelay_max"];
+/// §5 `[Diff Pin]`: "9 characters max" for `vdiff` and the delays.
+const DIFF_NUMBER_LENGTH: usize = 9;
+/// §5 `[Diff Pin]`: the threshold in volts that `NA` in `vdiff` stands for.
+const DIFF_THRESHOLD: f64 = 0.2;
 
 /// §5: the allowed values of `Si_location` and `Timing_location`.
 const LOCATIONS: [&str; 2] = ["Die", "Pin"];
@@ -104,6 +112,11 @@ enum Owner {
     Model(usize),
     /// The tables of a `[Submodel]` belong to it, not to the `[Model]` before.
     Submodel,
+    /// A top-level declaration kept as text, outside any component or model.
+    Retained,
+    /// A retained `[Define Package Model]` or `[Interconnect Model Set]`,
+    /// which holds a `[Manufacturer]` of its own.
+    Definition,
 }
 
 /// The diagnostic of a section the reader keeps as text.
@@ -190,16 +203,21 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 file.components.push(component);
                 components.push(Stated::new());
             }
-            "manufacturer" | "package" | "pin" => {
+            "manufacturer" if matches!(owner, Owner::Definition) => {
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "manufacturer" | "package" | "pin" | "diff pin" => {
                 let Owner::Component(index) = owner else {
                     diagnostics.push(error("expected a preceding [Component]"));
                     continue;
                 };
                 let component = &mut file.components[index];
                 let stated = &mut components[index];
-                stated.insert(match name.as_str() {
+                let first = stated.insert(match name.as_str() {
                     "manufacturer" => "[Manufacturer]",
                     "package" => "[Package]",
+                    "diff pin" => "[Diff Pin]",
                     _ => "[Pin]",
                 });
                 if name == "package" {
@@ -212,6 +230,11 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                         assign(&mut component.manufacturer, argument)
                     }
                     "package" => assign(&mut component.package, section.package(diagnostics)),
+                    "diff pin" if first => {
+                        component.diff_pins = diff_pins(&section, &component.pins, diagnostics);
+                        Ok(())
+                    }
+                    "diff pin" => Err("duplicate [Diff Pin]"),
                     _ if component.pins.is_empty() => {
                         component.pins = pins(&section, diagnostics);
                         Ok(())
@@ -339,6 +362,16 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
             }
             "submodel" => {
                 owner = Owner::Submodel;
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "test data" | "test load" | "external circuit" => {
+                owner = Owner::Retained;
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "define package model" | "interconnect model set" => {
+                owner = Owner::Definition;
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
@@ -943,4 +976,92 @@ fn pins<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Vec<Pin
         pins.push(pin);
     }
     pins
+}
+
+/// A `[Diff Pin]` (§5): rows of `pin inv_pin vdiff tdelay_typ`, optionally
+/// followed by `tdelay_min tdelay_max`, naming pins of the preceding `[Pin]`.
+/// A pin belongs to at most one pair and may not use a reserved model. A row
+/// that breaks a rule is reported and not kept.
+fn diff_pins<'a>(
+    section: &Section<'a>,
+    pins: &[Pin<'a>],
+    diagnostics: &mut Diagnostics<'a>,
+) -> Vec<DiffPin<'a>> {
+    section.require_rows(diagnostics);
+    let columns: Vec<_> = section.argument.split_ascii_whitespace().collect();
+    if columns != DIFF_COLUMNS && columns != DIFF_COLUMNS[..3] {
+        diagnostics.push(Diagnostic::error(
+            section.line,
+            section.keyword,
+            "expected inv_pin vdiff tdelay_typ and optional tdelay_min tdelay_max headers",
+        ));
+        return Vec::new();
+    }
+    let models: HashMap<_, _> = pins.iter().map(|pin| (pin.name, pin.model)).collect();
+    let mut paired = HashSet::new();
+    let mut pairs = Vec::new();
+    for row in &section.rows {
+        match diff_pin(row, columns.len(), &models) {
+            Ok(pair) if paired.contains(pair.pin) || paired.contains(pair.inv_pin) => {
+                diagnostics.push(Diagnostic::error(
+                    row.line,
+                    section.keyword,
+                    "pin already belongs to a differential pair",
+                ));
+            }
+            Ok(pair) => {
+                paired.extend([pair.pin, pair.inv_pin]);
+                pairs.push(pair);
+            }
+            Err(reason) => {
+                diagnostics.push(Diagnostic::error(row.line, section.keyword, reason));
+            }
+        }
+    }
+    pairs
+}
+
+/// One row of a `[Diff Pin]` with `headers` column names on its keyword line.
+/// `models` maps each declared pin to its model name.
+fn diff_pin<'a>(
+    row: &Row<'a>,
+    headers: usize,
+    models: &HashMap<&str, &str>,
+) -> Result<DiffPin<'a>, &'static str> {
+    let fields: Vec<_> = row.text.split_ascii_whitespace().collect();
+    let (pin, inv_pin, vdiff, typ, min, max) = match fields[..] {
+        [pin, inv_pin, vdiff, typ] => (pin, inv_pin, vdiff, typ, "NA", "NA"),
+        [pin, inv_pin, vdiff, typ, min, max] if headers == DIFF_COLUMNS.len() => {
+            (pin, inv_pin, vdiff, typ, min, max)
+        }
+        [_, _, _, _, _, _] => return Err("six columns need tdelay_min and tdelay_max headers"),
+        _ => return Err("expected four or six columns"),
+    };
+    for name in [pin, inv_pin] {
+        within_limit(name, PIN_NAME_LENGTH, "pin name exceeds 5 characters")?;
+        let model = models.get(name).ok_or("pin is not declared in [Pin]")?;
+        if RESERVED_MODELS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(model))
+        {
+            return Err("pin has a reserved model name");
+        }
+    }
+    if pin == inv_pin {
+        return Err("a pin cannot pair with itself");
+    }
+    let value = |token| {
+        within_limit(token, DIFF_NUMBER_LENGTH, "number exceeds 9 characters")?;
+        optional_number(token)
+    };
+    let typ = value(typ)?.unwrap_or(0.0);
+    Ok(DiffPin {
+        line: row.line,
+        pin,
+        inv_pin,
+        vdiff: value(vdiff)?.map_or(DIFF_THRESHOLD, f64::abs),
+        tdelay_typ: typ,
+        tdelay_min: value(min)?.unwrap_or(0.0),
+        tdelay_max: value(max)?.unwrap_or(typ),
+    })
 }

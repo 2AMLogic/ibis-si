@@ -174,6 +174,16 @@ keyword line of the `[Pullup]`, the `[Pulldown]` or the first clamp table.
 A violation or a finding fails the file. A skipped check, such as a column that is
 entirely `NA`, does not.
 
+Each component lists its `[Diff Pin]` pairs (§5) under `diff_pins`: the
+non-inverting `pin`, the `inv_pin`, the threshold magnitude `vdiff` in volts
+and the signed `tdelay_typ`, `tdelay_min` and `tdelay_max` in seconds, the
+launch time of `pin` relative to `inv_pin`. `NA`, or a column the row leaves
+out, gives 0.2 V for `vdiff`, 0 s for the typ and min delays and the typ delay
+for max. A row names two different pins that the component's preceding
+`[Pin]` declares. As rules of this project rather than of the specification,
+neither pin has a reserved model and no pin appears in two rows. A row or
+header that breaks a rule is an error on its line.
+
 The command prints one JSON object. Each list, including nested rows,
 points, diagnostics, violations, findings and skips, has a `total`, a `limit` of 16 and
 the first 16 or fewer `items` in file order. The Rust API keeps every

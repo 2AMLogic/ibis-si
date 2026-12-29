@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 /// §5 `[Pin]`: the `model_name` values that need no `[Model]`. They are
 /// reserved words, so their case does not matter (§3.2 rule 1).
-const RESERVED_MODELS: [&str; 4] = ["POWER", "GND", "NC", "CIRCUITCALL"];
+pub(super) const RESERVED_MODELS: [&str; 4] = ["POWER", "GND", "NC", "CIRCUITCALL"];
 /// §6.1 `[Ramp]`: "Required: Yes, except for inputs, terminators, Series,
 /// and Series_switch model types."
 const NO_RAMP: [&str; 6] = [
