@@ -1,10 +1,12 @@
-//! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1, with its tables.
+//! Synthetic IBIS 7.2 files exercising §§3.2–4, 5, 6.1 and 7, with its
+//! tables and package models.
 
 use ibis_si::buffer::{derive, derive_with_ramp, Error, Method, Missing};
 use ibis_si::check::{DrivenState, Edge, FindingKind, Subject, TableKind};
 use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, ModelType, Ramp, WaveformPoint};
 use ibis_si::parse::{
-    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, Severity, WaveformRow,
+    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, MatrixFormat, MatrixRow,
+    Severity, WaveformRow,
 };
 
 const BOARD: &str = include_str!("fixtures/board.ibs");
@@ -1840,5 +1842,693 @@ fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
     assert_eq!(
         derive_with_ramp(&model, Corner::Min, Edge::Rising),
         Err(Error::Missing(Missing::Table(TableKind::Pullup)))
+    );
+}
+
+const PACKAGE: &str = include_str!("fixtures/package.ibs");
+const BANDED: &str = include_str!("fixtures/package-banded.ibs");
+
+fn located(line: usize, value: &str) -> Located<&str> {
+    Located { line, value }
+}
+
+fn row(line: usize, entries: &[f64]) -> MatrixRow {
+    MatrixRow {
+        line,
+        entries: entries.to_vec(),
+    }
+}
+
+#[test]
+fn a_package_model_is_read_with_its_pins_and_matrices() {
+    // package.ibs: a Banded_matrix of bandwidth 0, a Full_matrix and a
+    // Sparse_matrix, each completed by symmetry.
+    let file = parse(PACKAGE.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let component = &file.components[0];
+    assert_eq!(component.package_model, Some(located(12, "example_pkg")));
+    assert_eq!(component.interconnect, None);
+    assert_eq!(file.package_models.len(), 1);
+    let model = &file.package_models[0];
+    assert_eq!((model.line, model.name), (61, "example_pkg"));
+    assert_eq!(model.manufacturer, Some("Example Lab"));
+    assert_eq!(model.oem, Some("Acme Package Co."));
+    assert_eq!(
+        model.description,
+        Some("4-pin synthetic package in three matrix formats")
+    );
+    assert_eq!(
+        model.pins,
+        [
+            located(67, "A"),
+            located(68, "B"),
+            located(69, "C"),
+            located(70, "D")
+        ]
+    );
+    assert_eq!(model.pin("C"), Some(2));
+    assert_eq!(model.pin("E"), None);
+    assert!(model.sections.is_none());
+    let data = model.data.as_ref().unwrap();
+    let resistance = data.resistance.as_ref().unwrap();
+    assert_eq!(
+        (resistance.line, resistance.format),
+        (
+            73,
+            MatrixFormat::Banded {
+                bandwidth: 0,
+                wrap: false
+            }
+        )
+    );
+    assert_eq!(
+        resistance.rows,
+        [
+            row(75, &[0.010, 0.0, 0.0, 0.0]),
+            row(77, &[0.0, 0.015, 0.0, 0.0]),
+            row(79, &[0.0, 0.0, 0.015, 0.0]),
+            row(81, &[0.0, 0.0, 0.0, 0.010])
+        ]
+    );
+    assert!(!resistance.coupled());
+    assert_eq!(
+        (data.inductance.line, data.inductance.format),
+        (84, MatrixFormat::Full)
+    );
+    assert_eq!(
+        data.inductance.rows,
+        [
+            row(85, &[1.0 * N, 0.2 * N, 0.1 * N, 0.05 * N]),
+            row(87, &[0.2 * N, 1.1 * N, 0.2 * N, 0.1 * N]),
+            row(89, &[0.1 * N, 0.2 * N, 1.2 * N, 0.2 * N]),
+            row(91, &[0.05 * N, 0.1 * N, 0.2 * N, 1.3 * N]),
+        ]
+    );
+    assert!(data.inductance.coupled());
+    assert_eq!(data.inductance.entry(3, 0), Some(0.05 * N));
+    assert_eq!(data.inductance.entry(0, 3), Some(0.05 * N));
+    assert_eq!(data.inductance.entry(4, 0), None);
+    assert_eq!(data.inductance.diagonal(1), Some(1.1 * N));
+    assert_eq!(
+        (data.capacitance.line, data.capacitance.format),
+        (94, MatrixFormat::Sparse)
+    );
+    assert_eq!(
+        data.capacitance.rows,
+        [
+            row(95, &[2.0 * P, -0.2 * P, 0.0, 0.0]),
+            row(98, &[-0.2 * P, 2.1 * P, -0.2 * P, 0.0]),
+            row(101, &[0.0, -0.2 * P, 2.2 * P, -0.2 * P]),
+            row(104, &[0.0, 0.0, -0.2 * P, 2.3 * P]),
+        ]
+    );
+    assert!(data.coupled);
+    assert_eq!(data.diagonal(2), Some([0.015, 1.2 * N, 2.2 * P]));
+    assert_eq!(data.diagonal(4), None);
+}
+
+#[test]
+fn a_banded_matrix_ends_at_the_last_pin_or_circles_back() {
+    // package-banded.ibs: a resistance matrix that ends at the last pin and
+    // two that circle back from it to the first, so that row D also gives
+    // the coupling of D to A.
+    let file = parse(BANDED.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let data = file.package_models[0].data.as_ref().unwrap();
+    assert_eq!(
+        data.resistance.as_ref().unwrap().format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: false
+        }
+    );
+    assert_eq!(
+        data.resistance.as_ref().unwrap().rows,
+        [
+            row(75, &[0.010, 0.001, 0.0, 0.0]),
+            row(77, &[0.001, 0.015, 0.001, 0.0]),
+            row(79, &[0.0, 0.001, 0.015, 0.001]),
+            row(81, &[0.0, 0.0, 0.001, 0.010]),
+        ]
+    );
+    assert_eq!(
+        data.inductance.format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: true
+        }
+    );
+    assert_eq!(
+        data.inductance.rows,
+        [
+            row(86, &[1.0 * N, 0.2 * N, 0.0, 0.2 * N]),
+            row(88, &[0.2 * N, 1.1 * N, 0.2 * N, 0.0]),
+            row(90, &[0.0, 0.2 * N, 1.2 * N, 0.2 * N]),
+            row(92, &[0.2 * N, 0.0, 0.2 * N, 1.3 * N]),
+        ]
+    );
+    assert_eq!(data.inductance.entry(0, 3), Some(0.2 * N));
+    assert_eq!(data.inductance.entry(3, 0), Some(0.2 * N));
+    assert_eq!(data.capacitance.format, data.inductance.format);
+    assert_eq!(data.capacitance.entry(3, 0), Some(-0.2 * P));
+}
+
+/// A file whose one package model lists `pins` names and holds `data` under
+/// `[Model Data]`.
+fn definition(pins: usize, numbers: &str, data: &str) -> String {
+    format!(
+        "[IBIS Ver] 7.2\n[Define Package Model] M\n[Manufacturer] Lab\n[OEM] OEM\n\
+         [Description] test\n[Number Of Pins] {pins}\n[Pin Numbers]\n{numbers}\
+         [Model Data]\n{data}[End Model Data]\n[End Package Model]\n[End]\n"
+    )
+}
+
+/// A diagonal `Full_matrix` of three pins, the upper half only.
+const FULL_C: &str =
+    "[Capacitance Matrix] Full_matrix\n[Row] A\n1p 0p 0p\n[Row] B\n1p 0p\n[Row] C\n1p\n";
+const NUMBERS: &str = "A\nB\nC\n";
+
+#[test]
+fn banded_rows_may_end_at_the_last_pin_or_circle_back_but_not_both() {
+    // Three pins and bandwidth 1: rows A and B are the same either way; row
+    // C has one entry, or two with the coupling of C to A.
+    for (row_c, wrap, entries) in [
+        ("1n\n", false, [0.0, 0.2 * N, 1.0 * N]),
+        ("1n 0.3n\n", true, [0.3 * N, 0.2 * N, 1.0 * N]),
+    ] {
+        let data = format!(
+            "[Inductance Matrix] Banded_matrix\n[Bandwidth] 1\n[Row] A\n1n 0.2n\n[Row] B\n1n 0.2n\n[Row] C\n{row_c}{FULL_C}"
+        );
+        let text = definition(3, NUMBERS, &data);
+        let file = parse(text.as_bytes()).unwrap();
+        let data = file.package_models[0].data.as_ref().unwrap();
+        assert_eq!(
+            data.inductance.format,
+            MatrixFormat::Banded { bandwidth: 1, wrap }
+        );
+        assert_eq!(data.inductance.rows[2].entries, entries);
+    }
+    // Bandwidth 0 is a diagonal matrix, the same either way.
+    let data = format!(
+        "[Inductance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n1n\n[Row] B\n1n\n[Row] C\n1n\n{FULL_C}"
+    );
+    let text = definition(3, NUMBERS, &data);
+    let file = parse(text.as_bytes()).unwrap();
+    let data = file.package_models[0].data.as_ref().unwrap();
+    assert_eq!(
+        data.inductance.format,
+        MatrixFormat::Banded {
+            bandwidth: 0,
+            wrap: false
+        }
+    );
+    assert!(!data.coupled);
+
+    // Four pins and bandwidth 1: row D is the first that can circle back,
+    // to A; the rows before it are the same in both forms.
+    let numbers = "A\nB\nC\nD\n";
+    let full_c = "[Capacitance Matrix] Full_matrix\n[Row] A\n1p 0p 0p 0p\n[Row] B\n1p 0p 0p\n[Row] C\n1p 0p\n[Row] D\n1p\n";
+    let banded = |bandwidth: usize, rows: &str| {
+        format!("[Inductance Matrix] Banded_matrix\n[Bandwidth] {bandwidth}\n{rows}{full_c}")
+    };
+    let rows = "[Row] A\n1n 0.2n\n[Row] B\n1n 0.2n\n[Row] C\n1n 0.2n\n[Row] D\n1n 0.2n\n";
+    let text = definition(4, numbers, &banded(1, rows));
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        file.package_models[0]
+            .data
+            .as_ref()
+            .unwrap()
+            .inductance
+            .format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: true
+        }
+    );
+    let rows = "[Row] A\n1n 0.2n\n[Row] B\n1n 0.2n\n[Row] C\n1n 0.2n\n[Row] D\n1n\n";
+    let text = definition(4, numbers, &banded(1, rows));
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        file.package_models[0]
+            .data
+            .as_ref()
+            .unwrap()
+            .inductance
+            .format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: false
+        }
+    );
+
+    // Five pins and bandwidth 2: rows D and E may circle back or end at the
+    // last pin, but both the same way; and no row is longer than its band.
+    let numbers = "A\nB\nC\nD\nE\n";
+    let full_c = full_c
+        .replace("1p 0p 0p 0p", "1p 0p 0p 0p 0p")
+        .replace("[Row] B\n1p 0p 0p", "[Row] B\n1p 0p 0p 0p")
+        .replace("[Row] C\n1p 0p\n", "[Row] C\n1p 0p 0p\n")
+        .replace("[Row] D\n1p\n", "[Row] D\n1p 0p\n[Row] E\n1p\n");
+    let banded =
+        |rows: &str| format!("[Inductance Matrix] Banded_matrix\n[Bandwidth] 2\n{rows}{full_c}");
+    let full = "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n 0.2n 0.1n\n";
+    let text = definition(5, numbers, &banded(full));
+    let file = parse(text.as_bytes()).unwrap();
+    let data = file.package_models[0].data.as_ref().unwrap();
+    assert_eq!(
+        data.inductance.format,
+        MatrixFormat::Banded {
+            bandwidth: 2,
+            wrap: true
+        }
+    );
+    assert_eq!(data.inductance.entry(4, 0), Some(0.2 * N));
+    assert_eq!(data.inductance.entry(4, 1), Some(0.1 * N));
+    assert_eq!(data.inductance.entry(0, 4), Some(0.2 * N));
+    assert_eq!(data.inductance.entry(1, 4), Some(0.1 * N));
+    assert_eq!(data.inductance.entry(3, 0), Some(0.1 * N));
+    for (rows, line, reason) in [
+        (
+            "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n\n",
+            24,
+            "rows disagree on circling back",
+        ),
+        (
+            "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n\n[Row] E\n1n 0.2n 0.1n\n",
+            24,
+            "rows disagree on circling back",
+        ),
+        (
+            "[Row] A\n1n 0.2n 0.1n 0.05n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n 0.2n 0.1n\n",
+            16,
+            "expected 3 entries, found 4",
+        ),
+        (
+            "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n 0.2n\n",
+            24,
+            "expected 3 entries, found 2",
+        ),
+    ] {
+        assert_error(definition(5, numbers, &banded(rows)).as_bytes(), line, "Row", reason);
+    }
+    // Bandwidth 2 among 3 pins: rows A and B fill their band, and row C
+    // could circle back only further than (N - 1) / 2 allows.
+    let rows = "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n";
+    assert_error(
+        definition(
+            3,
+            NUMBERS,
+            &format!("[Inductance Matrix] Banded_matrix\n[Bandwidth] 2\n{rows}{FULL_C}"),
+        )
+        .as_bytes(),
+        18,
+        "Row",
+        "a bandwidth of 2 cannot circle back among 3 pins",
+    );
+}
+
+#[test]
+fn package_model_errors_name_their_lines() {
+    // Edits of package.ibs: the line, the keyword and the message of an
+    // error each edit causes.
+    for (from, to, line, keyword, reason) in [
+        ("[OEM] Acme Package Co.\n", "", 61, "Define Package Model", "expected [OEM]"),
+        (
+            "[Description] 4-pin synthetic package in three matrix formats\n",
+            "",
+            61,
+            "Define Package Model",
+            "expected [Description]",
+        ),
+        (
+            "[Manufacturer] Example Lab\n[OEM]",
+            "[OEM]",
+            61,
+            "Define Package Model",
+            "expected [Manufacturer]",
+        ),
+        (
+            "[Manufacturer] Example Lab\n[OEM]",
+            "[Manufacturer] Example Lab\n[Manufacturer] Other\n[OEM]",
+            63,
+            "Manufacturer",
+            "duplicate [Manufacturer]",
+        ),
+        (
+            "[Description] 4-pin synthetic package in three matrix formats\n",
+            "[Description] x\nextra\n",
+            65,
+            "Description",
+            "unexpected data row",
+        ),
+        ("[Number Of Pins] 4", "[Number Of Pins] 0", 65, "Number Of Pins", "expected a positive integer"),
+        ("[Number Of Pins] 4", "[Number Of Pins]", 65, "Number Of Pins", "expected a positive integer"),
+        ("[Number Of Pins] 4\n", "[Number Of Pins] 4\nextra\n", 66, "Number Of Pins", "unexpected data row"),
+        ("[Number Of Pins] 4\n", "[Number Of Pins] 4\n[Number Of Pins] 4\n", 66, "Number Of Pins", "duplicate [Number Of Pins]"),
+        ("[Number Of Pins] 4\n", "[Number Of Pins] 3\n", 66, "Pin Numbers", "expected 3 pin names, found 4"),
+        (
+            "[Number Of Pins] 4\n[Pin Numbers]\nA\nB\nC\nD\n",
+            "[Pin Numbers]\nA\nB\nC\nD\n[Number Of Pins] 4\n",
+            70,
+            "Number Of Pins",
+            "expected [Number Of Pins] before [Pin Numbers]",
+        ),
+        ("[Pin Numbers]\n", "[Pin Numbers] x\n", 66, "Pin Numbers", "unexpected keyword argument"),
+        ("[Pin Numbers]\nA\nB\nC\n", "[Pin Numbers]\nA\nB\nA\n", 69, "Pin Numbers", "pin name repeated"),
+        ("[Pin Numbers]\nA\nB\n", "[Pin Numbers]\nA B\nB\n", 67, "Pin Numbers", "expected a pin name alone"),
+        ("[Pin Numbers]\nA\nB\n", "[Pin Numbers]\nABCDEF\nB\n", 67, "Pin Numbers", "pin name exceeds 5 characters"),
+        (
+            "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n",
+            "[Model Data]\n",
+            66,
+            "Model Data",
+            "expected a preceding [Pin Numbers]",
+        ),
+        (
+            "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n",
+            "[Pin Numbers]\nA\nB\nC\nD\n[Number Of Sections] 2\n[Model Data]\n",
+            72,
+            "Model Data",
+            "[Model Data] and [Number Of Sections] are mutually exclusive",
+        ),
+        (
+            "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n",
+            "[Pin Numbers]\nA\nB\nC\nD\n[Number Of Sections] 0\n[Model Data]\n",
+            71,
+            "Number Of Sections",
+            "expected a positive integer",
+        ),
+        ("[Model Data]\n", "[Model Data] x\n", 71, "Model Data", "unexpected keyword argument"),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[Model Data]\n[End Model Data]\n",
+            107,
+            "Model Data",
+            "duplicate [Model Data]",
+        ),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[End Model Data]\n",
+            107,
+            "End Model Data",
+            "duplicate [End Model Data]",
+        ),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[Row] A\n1n\n",
+            107,
+            "Row",
+            "expected a matrix keyword before [Row]",
+        ),
+        (
+            "[Resistance Matrix] Banded_matrix",
+            "[Resistance Matrix] Diagonal_matrix",
+            73,
+            "Resistance Matrix",
+            "expected Full_matrix, Banded_matrix or Sparse_matrix",
+        ),
+        ("[Resistance Matrix] Banded_matrix", "[Resistance Matrix]", 73, "Resistance Matrix", "expected Full_matrix, Banded_matrix or Sparse_matrix"),
+        ("[Resistance Matrix] Banded_matrix", "[Resistance Matrix] Full_matrix Banded_matrix", 73, "Resistance Matrix", "expected Full_matrix, Banded_matrix or Sparse_matrix"),
+        (
+            "[Resistance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n",
+            "[Resistance Matrix] Banded_matrix\n5m\n[Bandwidth] 0\n[Row] A\n",
+            74,
+            "Resistance Matrix",
+            "unexpected data row",
+        ),
+        ("[Bandwidth] 0\n", "", 73, "Resistance Matrix", "expected [Bandwidth] for Banded_matrix"),
+        ("[Bandwidth] 0", "[Bandwidth] -1", 74, "Bandwidth", "expected a non-negative integer"),
+        ("[Bandwidth] 0", "[Bandwidth] 1.5", 74, "Bandwidth", "expected a non-negative integer"),
+        ("[Bandwidth] 0", "[Bandwidth] 4", 74, "Bandwidth", "bandwidth must be less than the 4 pins"),
+        ("[Bandwidth] 0\n", "[Bandwidth] 0\nextra\n", 75, "Bandwidth", "unexpected data row"),
+        ("[Bandwidth] 0\n", "[Bandwidth] 0\n[Bandwidth] 0\n", 75, "Bandwidth", "duplicate [Bandwidth]"),
+        (
+            "[Bandwidth] 0\n[Row] A\n10m\n",
+            "[Row] A\n10m\n[Bandwidth] 0\n",
+            76,
+            "Bandwidth",
+            "[Bandwidth] after [Row]",
+        ),
+        (
+            "[Inductance Matrix] Full_matrix\n",
+            "[Inductance Matrix] Full_matrix\n[Bandwidth] 1\n",
+            85,
+            "Bandwidth",
+            "[Bandwidth] needs Banded_matrix",
+        ),
+        ("[Row] A\n10m\n", "[Row] Q\n10m\n", 75, "Row", "\"Q\" is not in [Pin Numbers]"),
+        ("[Row] A\n10m\n", "[Row]\n10m\n", 75, "Row", "\"\" is not in [Pin Numbers]"),
+        ("[Row] A\n10m\n", "[Row] A B\n10m\n", 75, "Row", "\"A B\" is not in [Pin Numbers]"),
+        (
+            "[Row] A\n10m\n[Row] B\n15m\n",
+            "[Row] B\n10m\n[Row] A\n15m\n",
+            75,
+            "Row",
+            "expected [Row] for A",
+        ),
+        (
+            "[Row] A\n10m\n",
+            "[Row] A\n10m\n[Row] A\n10m\n",
+            77,
+            "Row",
+            "expected [Row] for B",
+        ),
+        (
+            "[Row] D\n10m\n",
+            "",
+            82,
+            "Inductance Matrix",
+            "expected 4 [Row]s in the [Resistance Matrix] on line 73, found 3",
+        ),
+        ("[Row] A\n10m\n", "[Row] A\n10m 1m\n", 75, "Row", "expected 1 entries, found 2"),
+        (
+            "[Row] A\n1.0n 0.2n 0.1n 0.05n\n",
+            "[Row] A\n1.0n 0.2n\n",
+            85,
+            "Row",
+            "expected 4 entries, found 2",
+        ),
+        ("1.0n 0.2n 0.1n 0.05n", "1.0n 0.2n x 0.05n", 86, "Row", "expected a finite number"),
+        ("A 2.0p\nB -0.2p\n", "A 2.0p B -0.2p\n", 96, "Row", "expected a pin name and a value"),
+        ("[Row] B\nB 2.1p\nC -0.2p\n", "[Row] B\nA -0.2p\nB 2.1p\n", 99, "Row", "entry below the diagonal"),
+        ("[Row] A\nA 2.0p\nB -0.2p\n", "[Row] A\nB -0.2p\n", 95, "Row", "expected the diagonal entry"),
+        ("[Row] A\nA 2.0p\nB -0.2p\n", "[Row] A\nA 2.0p\nA 2.0p\n", 97, "Row", "entry repeated in this row"),
+        ("B -0.2p\n", "Q -0.2p\n", 97, "Row", "pin is not in [Pin Numbers]"),
+        (
+            "[Capacitance Matrix] Sparse_matrix",
+            "[Inductance Matrix] Full_matrix",
+            94,
+            "Inductance Matrix",
+            "duplicate [Inductance Matrix]",
+        ),
+        (
+            "[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n",
+            "",
+            61,
+            "Define Package Model",
+            "expected [Inductance Matrix]",
+        ),
+        ("[End Model Data]\n", "", 61, "Define Package Model", "expected [End Model Data]"),
+        ("[End Model Data]\n", "[End Model Data]\nextra\n", 107, "End Model Data", "unexpected data row"),
+        ("[End Package Model]\n", "", 107, "End", "expected [End Package Model] before this keyword"),
+        ("[End Package Model]\n", "[End Package Model] x\n", 107, "End Package Model", "unexpected keyword argument"),
+        ("[End Package Model]\n", "[End Package Model]\nextra\n", 108, "End Package Model", "unexpected data row"),
+        ("[Define Package Model] example_pkg\n", "[Define Package Model] example_pkg\nextra\n", 62, "Define Package Model", "unexpected data row"),
+        (
+            "[End]\n",
+            "[Define Package Model] example_pkg\n[Number Of Sections] 1\n[End Package Model]\n[End]\n",
+            108,
+            "Define Package Model",
+            "duplicate [Define Package Model] name",
+        ),
+    ] {
+        assert_error(PACKAGE.replace(from, to).as_bytes(), line, keyword, reason);
+    }
+    // Names of 41 characters; 40 is the limit (§7).
+    for (header, name, line, keyword) in [
+        ("[OEM]", "Acme Package Co.", 63, "OEM"),
+        ("[Package Model]", "example_pkg", 12, "Package Model"),
+        (
+            "[Define Package Model]",
+            "example_pkg",
+            61,
+            "Define Package Model",
+        ),
+    ] {
+        let from = format!("{header} {name}");
+        let long = format!("{header} {}", "P".repeat(41));
+        assert_error(
+            PACKAGE.replace(&from, &long).as_bytes(),
+            line,
+            keyword,
+            "name exceeds 40 characters",
+        );
+        let limit = format!("{header} {}", "P".repeat(40));
+        let text = PACKAGE.replace(&from, &limit);
+        let file = parse(text.as_bytes()).unwrap();
+        assert!(
+            file.diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Warning),
+            "{header}: {:?}",
+            file.diagnostics
+        );
+    }
+    // The component's keyword follows the rules of its own. Its edits
+    // reach past the keyword line, which also ends [Define Package Model].
+    for (from, to, line, keyword, reason) in [
+        (
+            "[Package Model] example_pkg\n[Pin]",
+            "[Package Model] example_pkg\nextra\n[Pin]",
+            13,
+            "Package Model",
+            "unexpected data row",
+        ),
+        (
+            "[Package Model] example_pkg\n[Pin]",
+            "[Package Model]\n[Pin]",
+            12,
+            "Package Model",
+            "missing keyword argument",
+        ),
+        (
+            "[Package Model] example_pkg\n[Pin]",
+            "[Package Model] example_pkg\n[Package Model] other\n[Pin]",
+            13,
+            "Package Model",
+            "duplicate [Package Model]",
+        ),
+    ] {
+        assert_error(PACKAGE.replace(from, to).as_bytes(), line, keyword, reason);
+    }
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Package Model] x\n[End]\n",
+        2,
+        "Package Model",
+        "preceding [Component]",
+    );
+    // Neither [Model Data] nor [Number Of Sections].
+    let text = PACKAGE.replace(
+        "[Model Data]\n| A diagonal resistance matrix: a Banded_matrix of bandwidth 0.\n[Resistance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n10m\n[Row] B\n15m\n[Row] C\n15m\n[Row] D\n10m\n| A Full inductance matrix: each row gives the diagonal and the upper half.\n[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n| A Sparse capacitance matrix of Maxwell capacitances: one entry per line.\n[Capacitance Matrix] Sparse_matrix\n[Row] A\nA 2.0p\nB -0.2p\n[Row] B\nB 2.1p\nC -0.2p\n[Row] C\nC 2.2p\nD -0.2p\n[Row] D\nD 2.3p\n[End Model Data]\n",
+        "",
+    );
+    assert_ne!(text, PACKAGE);
+    assert_error(
+        text.as_bytes(),
+        61,
+        "Define Package Model",
+        "expected [Model Data] or [Number Of Sections]",
+    );
+    // The file without [End]: the block is cut short at its end.
+    let text = PACKAGE.replace("[End Package Model]\n[End]\n", "");
+    let err = parse(text.as_bytes()).unwrap_err();
+    let errors: Vec<_> = err
+        .partial
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.line, d.keyword, d.message.as_str()))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (61, "Define Package Model", "expected [End Package Model]"),
+            (106, "End", "missing [End]")
+        ]
+    );
+    assert_eq!(err.partial.package_models.len(), 1);
+    assert!(err.partial.package_models[0].data.is_some());
+}
+
+#[test]
+fn the_keywords_of_a_block_need_an_open_block() {
+    for keyword in [
+        "[Number Of Sections] 1",
+        "[Number Of Pins] 1",
+        "[Pin Numbers]",
+        "[Model Data]",
+        "[End Model Data]",
+        "[Resistance Matrix] Full_matrix",
+        "[Inductance Matrix] Full_matrix",
+        "[Capacitance Matrix] Full_matrix",
+        "[Bandwidth] 1",
+        "[Row] 1",
+        "[End Package Model]",
+    ] {
+        assert_error(
+            format!("[IBIS Ver] 7.2\n{keyword}\n[End]\n").as_bytes(),
+            2,
+            &keyword[1..keyword.find(']').unwrap()],
+            "expected a preceding [Define Package Model]",
+        );
+    }
+    // [OEM] and [Description] belong to other blocks the reader retains.
+    for keyword in ["[OEM] x", "[Description] x"] {
+        let text = format!("[IBIS Ver] 7.2\n{keyword}\n[End]\n");
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.package_models.len(), 0);
+        assert_eq!(
+            file.unknown[0].keyword,
+            &keyword[1..keyword.find(']').unwrap()]
+        );
+    }
+}
+
+#[test]
+fn a_block_cut_by_a_keyword_keeps_its_models_and_the_next_ones() {
+    // A second definition left open ends at the [Component] after it; the
+    // component is read as usual and the first model is complete.
+    let block = "[Define Package Model] second\n[Manufacturer] Late\n[OEM] OEM\n\
+                 [Description] x\n[Number Of Pins] 1\n[Number Of Sections] 1\n[Pin Numbers]\n\
+                 A\n[End Package Model]\n[Define Package Model] third\n[Manufacturer] Late\n";
+    let text = PACKAGE.replace(
+        "[End Package Model]\n",
+        &format!("[End Package Model]\n{block}"),
+    );
+    let err = parse(text.as_bytes()).unwrap_err();
+    let file = &err.partial;
+    assert_eq!(
+        file.package_models
+            .iter()
+            .map(|m| m.name)
+            .collect::<Vec<_>>(),
+        ["example_pkg", "second", "third"]
+    );
+    assert_eq!(file.package_models[2].line, 117);
+    let errors: Vec<_> = file
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.line, d.keyword, d.message.as_str()))
+        .collect();
+    assert_eq!(errors[0], (117, "Define Package Model", "expected [OEM]"));
+    assert_eq!(
+        errors[1],
+        (117, "Define Package Model", "expected [Description]")
+    );
+    assert_eq!(
+        errors[2],
+        (117, "Define Package Model", "expected [Number Of Pins]")
+    );
+    assert_eq!(
+        errors[3],
+        (117, "Define Package Model", "expected [Pin Numbers]")
+    );
+    assert_eq!(
+        errors[4],
+        (
+            117,
+            "Define Package Model",
+            "expected [Model Data] or [Number Of Sections]"
+        )
+    );
+    assert_eq!(
+        errors[5],
+        (
+            119,
+            "End",
+            "expected [End Package Model] before this keyword"
+        )
     );
 }

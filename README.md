@@ -31,9 +31,15 @@ For either stimulus, an input model or an I/O buffer in its non-driving
 state can load another node with its clamp tables and die capacitance.
 Drivers and receivers can both use a package with series resistance and
 inductance between pin and die, and capacitance at the pin.
-[`Component::package`](ibis-si/src/parse/mod.rs) reads those values from
-`[Package]` and `[Pin]` for the selected corner. It returns an error if
-the component names a package model that overrides those values.
+[`IbisFile::package`](ibis-si/src/parse/mod.rs) reads those values for the
+selected corner, in the order IBIS 7.2 §7.2 ranks the package
+descriptions: from the diagonals of the matrices of the component's
+`[Package Model]` (§7) for a pin the model lists, else from `[Package]` and
+`[Pin]`. The result says which gave the values, and that the coupling
+between pins, which a package model states off the diagonal, is left out.
+A `[Package Model]` the file does not define, or that describes its stubs in
+sections, is an error with its line; so is a component with `[Pin Mapping]`
+or `[Interconnect Model Group]`.
 
 A link can also join its nodes with fitted channels: passive N-port
 admittances `Y(s) = D + s·E + Σ R/(s − p)` of up to 8 ports and 64 poles,
@@ -144,10 +150,10 @@ cargo run --quiet -- inspect ibis-si/tests/fixtures/board.ibs
 ```
 
 The [reader](ibis-si/src/parse/mod.rs) parses components, package defaults,
-pin overrides, model selectors, model attributes and the `[Pullup]`,
-`[Pulldown]`, `[GND Clamp]`, `[POWER Clamp]`, `[Ramp]`, `[Rising Waveform]`
-and `[Falling Waveform]` tables using
-[IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–6.1. It expects ASCII
+pin overrides, package models, model selectors, model attributes and the
+`[Pullup]`, `[Pulldown]`, `[GND Clamp]`, `[POWER Clamp]`, `[Ramp]`,
+`[Rising Waveform]` and `[Falling Waveform]` tables using
+[IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf) §§3–7. It expects ASCII
 lines ending in LF or CRLF, starting with `[IBIS Ver]` after any comments
 and ending with `[End]`. The declared version shall be one the
 specification names, 1.0 to 8.0. Names shall fit the length limits of
@@ -179,6 +185,28 @@ line of its table. A finding on the high, low or off state reports the
 keyword line of the `[Pullup]`, the `[Pulldown]` or the first clamp table.
 A violation or a finding fails the file. A skipped check, such as a column that is
 entirely `NA`, does not.
+
+A component that names a `[Package Model]` lists it under `package_model`
+with the line of the keyword and the model's name. A warning on that line
+says when no `[Define Package Model]` of the file has the name: the model
+may then sit in an external `.pkg` file, which is not read, and no package
+can be resolved for the component. Under `package_models`, `inspect` lists
+each `[Define Package Model]` (§7) with its manufacturer, OEM and
+description, its pins in `[Pin Numbers]` order, and the matrices of its
+`[Model Data]`: the format each keyword named and its rows in ohms, henries
+and farads, each completed by symmetry, and `coupled`, which says whether
+an entry off the diagonal is nonzero: the link takes the diagonals alone and
+leaves that coupling between pins out. A `Full_matrix` row gives the
+diagonal and the half above it; a `Banded_matrix` row the diagonal and up to
+`[Bandwidth]` entries to its right, which either end at the last pin or
+circle back to the first pins; a `Sparse_matrix` row names the pin of each
+entry. Each `[Row]` names the next pin of `[Pin Numbers]`. A definition that
+lacks a required keyword, or a matrix whose rows do not fit its format or
+its pins, is an error on its line. A model that describes its stubs in
+sections under `[Number Of Sections]` is listed under `sections`, with a
+warning, and has no matrices; no package can be resolved from it. Other
+keywords the reader does not read, `[Merged Pins]` included, are kept as
+text with a warning, as anywhere else in the file.
 
 Each component lists its `[Diff Pin]` pairs (§5) under `diff_pins`: the
 non-inverting `pin`, the `inv_pin`, the threshold magnitude `vdiff` in volts
@@ -264,9 +292,9 @@ of shifted copies and against exact tail cancellation, the receive filter's
 step response against its closed form and against an `ngspice` deck of its
 equivalent network, and decision feedback against hand-computed cursors;
 the search is compared with an exhaustive loop over the same grid. Reader
-tests use synthetic files, and a differential test runs the
-IBIS Open Forum's `ibischk` on all of them and on small edits of
-`linear.ibs`. It compares the verdict and the line of the first error. Every
+tests use synthetic files, among them a package model in each matrix format
+of §7, and a differential test runs the IBIS Open Forum's `ibischk` on all
+of them and on small edits of `linear.ibs` and `package.ibs`. It compares the verdict and the line of the first error. Every
 disagreement is listed with its specification basis in
 [`docs/ibischk.md`](docs/ibischk.md), and an unlisted one fails the test. No
 oracle source code is shared.

@@ -95,8 +95,10 @@ fn parsed() -> (DiffPin<'static>, [Package; 2]) {
     let file = parse(FILE.as_bytes()).unwrap();
     let component = &file.components[0];
     let pair = component.diff_pins[0];
-    let packages = component.diff_pin_packages(&pair, Corner::Typ).unwrap();
-    (pair, packages)
+    let packages = file
+        .diff_pin_packages(component, &pair, Corner::Typ)
+        .unwrap();
+    (pair, packages.map(|package| package.values))
 }
 
 fn delayed(delay: f64) -> DiffPin<'static> {

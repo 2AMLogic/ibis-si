@@ -1,13 +1,15 @@
 //! IBIS 7.2 §§3.3–4 (keyword hierarchy and header), 5 (component,
 //! package, pin and selector), 6.1 and 9 (model statement, corners and
-//! tables).
+//! tables). The keywords of a `[Define Package Model]` go to
+//! [`super::package`].
 
 use super::lexer::{number, optional, optional_number};
+use super::package;
 use super::require::{self, Stated, C_COMP, PACKAGE, RESERVED_MODELS};
 use super::{
     Component, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile, IvRow, IvSection, Located,
-    ModelSection, ModelSelector, Package, Pin, RampSection, Row, Section, Selection, Severity,
-    WaveformRow, WaveformSection,
+    ModelSection, ModelSelector, Package, PackageModel, Pin, RampSection, Row, Section, Selection,
+    Severity, WaveformRow, WaveformSection,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -27,10 +29,11 @@ const VERSIONS: [&str; 18] = [
 ];
 
 /// §4 limits the `[Date]` argument, and §§5 and 6.1 the component,
-/// manufacturer, model and selector names, to this many characters.
-const NAME_LENGTH: usize = 40;
-/// §5 `[Pin]`: "5 characters max".
-const PIN_NAME_LENGTH: usize = 5;
+/// manufacturer, model and selector names, to this many characters; §7 the
+/// package model, `[Manufacturer]` and `[OEM]` names of a definition.
+pub(super) const NAME_LENGTH: usize = 40;
+/// §5 `[Pin]`: "5 characters max"; §7 says the same of `[Pin Numbers]`.
+pub(super) const PIN_NAME_LENGTH: usize = 5;
 /// §5 `[Diff Pin]`: the column headers on the keyword line. The last two are
 /// listed together or not at all.
 const DIFF_COLUMNS: [&str; 5] = ["inv_pin", "vdiff", "tdelay_typ", "tdelay_min", "tdelay_max"];
@@ -74,7 +77,7 @@ const WAVEFORM_ROWS: std::ops::RangeInclusive<usize> = 2..=1000;
 /// §6.1: the waveforms of one edge in a `[Model]`.
 const WAVEFORMS: usize = 100;
 
-fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
+pub(super) fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
     if slot.is_some() {
         return Err("duplicate declaration");
     }
@@ -83,7 +86,11 @@ fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
 }
 
 /// A name longer than `max` characters is rejected with `reason` (§§4–6.1).
-fn within_limit(text: &str, max: usize, reason: &'static str) -> Result<(), &'static str> {
+pub(super) fn within_limit(
+    text: &str,
+    max: usize,
+    reason: &'static str,
+) -> Result<(), &'static str> {
     if text.chars().count() > max {
         Err(reason)
     } else {
@@ -114,9 +121,20 @@ enum Owner {
     Submodel,
     /// A top-level declaration kept as text, outside any component or model.
     Retained,
-    /// A retained `[Define Package Model]` or `[Interconnect Model Set]`,
-    /// which holds a `[Manufacturer]` of its own.
+    /// A retained `[Interconnect Model Set]`, which holds a `[Manufacturer]`
+    /// of its own.
     Definition,
+}
+
+/// Closes a `[Define Package Model]` block that a keyword outside it cut
+/// short at `end`, its line and keyword.
+fn cut<'a>(
+    open: package::Definition<'a>,
+    end: (usize, &'a str),
+    models: &mut Vec<PackageModel<'a>>,
+    diagnostics: &mut Diagnostics<'a>,
+) {
+    models.push(package::finish(open, Some(end), diagnostics));
 }
 
 /// The diagnostic of a section the reader keeps as text.
@@ -131,6 +149,8 @@ fn retained<'a>(section: &Section<'a>) -> Diagnostic<'a> {
 
 pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     let mut owner = Owner::File;
+    // The `[Define Package Model]` block being read, if any.
+    let mut definition: Option<package::Definition> = None;
     // What each entry of `file.components` and `file.models` states.
     let mut components: Vec<Stated> = Vec::new();
     let mut models: Vec<Stated> = Vec::new();
@@ -149,7 +169,20 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     for (name, section) in sections {
         let argument = section.argument;
         let line = section.line;
-        let error = |message| Diagnostic::error(line, section.keyword, message);
+        let keyword = section.keyword;
+        let error = |message| Diagnostic::error(line, keyword, message);
+        if package::read(
+            &mut definition,
+            &mut file.package_models,
+            &name,
+            &section,
+            diagnostics,
+        ) {
+            continue;
+        }
+        // Set by the arm for a keyword the reader does not know, which is
+        // retained and, as anywhere else, ends no block.
+        let mut unknown = false;
         match name.as_str() {
             "ibis ver" | "file name" | "file rev" => {
                 section.require_argument(diagnostics);
@@ -245,16 +278,32 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     diagnostics.push(error(reason));
                 }
             }
-            // Package models replace the [Package] and [Pin] parasitics
-            // (section 7.2). They are kept as text, but the component notes
-            // that it names one.
-            "package model"
-            | "alternate package models"
-            | "pin mapping"
-            | "interconnect model group" => {
+            // Section 7.2 ranks the model above [Package] and [Pin]; the
+            // component notes its name for `IbisFile::package` to resolve.
+            "package model" => {
+                let Owner::Component(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Component]"));
+                    continue;
+                };
+                section.require_name(diagnostics);
+                section.reject_rows(diagnostics);
+                let named = Located {
+                    line,
+                    value: argument,
+                };
+                let component = &mut file.components[index];
+                if assign(&mut component.package_model, named).is_err() {
+                    diagnostics.push(error("duplicate [Package Model]"));
+                }
+            }
+            // Both hand the package to a model the reader does not read
+            // (§7.2); the component notes the first.
+            "pin mapping" | "interconnect model group" => {
                 if let Owner::Component(index) = owner {
-                    let component = &mut file.components[index];
-                    component.package_model.get_or_insert(line);
+                    file.components[index].interconnect.get_or_insert(Located {
+                        line,
+                        value: section.keyword,
+                    });
                 }
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
@@ -370,15 +419,72 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
-            "define package model" | "interconnect model set" => {
+            "define package model" => {
+                section.require_name(diagnostics);
+                section.reject_rows(diagnostics);
+                if let Some(open) = definition.take() {
+                    diagnostics.push(error("expected [End Package Model] before this keyword"));
+                    cut(open, (line, keyword), &mut file.package_models, diagnostics);
+                }
+                if file
+                    .package_models
+                    .iter()
+                    .any(|model| model.name == argument)
+                {
+                    diagnostics.push(error("duplicate [Define Package Model] name"));
+                }
+                definition = Some(package::Definition::new(&section));
+                owner = Owner::File;
+                continue;
+            }
+            "interconnect model set" => {
                 owner = Owner::Definition;
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
             "end" => section.reject_argument(diagnostics),
             _ => {
+                unknown = true;
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
+            }
+        }
+        // Any other keyword outside the block ends it before its
+        // [End Package Model].
+        if !unknown {
+            if let Some(open) = definition.take() {
+                diagnostics.push(error("expected [End Package Model] before this keyword"));
+                cut(open, (line, keyword), &mut file.package_models, diagnostics);
+            }
+        }
+    }
+    if let Some(open) = definition.take() {
+        diagnostics.push(Diagnostic::error(
+            open.line(),
+            "Define Package Model",
+            "expected [End Package Model]",
+        ));
+        file.package_models
+            .push(package::finish(open, None, diagnostics));
+    }
+    // A model the file does not define may sit in an external .pkg file,
+    // which is not read; a component naming one keeps its [Package] values.
+    for component in &file.components {
+        if let Some(named) = &component.package_model {
+            if !file
+                .package_models
+                .iter()
+                .any(|model| model.name == named.value)
+            {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    line: named.line,
+                    keyword: "Package Model",
+                    message: format!(
+                        "package model {:?} is not defined in this file; external .pkg files are not read",
+                        named.value
+                    ),
+                });
             }
         }
     }
@@ -437,7 +543,7 @@ impl<'a> Section<'a> {
         }
     }
 
-    fn require_argument(&self, diagnostics: &mut Diagnostics<'a>) {
+    pub(super) fn require_argument(&self, diagnostics: &mut Diagnostics<'a>) {
         if self.argument.is_empty() {
             diagnostics.push(Diagnostic::error(
                 self.line,
@@ -455,7 +561,7 @@ impl<'a> Section<'a> {
         }
     }
 
-    fn reject_argument(&self, diagnostics: &mut Diagnostics<'a>) {
+    pub(super) fn reject_argument(&self, diagnostics: &mut Diagnostics<'a>) {
         if !self.argument.is_empty() {
             diagnostics.push(Diagnostic::error(
                 self.line,
@@ -465,7 +571,7 @@ impl<'a> Section<'a> {
         }
     }
 
-    fn reject_rows(&self, diagnostics: &mut Diagnostics<'a>) {
+    pub(super) fn reject_rows(&self, diagnostics: &mut Diagnostics<'a>) {
         for row in &self.rows {
             diagnostics.push(Diagnostic::error(
                 row.line,

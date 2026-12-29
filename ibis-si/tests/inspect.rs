@@ -1,4 +1,4 @@
-//! CLI checks using synthetic IBIS 7.2 §§3–6 input.
+//! CLI checks using synthetic IBIS 7.2 §§3–7 input.
 
 use ibis_si::check::{check_model, MAX_FINDINGS};
 use ibis_si::parse::{parse, Severity, MAX_ITEMS};
@@ -29,6 +29,8 @@ fn deterministic_report_and_exit_status() {
     for (name, status, line, count, findings, violations) in [
         ("board", 0, 8, 0, 0, 0),
         ("linear", 0, 5, 0, 0, 0),
+        ("package", 0, 6, 0, 0, 0),
+        ("package-banded", 0, 6, 0, 0, 0),
         ("tables", 0, 5, 0, 0, 0),
         ("non-monotonic", 1, 5, 0, 2, 0),
         ("vendor-extension", 1, 5, 4, 3, 0),
@@ -593,23 +595,34 @@ fn a_bad_diff_pin_row_or_header_is_named_by_line() {
     rejected(&text, line_of(&text, "A Z"), undeclared);
 }
 
+/// A complete `[Define Package Model]` of one pin whose stubs are described
+/// in sections: the shortest block the reader accepts.
+const PACKAGE_MODEL: &str = "[Define Package Model] Package1\n[Manufacturer] Other Lab\n\
+                            [OEM] Other\n[Description] One pin\n[Number Of Pins] 1\n\
+                            [Number Of Sections] 1\n[Pin Numbers]\nA Len=0 L=1n/\n\
+                            [End Package Model]\n";
+
 #[test]
 fn a_retained_top_level_declaration_ends_the_component() {
     let extension = format!("[Diff Pin] {FOUR}\nA Z -150mV -1ns\n");
     let pins = "A OUT Linear\nZ INV Linear\n";
     for keyword in [
-        "[Test Data] Data1",
-        "[Test Load] Load1",
-        "[External Circuit] Circuit1",
-        "[Define Package Model] Package1",
-        "[Interconnect Model Set] Set1",
+        "[Test Data] Data1\n",
+        "[Test Load] Load1\n",
+        "[External Circuit] Circuit1\n",
+        PACKAGE_MODEL,
+        "[Interconnect Model Set] Set1\n",
     ] {
-        let inside = format!("{pins}{extension}{keyword}\n");
+        let inside = format!("{pins}{extension}{keyword}");
         let text = edited(&[("A OUT Linear\n", &inside)]);
         let file = parse(text.as_bytes()).unwrap();
         assert_eq!(file.components[0].diff_pins.len(), 1, "{keyword}");
+        assert_eq!(
+            file.package_models.len(),
+            usize::from(keyword == PACKAGE_MODEL)
+        );
 
-        let outside = format!("{pins}{keyword}\n{extension}");
+        let outside = format!("{pins}{keyword}{extension}");
         let text = edited(&[("A OUT Linear\n", &outside)]);
         let file = parse(text.as_bytes()).unwrap_err().partial;
         // The retained keyword warns first; the header is the only error.
@@ -630,18 +643,147 @@ fn a_retained_top_level_declaration_ends_the_component() {
 }
 
 #[test]
-fn a_retained_definition_keeps_its_own_manufacturer() {
-    for keyword in ["Define Package Model", "Interconnect Model Set"] {
-        let block = format!("[{keyword}] Block1\n[Manufacturer] Other Lab\n[End]");
-        let text = edited(&[("[End]", &block)]);
-        let file = parse(text.as_bytes()).unwrap();
-        assert_eq!(file.components[0].manufacturer, Some("Example Lab"));
-        assert!(
-            file.diagnostics
-                .iter()
-                .all(|d| d.severity == Severity::Warning),
-            "{keyword}: {:?}",
-            file.diagnostics
+fn a_definition_keeps_its_own_manufacturer() {
+    // A [Manufacturer] inside a definition or an interconnect model set is
+    // that block's, not the component's.
+    let block = format!("{PACKAGE_MODEL}[End]");
+    let text = edited(&[("[End]", &block)]);
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(file.components[0].manufacturer, Some("Example Lab"));
+    assert_eq!(file.package_models[0].manufacturer, Some("Other Lab"));
+    assert!(
+        file.diagnostics
+            .iter()
+            .all(|d| d.severity == Severity::Warning),
+        "{:?}",
+        file.diagnostics
+    );
+    let block = "[Interconnect Model Set] Block1\n[Manufacturer] Other Lab\n[End]";
+    let text = edited(&[("[End]", block)]);
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(file.components[0].manufacturer, Some("Example Lab"));
+    assert!(
+        file.diagnostics
+            .iter()
+            .all(|d| d.severity == Severity::Warning),
+        "{:?}",
+        file.diagnostics
+    );
+}
+
+/// `linear.ibs` whose component has `count` pins `P0`... and names a package
+/// model of them, each matrix a `Banded_matrix` of bandwidth 1 circling back.
+fn banded(count: usize) -> String {
+    let names: Vec<String> = (0..count).map(|i| format!("P{i}")).collect();
+    let pins = names
+        .iter()
+        .map(|name| format!("{name} OUT Linear\n"))
+        .collect::<String>();
+    let numbers = names
+        .iter()
+        .map(|name| format!("{name}\n"))
+        .collect::<String>();
+    let matrix = |keyword: &str, value: &str| {
+        let rows = names
+            .iter()
+            .map(|name| format!("[Row] {name}\n{value} {value}\n"))
+            .collect::<String>();
+        format!("[{keyword}] Banded_matrix\n[Bandwidth] 1\n{rows}")
+    };
+    let model = LINEAR[LINEAR.find("[Model] Linear").unwrap()..].replace("[End]\n", "");
+    format!(
+        "[IBIS Ver] 7.2\n[File Name] linear.ibs\n[File Rev] 1.0\n[Component] Driver\n\
+         [Manufacturer] Example Lab\n[Package]\nR_pkg 1m NA NA\nL_pkg 1n NA NA\n\
+         C_pkg 1p NA NA\n[Package Model] many\n[Pin] signal_name model_name\n{pins}\
+         {model}\n[Define Package Model] many\n[Manufacturer] Example Lab\n\
+         [OEM] Acme Package Co.\n[Description] {count} pins\n[Number Of Pins] {count}\n\
+         [Pin Numbers]\n{numbers}\n[Model Data]\n{}{}{}[End Model Data]\n\
+         [End Package Model]\n[End]\n",
+        matrix("Resistance Matrix", "1m"),
+        matrix("Inductance Matrix", "1n"),
+        matrix("Capacitance Matrix", "1p"),
+    )
+}
+
+const LINEAR: &str = include_str!("fixtures/linear.ibs");
+
+#[test]
+fn package_models_are_listed_with_bounded_previews() {
+    let path = Path::new("tests/fixtures/package-banded.ibs");
+    let first = inspect(path);
+    assert_eq!(first.status.code(), Some(0));
+    assert!(first.stderr.is_empty());
+    assert_eq!(first.stdout, inspect(path).stdout);
+    let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let component = &report["components"]["items"][0];
+    assert_eq!(
+        component["package_model"],
+        serde_json::json!({"line": 12, "value": "banded_pkg"})
+    );
+    assert!(component.get("interconnect").is_none());
+    let output = inspect(Path::new("tests/fixtures/linear.ibs"));
+    let plain: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(plain["components"]["items"][0]
+        .get("package_model")
+        .is_none());
+    assert_eq!(plain["package_models"]["total"], 0);
+    let models = &report["package_models"];
+    assert_eq!(models["total"], 1);
+    assert_eq!(models["limit"], MAX_ITEMS);
+    let model = &models["items"][0];
+    assert_eq!(model["line"], 61);
+    assert_eq!(model["name"], "banded_pkg");
+    assert_eq!(model["manufacturer"], "Example Lab");
+    assert_eq!(model["oem"], "Acme Package Co.");
+    assert_eq!(model["pins"]["total"], 4);
+    assert_eq!(
+        model["pins"]["items"][3],
+        serde_json::json!({"line": 70, "value": "D"})
+    );
+    assert!(model.get("sections").is_none());
+    assert_eq!(model["data"]["coupled"], true);
+    let inductance = &model["data"]["inductance"];
+    assert_eq!(inductance["line"], 84);
+    assert_eq!(
+        inductance["format"],
+        serde_json::json!({"banded": {"bandwidth": 1, "wrap": true}})
+    );
+    assert_eq!(
+        inductance["rows"]["items"][3],
+        serde_json::json!({
+            "line": 92,
+            "entries": {
+                "total": 4,
+                "limit": MAX_ITEMS,
+                // The entry circling back from D to A comes first.
+                "items": [0.2 * 1e-9, 0.0, 0.2 * 1e-9, 1.3 * 1e-9]
+            }
+        })
+    );
+    assert_eq!(
+        model["data"]["resistance"]["format"],
+        serde_json::json!({"banded": {"bandwidth": 1, "wrap": false}})
+    );
+
+    // Every list of a large model is capped: the models, the pins of one,
+    // its rows and the entries of each row.
+    let n = MAX_ITEMS + 3;
+    let output = scratch("package-many", &banded(n));
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = |list: &serde_json::Value, total| {
+        assert_eq!(list["total"], total);
+        assert_eq!(list["limit"], MAX_ITEMS);
+        assert_eq!(
+            list["items"].as_array().unwrap().len(),
+            MAX_ITEMS.min(total)
         );
-    }
+    };
+    let model = &report["package_models"]["items"][0];
+    check(&report["package_models"], 1);
+    check(&model["pins"], n);
+    let rows = &model["data"]["inductance"]["rows"];
+    check(rows, n);
+    check(&rows["items"][0]["entries"], n);
+    check(&model["data"]["capacitance"]["rows"], n);
 }

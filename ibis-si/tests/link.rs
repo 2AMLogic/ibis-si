@@ -4,7 +4,10 @@ use ibis_si::link::{
     MAX_CROSSINGS, MAX_SAMPLES,
 };
 use ibis_si::model::{Corner, Corners, IvPoint, Model};
-use ibis_si::parse::{parse, PackageError};
+use ibis_si::parse::{
+    parse, Component, DiffPin, IbisFile, Located, PackageError, PackageOrigin, Pin, PinPackage,
+    Severity,
+};
 
 fn node(name: &str) -> Node {
     Node {
@@ -860,7 +863,7 @@ C_comp 1p NA NA
         (Corner::Max, 2e-3),
     ] {
         assert_eq!(
-            component.package(pin("A"), corner).unwrap(),
+            file.package(component, pin("A"), corner).unwrap().values,
             Package {
                 r_ohm,
                 l_h: 2e-9,
@@ -871,7 +874,9 @@ C_comp 1p NA NA
     // Pin B states nothing: every element is the package's, and NA in the
     // corner's column is missing, not zero.
     assert_eq!(
-        component.package(pin("B"), Corner::Typ).unwrap(),
+        file.package(component, pin("B"), Corner::Typ)
+            .unwrap()
+            .values,
         Package {
             r_ohm: 1e-3,
             l_h: 1e-9,
@@ -879,23 +884,29 @@ C_comp 1p NA NA
         }
     );
     assert_eq!(
-        component.package(pin("B"), Corner::Max),
+        file.package(component, pin("B"), Corner::Max),
         Err(PackageError::Missing {
             parameter: "C_pkg",
             corner: Corner::Max
         })
     );
     assert_eq!(
-        component.package(pin("B"), Corner::Min),
+        file.package(component, pin("B"), Corner::Min),
         Err(PackageError::Missing {
             parameter: "L_pkg",
             corner: Corner::Min
         })
     );
     // A stated value wins over an NA column.
-    assert_eq!(component.package(pin("A"), Corner::Max).unwrap().c_f, 5e-12);
     assert_eq!(
-        component.package(pin("C"), Corner::Typ),
+        file.package(component, pin("A"), Corner::Max)
+            .unwrap()
+            .values
+            .c_f,
+        5e-12
+    );
+    assert_eq!(
+        file.package(component, pin("C"), Corner::Typ),
         Err(PackageError::Invalid)
     );
 }
@@ -921,7 +932,9 @@ C_comp 1p NA NA
     let component = &file.components[0];
     assert!(component.package.is_none());
     assert_eq!(
-        component.package(&component.pins[0], Corner::Max).unwrap(),
+        file.package(component, &component.pins[0], Corner::Max)
+            .unwrap()
+            .values,
         Package {
             r_ohm: 0.0,
             l_h: 0.0,
@@ -931,16 +944,11 @@ C_comp 1p NA NA
 }
 
 #[test]
-fn a_component_naming_a_package_model_is_refused() {
-    // Section 7.2 ranks [Package Model] data above [Package] and [Pin]. The
-    // reader keeps such sections as text, and the component's package
-    // cannot be read for a link while it names one.
-    for keyword in [
-        "[Package Model] pkg1",
-        "[Pin Mapping] pin_name model_name pkg_model_name
-A A pkg1",
-        "[Interconnect Model Group] icg1",
-    ] {
+fn a_component_with_pin_mapping_or_an_interconnect_model_group_is_refused() {
+    // Section 7.2 ranks both above every other package description, and the
+    // reader reads neither: the component notes the keyword and its package
+    // cannot be read for a link.
+    for keyword in ["Pin Mapping", "Interconnect Model Group"] {
         let input = format!(
             "[IBIS Ver] 7.2
 [Component] U1
@@ -949,7 +957,7 @@ A A pkg1",
 R_pkg 1m NA NA
 L_pkg 1n NA NA
 C_pkg 1p NA NA
-{keyword}
+[{keyword}] x
 [Pin] signal_name model_name
 A IN A
 [Model] A
@@ -963,14 +971,395 @@ C_comp 1p NA NA
 "
         );
         let file = parse(input.as_bytes()).unwrap();
-        assert_eq!(file.components[0].package_model, Some(8), "{keyword}");
-        assert!(file
-            .unknown
-            .iter()
-            .any(|s| input[s.keyword.len()..].contains(keyword.split(' ').next().unwrap())));
+        let component = &file.components[0];
         assert_eq!(
-            file.components[0].package(&file.components[0].pins[0], Corner::Typ),
-            Err(PackageError::ModelNamed)
+            component.interconnect,
+            Some(Located {
+                line: 8,
+                value: keyword
+            })
+        );
+        assert_eq!(component.package_model, None);
+        assert!(file.unknown.iter().any(|s| s.keyword == keyword));
+        assert_eq!(
+            file.package(component, &component.pins[0], Corner::Typ),
+            Err(PackageError::Interconnect { line: 8, keyword })
+        );
+        let pair = DiffPin {
+            line: 0,
+            pin: "A",
+            inv_pin: "A",
+            vdiff: 0.0,
+            tdelay_typ: 0.0,
+            tdelay_min: 0.0,
+            tdelay_max: 0.0,
+        };
+        assert_eq!(
+            file.diff_pin_packages(component, &pair, Corner::Typ)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "the component has [{keyword}] on line 8, which overrides [Package], [Pin] and [Package Model] and is not read"
+            )
+        );
+    }
+    // An alternate list does not block: its [Package Model] stays the default.
+    let input = b"[IBIS Ver] 7.2
+[Component] U1
+[Manufacturer] Example Lab
+[Package]
+R_pkg 1m NA NA
+L_pkg 1n NA NA
+C_pkg 1p NA NA
+[Package Model] pkg1
+[Alternate Package Models]
+pkg2 | the other package
+[End Alternate Package Models]
+[Pin] signal_name model_name
+A IN A
+[Model] A
+Model_type Input
+C_comp 1p NA NA
+[Voltage Range] 3.3 NA NA
+[GND Clamp]
+-1 0 NA NA
+2 0 NA NA
+[End]
+";
+    let file = parse(input).unwrap();
+    let component = &file.components[0];
+    assert_eq!(
+        component.package_model,
+        Some(Located {
+            line: 8,
+            value: "pkg1"
+        })
+    );
+    assert_eq!(component.interconnect, None);
+    assert_eq!(
+        file.unknown.iter().map(|s| s.keyword).collect::<Vec<_>>(),
+        ["Alternate Package Models", "End Alternate Package Models"]
+    );
+    // pkg1 is not defined in the file: a warning, and the package cannot be
+    // read, since the model may sit in an external .pkg file, which is not.
+    assert_eq!(
+        file.diagnostics
+            .iter()
+            .map(|d| (d.severity, d.line, d.message.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                Severity::Warning,
+                8,
+                "package model \"pkg1\" is not defined in this file; external .pkg files are not read"
+            ),
+            (Severity::Warning, 9, "unsupported keyword, retained as text"),
+            (Severity::Warning, 11, "unsupported keyword, retained as text")
+        ]
+    );
+    assert_eq!(
+        file.package(component, &component.pins[0], Corner::Typ),
+        Err(PackageError::UndefinedModel {
+            line: 8,
+            name: "pkg1"
+        })
+    );
+}
+
+/// A package resolved from `[Pin]` and `[Package]` alone.
+fn lumped(values: Package) -> PinPackage<'static> {
+    PinPackage {
+        values,
+        origin: PackageOrigin::Lumped,
+    }
+}
+
+const PACKAGE: &str = include_str!("fixtures/package.ibs");
+const BANDED: &str = include_str!("fixtures/package-banded.ibs");
+const MILLI: f64 = 1e-3;
+const NANO: f64 = 1e-9;
+const PICO: f64 = 1e-12;
+
+/// `PACKAGE` with its `[Pin]` giving pin overrides, and pin `E` added
+/// outside the package model.
+fn with_extra_pin() -> String {
+    PACKAGE.replace(
+        "[Pin] signal_name model_name\nA OUT Linear\nB OUT Linear\nC OUT Linear\nD OUT Linear\n",
+        "[Pin] signal_name model_name R_pin L_pin C_pin\nA OUT Linear NA NA NA\n\
+         B OUT Linear NA NA NA\nC OUT Linear NA NA NA\nD OUT Linear NA NA NA\n\
+         E OUT Linear 2m NA NA\n",
+    )
+}
+
+fn package_file(text: &str) -> IbisFile<'_> {
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    file
+}
+
+fn pin<'a>(component: &'a Component<'a>, name: &str) -> &'a Pin<'a> {
+    component.pins.iter().find(|pin| pin.name == name).unwrap()
+}
+
+#[test]
+fn a_pin_listed_in_a_package_model_takes_the_matrix_diagonals() {
+    // Section 7.2 ranks the model above [Package] and [Pin]: each listed pin
+    // takes the diagonals of its matrices, the same in every corner, and the
+    // result says the coupling the matrices state is left out. Both fixtures
+    // state the same diagonals in different formats.
+    for text in [PACKAGE, BANDED] {
+        let file = package_file(text);
+        let component = &file.components[0];
+        let model = &file.package_models[0];
+        for (corner, name, r_ohm, l_h, c_f) in [
+            (Corner::Typ, "A", 10.0 * MILLI, 1.0 * NANO, 2.0 * PICO),
+            (Corner::Min, "B", 15.0 * MILLI, 1.1 * NANO, 2.1 * PICO),
+            (Corner::Max, "C", 15.0 * MILLI, 1.2 * NANO, 2.2 * PICO),
+            (Corner::Typ, "D", 10.0 * MILLI, 1.3 * NANO, 2.3 * PICO),
+        ] {
+            assert_eq!(
+                file.package(component, pin(component, name), corner)
+                    .unwrap(),
+                PinPackage {
+                    values: Package { r_ohm, l_h, c_f },
+                    origin: PackageOrigin::Model {
+                        name: model.name,
+                        coupled: true
+                    }
+                },
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pin_not_listed_in_the_model_keeps_the_package_values() {
+    // Section 7: [Pin Numbers] need not list every pin; the others follow
+    // the [Package] and [Pin] hierarchy, here a pin override and the defaults.
+    let text = with_extra_pin();
+    assert_ne!(text, PACKAGE);
+    let file = package_file(&text);
+    let component = &file.components[0];
+    assert_eq!(file.package_models[0].pins.len(), 4);
+    assert_eq!(
+        file.package(component, pin(component, "E"), Corner::Typ)
+            .unwrap(),
+        lumped(Package {
+            r_ohm: 2.0 * MILLI,
+            l_h: 1.0 * NANO,
+            c_f: 1.0 * PICO
+        })
+    );
+    // The pair takes one package from the model and one from the defaults.
+    let text = text.replace(
+        "[Model] Linear",
+        "[Diff Pin] inv_pin vdiff tdelay_typ\nA E NA NA\n[Model] Linear",
+    );
+    let file = package_file(&text);
+    let component = &file.components[0];
+    let [a, e] = file
+        .diff_pin_packages(component, &component.diff_pins[0], Corner::Typ)
+        .unwrap();
+    assert_eq!(
+        a.values,
+        Package {
+            r_ohm: 10.0 * MILLI,
+            l_h: 1.0 * NANO,
+            c_f: 2.0 * PICO
+        }
+    );
+    assert!(matches!(
+        a.origin,
+        PackageOrigin::Model { coupled: true, .. }
+    ));
+    assert_eq!(e.origin, PackageOrigin::Lumped);
+    assert_eq!(
+        e.values,
+        Package {
+            r_ohm: 2.0 * MILLI,
+            l_h: 1.0 * NANO,
+            c_f: 1.0 * PICO
+        }
+    );
+}
+
+#[test]
+fn a_model_without_coupling_or_resistance_says_so() {
+    // Without a [Resistance Matrix] the series resistance is zero.
+    let text = PACKAGE.replace(
+        "[Resistance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n10m\n[Row] B\n15m\n[Row] C\n15m\n[Row] D\n10m\n",
+        "",
+    );
+    let file = package_file(&text);
+    let component = &file.components[0];
+    assert!(file.package_models[0]
+        .data
+        .as_ref()
+        .unwrap()
+        .resistance
+        .is_none());
+    let a = file
+        .package(component, pin(component, "A"), Corner::Typ)
+        .unwrap();
+    assert_eq!(a.values.r_ohm, 0.0);
+    assert!(matches!(
+        a.origin,
+        PackageOrigin::Model { coupled: true, .. }
+    ));
+
+    // A matrix with no entry off the diagonal couples no pins.
+    let text = PACKAGE
+        .replace("1.0n 0.2n 0.1n 0.05n", "1.0n 0 0 0")
+        .replace("1.1n 0.2n 0.1n", "1.1n 0 0")
+        .replace("1.2n 0.2n", "1.2n 0")
+        .replace("B -0.2p", "B 0")
+        .replace("C -0.2p", "C 0")
+        .replace("D -0.2p", "D 0");
+    let file = package_file(&text);
+    let component = &file.components[0];
+    assert!(!file.package_models[0].data.as_ref().unwrap().coupled);
+    assert_eq!(
+        file.package(component, pin(component, "A"), Corner::Typ)
+            .unwrap(),
+        PinPackage {
+            values: Package {
+                r_ohm: 10.0 * MILLI,
+                l_h: 1.0 * NANO,
+                c_f: 2.0 * PICO
+            },
+            origin: PackageOrigin::Model {
+                name: "example_pkg",
+                coupled: false
+            }
+        }
+    );
+}
+
+#[test]
+fn an_undefined_or_sectional_package_model_is_refused_with_its_line() {
+    // The named model is not defined in the file: it may sit in an external
+    // .pkg file, which is not read.
+    let text = PACKAGE.replace("example_pkg\n[Pin]", "other_pkg\n[Pin]");
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        file.diagnostics
+            .iter()
+            .map(|d| (d.severity, d.line))
+            .collect::<Vec<_>>(),
+        [(Severity::Warning, 12)]
+    );
+    let component = &file.components[0];
+    let error = file
+        .package(component, &component.pins[0], Corner::Typ)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PackageError::UndefinedModel {
+            line: 12,
+            name: "other_pkg"
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "the [Package Model] on line 12 names \"other_pkg\", which no [Define Package Model] of the file defines; external .pkg files are not read"
+    );
+
+    // Stubs described in sections are not read: an error at [Number Of
+    // Sections], whichever pin is asked for.
+    let sections = PACKAGE.replace(
+        "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n| A diagonal resistance matrix: a Banded_matrix of bandwidth 0.\n[Resistance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n10m\n[Row] B\n15m\n[Row] C\n15m\n[Row] D\n10m\n| A Full inductance matrix: each row gives the diagonal and the upper half.\n[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n| A Sparse capacitance matrix of Maxwell capacitances: one entry per line.\n[Capacitance Matrix] Sparse_matrix\n[Row] A\nA 2.0p\nB -0.2p\n[Row] B\nB 2.1p\nC -0.2p\n[Row] C\nC 2.2p\nD -0.2p\n[Row] D\nD 2.3p\n[End Model Data]\n",
+        "[Number Of Sections] 2\n[Pin Numbers]\nA Len=0 L=1n/\nB Len=0 L=1n/\nC Len=0 L=1n/\nD Len=0 L=1n/\n",
+    );
+    assert_ne!(sections, PACKAGE);
+    let file = parse(sections.as_bytes()).unwrap();
+    let component = &file.components[0];
+    let model = &file.package_models[0];
+    assert_eq!(model.sections, Some(Located { line: 66, value: 2 }));
+    assert!(model.data.is_none());
+    assert!(model.pins.is_empty());
+    assert_eq!(
+        file.diagnostics
+            .iter()
+            .map(|d| (d.severity, d.line, d.message.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            Severity::Warning,
+            66,
+            "stubs described in sections are not read; the model has no matrices"
+        )]
+    );
+    for name in ["A", "D"] {
+        assert_eq!(
+            file.package(component, pin(component, name), Corner::Typ),
+            Err(PackageError::UnsupportedModel {
+                line: 66,
+                name: "example_pkg"
+            })
+        );
+    }
+
+    // A negative diagonal is as invalid as a negative [Package] value.
+    let text = PACKAGE.replace("[Row] A\n10m\n", "[Row] A\n-10m\n");
+    let file = package_file(&text);
+    let component = &file.components[0];
+    assert_eq!(
+        file.package(component, pin(component, "A"), Corner::Typ),
+        Err(PackageError::Invalid)
+    );
+}
+
+#[test]
+fn a_receiver_behind_a_package_model_runs_as_behind_its_diagonals() {
+    // package.ibs gives pin A the diagonals of its package model, 10 mΩ,
+    // 1.0 nH and 2.0 pF; the run is that of a receiver behind exactly those
+    // values, in every corner alike.
+    let file = package_file(PACKAGE);
+    let component = &file.components[0];
+    let section = file.models.iter().find(|m| m.name == "Linear").unwrap();
+    let model = section.model();
+    let mut net = single_line(25.0, node("rx"));
+    net.nodes[0].source.as_mut().unwrap().volts = 3.3;
+    net.step_s = 1e-11;
+    net.samples = 400;
+    for corner in Corner::ALL {
+        let resolved = file
+            .package(component, pin(component, "A"), corner)
+            .unwrap();
+        assert_eq!(
+            resolved,
+            PinPackage {
+                values: Package {
+                    r_ohm: 10.0 * MILLI,
+                    l_h: 1.0 * NANO,
+                    c_f: 2.0 * PICO
+                },
+                origin: PackageOrigin::Model {
+                    name: "example_pkg",
+                    coupled: true
+                }
+            }
+        );
+        let behind = |package: Package| Receiver {
+            vinl: section.vinl,
+            vinh: section.vinh,
+            ..receiver("rx", &model, Some(package))
+        };
+        let wave = net.simulate_with(None, &[behind(resolved.values)]).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&wave).unwrap(),
+            serde_json::to_vec(
+                &net.simulate_with(
+                    None,
+                    &[behind(Package {
+                        r_ohm: 10.0 * MILLI,
+                        l_h: 1.0 * NANO,
+                        c_f: 2.0 * PICO
+                    })]
+                )
+                .unwrap()
+            )
+            .unwrap()
         );
     }
 }
@@ -983,13 +1372,18 @@ fn receiver_from_a_file_runs_with_its_own_package_and_thresholds() {
     let file = parse(input).unwrap();
     let component = &file.components[0];
     let section = file.models.iter().find(|m| m.name == "Linear").unwrap();
-    let package = component.package(&component.pins[0], Corner::Typ).unwrap();
+    let package = file
+        .package(component, &component.pins[0], Corner::Typ)
+        .unwrap();
     assert_eq!(
         package,
-        Package {
-            r_ohm: 1e-3,
-            l_h: 1e-9,
-            c_f: 1e-12
+        PinPackage {
+            values: Package {
+                r_ohm: 1e-3,
+                l_h: 1e-9,
+                c_f: 1e-12
+            },
+            origin: PackageOrigin::Lumped
         }
     );
     assert_eq!((section.vinl, section.vinh), (Some(0.8), Some(2.0)));
@@ -1001,7 +1395,7 @@ fn receiver_from_a_file_runs_with_its_own_package_and_thresholds() {
     let receiver = Receiver {
         vinl: section.vinl,
         vinh: section.vinh,
-        ..receiver("rx", &model, Some(package))
+        ..receiver("rx", &model, Some(package.values))
     };
     let wave = net.simulate_with(None, &[receiver]).unwrap();
     assert_eq!(wave.die_volts["rx"].len(), net.samples);

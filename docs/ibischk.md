@@ -50,9 +50,11 @@ or `ngspice` therefore fails that job.
 ## What is compared
 
 The cases are every `.ibs` file in `ibis-si/tests/fixtures` and the variants
-of `linear.ibs` defined in the test, each named `linear:` and its variant
-name. `linear.ibs` is a complete buffer that ibischk passes; a variant
-changes a few lines of it.
+of `linear.ibs` and `package.ibs` defined in the test, each named `linear:`
+or `package:` and its variant name. `linear.ibs` is a complete buffer that
+ibischk passes; `package.ibs` adds a component whose `[Package Model]` is
+defined in the file with a `Banded_matrix`, a `Full_matrix` and a
+`Sparse_matrix` (§7). A variant changes a few lines of its base.
 
 For each case the test records whether each tool accepts the file and the line
 of its first error.
@@ -113,3 +115,12 @@ Section numbers refer to [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf).
 | `linear:diff-reserved-gnd` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
 | `linear:diff-reserved-nc` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
 | `linear:diff-reserved-circuitcall` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
+| `package:pkg-banded-row-count` | fails at line 76 | rejects at line 75 | A `Banded_matrix` row of bandwidth 0 holds its diagonal alone (§7, "Banded_matrix"). ibis-si reports the count of a row on its `[Row]` keyword, where the row starts; ibischk reports it on the data line. |
+| `package:pkg-diagonal-negative` | fails | accepts | A resistance diagonal is negative. §7, "RLC Matrix Notes": `R_ii` shall be non-negative, as shall `L_ii` and `K_ii`. ibischk checks the signs; the reader keeps the entries as stated and leaves them to the caller, and `IbisFile::package` refuses a negative diagonal as `invalid`. |
+| `package:pkg-format-case` | passes | rejects at line 73 | `Banded_matrix` is spelled `banded_matrix`. Content is case-sensitive except for reserved words and keywords (§3.2 rules 1 and 2), and a matrix format is neither; see `linear:model-type-case`. ibischk folds the case. |
+| `package:pkg-full-row-count` | fails at line 94 | rejects at line 85 | Row M of a N-pin `Full_matrix` holds N − M + 1 entries (§7, "Full_matrix"). ibis-si reports the count on the `[Row]` keyword; ibischk where the row ends, at the next keyword. See `package:pkg-banded-row-count`. |
+| `package:pkg-keyword-unknown` | fails at line 71 | accepts | `[Vendor Thing]` inside a `[Define Package Model]` is not in the keyword hierarchy (§3.3) and ibischk rejects the file. The reader keeps an unknown keyword with a warning wherever it stands, so that sections it does not read yet survive inspection (README, §Inspect an IBIS file); see `linear:keyword-unknown`. |
+| `package:pkg-model-undefined` | fails | accepts | The component names a package model that no `[Define Package Model]` of the file defines. §5, "[Package Model]": the EDA tool then looks for the model in an external `.pkg` file beside the `.ibs` file. ibischk fails when it finds neither. The reader does not read `.pkg` files: it warns on the `[Package Model]` line, and `IbisFile::package` refuses the component with `undefined_model`. |
+| `package:pkg-pin-count` | fails at line 70 | rejects at line 66 | `[Pin Numbers]` lists as many names as `[Number Of Pins]` gives (§7). ibis-si reports the count on the `[Pin Numbers]` keyword; ibischk reports its first consequence, in the matrices that follow. |
+| `package:pkg-sparse-diagonal-missing` | fails at line 105 | rejects at line 95 | The last row of a `Sparse_matrix` "has just a single entry (the diagonal entry)" (§7, "Sparse_matrix"). The reader requires the diagonal of every sparse row, so that no pin reads as 0 H or 0 F unnoticed (a project rule), and reports its lack on the `[Row]` keyword; ibischk reports at the end of the matrix. |
+| `package:pkg-sparse-two-per-line` | fails at line 96 | rejects at line 95 | A sparse row lists two entries on one line. §7, "Sparse_matrix": "Each (Index, Value) pair is listed upon a separate line." ibis-si reports the line, and the diagonal the malformed line did not give on the `[Row]` keyword before it, which comes first; ibischk reports the line alone. |

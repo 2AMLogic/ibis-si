@@ -13,7 +13,117 @@ use std::{
 };
 
 const LINEAR: &str = include_str!("fixtures/linear.ibs");
+const PACKAGE: &str = include_str!("fixtures/package.ibs");
 const DISAGREEMENTS: &str = include_str!("../../docs/ibischk.md");
+
+/// The `[Model Data]` of `package.ibs`: the part a variant of its matrices
+/// replaces wholesale.
+const PKG_DATA: &str = "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n\
+    | A diagonal resistance matrix: a Banded_matrix of bandwidth 0.\n[Resistance Matrix] Banded_matrix\n\
+    [Bandwidth] 0\n[Row] A\n10m\n[Row] B\n15m\n[Row] C\n15m\n[Row] D\n10m\n\
+    | A Full inductance matrix: each row gives the diagonal and the upper half.\n\
+    [Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n\
+    [Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n\
+    | A Sparse capacitance matrix of Maxwell capacitances: one entry per line.\n\
+    [Capacitance Matrix] Sparse_matrix\n[Row] A\nA 2.0p\nB -0.2p\n[Row] B\nB 2.1p\nC -0.2p\n\
+    [Row] C\nC 2.2p\nD -0.2p\n[Row] D\nD 2.3p\n[End Model Data]\n";
+
+/// Single edits of `package.ibs`, which ibischk passes unedited: its
+/// `[Define Package Model]` in the three matrix formats of §7.
+const PACKAGE_VARIANTS: &[(&str, &[(&str, &str)])] = &[
+    ("pkg-oem-missing", &[("[OEM] Acme Package Co.\n", "")]),
+    ("pkg-pins-zero", &[("[Number Of Pins] 4", "[Number Of Pins] 0")]),
+    ("pkg-pins-rows", &[("[Number Of Pins] 4\n", "[Number Of Pins] 4\nextra\n")]),
+    ("pkg-pin-count", &[("[Number Of Pins] 4", "[Number Of Pins] 3")]),
+    (
+        "pkg-pin-repeated",
+        &[("[Pin Numbers]\nA\nB\nC\n", "[Pin Numbers]\nA\nB\nA\n")],
+    ),
+    ("pkg-end-missing", &[("[End Package Model]\n", "")]),
+    ("pkg-end-argument", &[("[End Package Model]\n", "[End Package Model] stuff\n")]),
+    (
+        "pkg-inductance-missing",
+        &[(
+            "[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n\
+              [Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n",
+            "",
+        )],
+    ),
+    (
+        "pkg-format-unknown",
+        &[("[Inductance Matrix] Full_matrix", "[Inductance Matrix] Diagonal_matrix")],
+    ),
+    ("pkg-format-missing", &[("[Inductance Matrix] Full_matrix", "[Inductance Matrix]")]),
+    (
+        "pkg-format-case",
+        &[("[Resistance Matrix] Banded_matrix", "[Resistance Matrix] banded_matrix")],
+    ),
+    ("pkg-bandwidth-missing", &[("[Bandwidth] 0\n", "")]),
+    ("pkg-bandwidth-negative", &[("[Bandwidth] 0", "[Bandwidth] -1")]),
+    (
+        "pkg-bandwidth-on-full",
+        &[(
+            "[Inductance Matrix] Full_matrix\n",
+            "[Inductance Matrix] Full_matrix\n[Bandwidth] 1\n",
+        )],
+    ),
+    (
+        "pkg-data-before-row",
+        &[("[Resistance Matrix] Banded_matrix\n", "[Resistance Matrix] Banded_matrix\n5m\n")],
+    ),
+    ("pkg-row-unknown-pin", &[("[Row] A\n10m\n", "[Row] Q\n10m\n")]),
+    (
+        "pkg-row-out-of-order",
+        &[("[Row] A\n10m\n[Row] B\n15m\n", "[Row] B\n10m\n[Row] A\n15m\n")],
+    ),
+    ("pkg-row-missing", &[("[Row] D\n10m\n", "")]),
+    ("pkg-row-repeated", &[("[Row] A\n10m\n", "[Row] A\n10m\n[Row] A\n10m\n")]),
+    ("pkg-banded-row-count", &[("[Row] A\n10m\n", "[Row] A\n10m 1m\n")]),
+    ("pkg-diagonal-negative", &[("[Row] A\n10m\n", "[Row] A\n-10m\n")]),
+    (
+        "pkg-full-row-count",
+        &[("[Row] A\n1.0n 0.2n 0.1n 0.05n\n", "[Row] A\n1.0n 0.2n\n")],
+    ),
+    ("pkg-sparse-two-per-line", &[("A 2.0p\nB -0.2p\n", "A 2.0p B -0.2p\n")]),
+    ("pkg-sparse-unknown-pin", &[("B -0.2p\n", "Q -0.2p\n")]),
+    (
+        "pkg-sparse-diagonal-missing",
+        &[("[Row] A\nA 2.0p\nB -0.2p\n", "[Row] A\nB -0.2p\n")],
+    ),
+    (
+        "pkg-sparse-below-diagonal",
+        &[("[Row] B\nB 2.1p\nC -0.2p\n", "[Row] B\nA -0.2p\nB 2.1p\n")],
+    ),
+    (
+        "pkg-matrix-duplicate",
+        &[(
+            "[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n",
+            "[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n[Inductance Matrix] Full_matrix\n[Row] A\n1n\n",
+        )],
+    ),
+    (
+        "pkg-model-data-twice",
+        &[("[End Model Data]\n", "[End Model Data]\n[Model Data]\n[End Model Data]\n")],
+    ),
+    ("pkg-end-model-data-missing", &[("[End Model Data]\n", "")]),
+    (
+        "pkg-row-outside",
+        &[("[End Package Model]\n", "[End Package Model]\n[Row] A\n1n\n")],
+    ),
+    (
+        "pkg-keyword-unknown",
+        &[("[Model Data]\n", "[Vendor Thing] x\n[Model Data]\n")],
+    ),
+    ("pkg-model-undefined", &[("[Package Model] example_pkg", "[Package Model] other_pkg")]),
+    (
+        "pkg-sections",
+        &[(
+            PKG_DATA,
+            "[Number Of Sections] 2\n[Pin Numbers]\nA Len=0 L=1n/\nB Len=0 L=1n/\nC Len=0 L=1n/\n\
+             D Len=0 L=1n/\n",
+        )],
+    ),
+];
 
 /// Single edits of `linear.ibs`, which ibischk passes unedited.
 const VARIANTS: &[(&str, &[(&str, &str)])] = &[
@@ -957,39 +1067,53 @@ struct Case {
     bytes: Vec<u8>,
 }
 
-/// Each variant's name and text.
-fn variants() -> Vec<(String, String)> {
-    let edited = |name: &str, edits: &[(&str, &str)]| {
-        let mut text = LINEAR.to_owned();
-        for (from, to) in edits {
-            assert!(text.contains(from), "{name}: {from:?} is not in linear.ibs");
-            text = text.replace(from, to);
-        }
-        (name.to_owned(), text)
-    };
+/// Each variant's name and text, as `base` with `edits` applied.
+fn edited(base: &str, name: &str, edits: &[(&str, &str)]) -> (String, String) {
+    let mut text = base.to_owned();
+    for (from, to) in edits {
+        assert!(
+            text.contains(from),
+            "{name}: {from:?} is not in the base file"
+        );
+        text = text.replace(from, to);
+    }
+    (name.to_owned(), text)
+}
+
+/// The `linear.ibs` variants: the tables, then the `[Diff Pin]` cases.
+fn linear_variants() -> Vec<(String, String)> {
     let mut variants: Vec<_> = VARIANTS
         .iter()
-        .map(|(name, edits)| edited(name, edits))
+        .map(|(name, edits)| edited(LINEAR, name, edits))
         .collect();
     for (name, header, rows) in DIFF_VARIANTS {
         let pins = format!("{DIFF_PINS}{header}{rows}");
-        variants.push(edited(name, &[("A OUT Linear\n", &pins)]));
+        variants.push(edited(LINEAR, name, &[("A OUT Linear\n", &pins)]));
     }
     for model in ["POWER", "GND", "NC", "CIRCUITCALL"] {
         let pins = format!("A OUT Linear\nZ X {model}\n{DIFF_FOUR}A Z 0V 1ns\n");
         let name = format!("diff-reserved-{}", model.to_ascii_lowercase());
-        variants.push(edited(&name, &[("A OUT Linear\n", &pins)]));
+        variants.push(edited(LINEAR, &name, &[("A OUT Linear\n", &pins)]));
     }
     let before = format!("{DIFF_FOUR}A Z 0V 1ns\n[Pin]");
     variants.push(edited(
+        LINEAR,
         "diff-before-pin",
         &[("A OUT Linear\n", DIFF_PINS), ("[Pin]", &before)],
     ));
     variants
 }
 
-/// The fixtures, then one file per variant under the name `linear.ibs`, so
-/// that `[File Name]` stays true.
+/// The `package.ibs` variants: its `[Define Package Model]` edited.
+fn package_variants() -> Vec<(String, String)> {
+    PACKAGE_VARIANTS
+        .iter()
+        .map(|(name, edits)| edited(PACKAGE, name, edits))
+        .collect()
+}
+
+/// The fixtures, then one file per variant under its base's name, so that
+/// `[File Name]` stays true: `linear:<variant>` and `package:<variant>`.
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     let mut paths: Vec<_> =
@@ -1007,16 +1131,22 @@ fn cases() -> Vec<Case> {
         });
     }
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ibischk");
-    for (name, text) in variants() {
-        assert_ne!(text, LINEAR, "{name}: no edit applied");
-        fs::create_dir_all(root.join(&name)).unwrap();
-        let path = root.join(&name).join("linear.ibs");
-        fs::write(&path, &text).unwrap();
-        cases.push(Case {
-            name: format!("linear:{name}"),
-            path,
-            bytes: text.into_bytes(),
-        });
+    for (stem, variants) in [
+        ("linear", linear_variants()),
+        ("package", package_variants()),
+    ] {
+        for (name, text) in variants {
+            assert_ne!(text, LINEAR, "{name}: no edit applied");
+            assert_ne!(text, PACKAGE, "{name}: no edit applied");
+            fs::create_dir_all(root.join(&name)).unwrap();
+            let path = root.join(&name).join(format!("{stem}.ibs"));
+            fs::write(&path, &text).unwrap();
+            cases.push(Case {
+                name: format!("{stem}:{name}"),
+                path,
+                bytes: text.into_bytes(),
+            });
+        }
     }
     // The 94 rows after the last [Pullup] row make 101.
     let extra: String = (8..102).map(|v| format!("{v} 0 NA NA\n")).collect();
