@@ -795,6 +795,7 @@ fn mismatched_line(samples: usize) -> Netlist {
                 ..Node::default()
             },
         ],
+        pair: None,
         lines: vec![Line {
             from: "tx".into(),
             to: "rx".into(),

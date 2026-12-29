@@ -1,5 +1,5 @@
 //! Fixed-step transients for a chain of transmission lines, ideal or
-//! lossy, with at most one stub.
+//! lossy, with at most one stub, or for one coupled differential pair.
 //!
 //! The JSON fields use SI units. All elements at a node connect in parallel
 //! to ground. Omit loads for an open end, or set `r_ohm` to zero for a short.
@@ -35,6 +35,57 @@
 //! analysis of lossless transmission lines”, Proc. IEEE (1967), and H. W.
 //! Dommel, “Digital computer solution of electromagnetic transients in single-
 //! and multiphase networks”, IEEE Trans. Power Apparatus and Systems (1969).
+//!
+//! # Coupled pairs
+//!
+//! A [`Pair`] is a lossless, symmetric pair of coupled conductors, positive
+//! and negative, over ground. Voltages are node voltages to ground in volts,
+//! with `Vdiff = Vp − Vn` and `Vcm = (Vp + Vn)/2`. Two modes travel without
+//! mixing, each with its own impedance and delay. The odd mode, `+v` and
+//! `−v` on the conductors, sees `z_odd_ohm` from each conductor to ground
+//! and takes `delay_odd_s`; the differential impedance is `2·z_odd_ohm`.
+//! The even mode, `v` on both, sees `z_even_ohm` from each conductor and
+//! takes `delay_even_s`; the common-mode impedance is `z_even_ohm/2`.
+//! Coupled lines on a board have `z_odd_ohm < z_even_ohm`, but any two
+//! positive values are accepted, and equal ones are two uncoupled lines.
+//!
+//! `r_cross_ohm` is one resistor between the two `to` conductors. It draws
+//! no current in the even mode. With `Rg` from each of those conductors to
+//! ground, the odd-mode load is `Rg ∥ (r_cross_ohm/2)` and the even-mode
+//! load `Rg`, each reflecting `(R − Z)/(R + Z)` against its own mode.
+//!
+//! The one supported topology is a single pair and its four distinct nodes,
+//! with `lines` empty. Each node takes the same sources and shunt loads as
+//! on any link. Cascades, stubs, several pairs and IBIS buffers on a pair
+//! are refused with [`Error::Invalid`]. The run starts at rest. Fractional
+//! delays are handled per mode as for a single line.
+//!
+//! ```
+//! use ibis_si::link::simulate_json;
+//!
+//! // Opposite 1 V steps through 40 ohms into an 80 ohm differential pair,
+//! // terminated by 80 ohms across the far conductors.
+//! let link = r#"{
+//!   "step_s": 1e-10, "samples": 30,
+//!   "nodes": [
+//!     {"name":"txp", "source":{"volts":1.0, "r_ohm":40}},
+//!     {"name":"txn", "source":{"volts":-1.0, "r_ohm":40}},
+//!     {"name":"rxp"},
+//!     {"name":"rxn"}
+//!   ],
+//!   "lines": [],
+//!   "pair": {"from":["txp","txn"], "to":["rxp","rxn"],
+//!     "z_even_ohm":60, "z_odd_ohm":40,
+//!     "delay_even_s":1.2e-9, "delay_odd_s":1e-9, "r_cross_ohm":80}
+//! }"#;
+//! let wave: serde_json::Value = serde_json::from_slice(&simulate_json(link)?).unwrap();
+//! let at = |node: &str, k: usize| wave["volts"][node][k].as_f64().unwrap();
+//! // The difference arrives after the odd-mode delay, matched.
+//! assert_eq!(at("rxp", 9), 0.0);
+//! assert!((at("rxp", 10) - 0.5).abs() < 1e-12);
+//! assert!((at("rxn", 10) + 0.5).abs() < 1e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! # Lossy lines
 //!
@@ -167,6 +218,7 @@
 //!         Node { name: "rx".into(), ..Node::default() },
 //!     ],
 //!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(5e-9), rlgc: None }],
+//!     pair: None,
 //! };
 //! let wave = netlist.drive(Driver { node: "tx", model: &model, coefficients: &coefficients, start_s: 1e-9, package: None })?;
 //! // Both ends start at the low state's DC level, 0 V into an open line, and the receiver doubles the first wave 5 ns later.
@@ -264,6 +316,7 @@
 //!         Node { name: "rx".into(), ..Node::default() },
 //!     ],
 //!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(1e-9), rlgc: None }],
+//!     pair: None,
 //! };
 //! let receiver = Receiver { node: "rx", model: &model, corner: Corner::Typ, package: None, vinl: Some(0.8), vinh: Some(2.0) };
 //! // The clamp draws no current at 0 V, so the run starts from rest.
@@ -366,6 +419,7 @@
 //! #     step_s: 5e-10, samples: 16,
 //! #     nodes: vec![Node { name: "tx".into(), ..Node::default() }, Node { name: "rx".into(), ..Node::default() }],
 //! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(5e-9), rlgc: None }],
+//! #     pair: None,
 //! # };
 //! let rising = derive(&model, Corner::Typ, Edge::Rising)?;
 //! let falling = derive(&model, Corner::Typ, Edge::Falling)?;
@@ -421,7 +475,7 @@ pub const MAX_CROSSINGS: usize = 4096;
 pub const MAX_BITS: usize = 1_000_000;
 
 /// A connected chain or tee with 2 to 64 distinct nodes, or with a
-/// [`Driver`], 1 to 64.
+/// [`Driver`], 1 to 64; or one coupled [`Pair`] between four nodes.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Netlist {
@@ -430,6 +484,34 @@ pub struct Netlist {
     pub samples: usize,
     pub nodes: Vec<Node>,
     pub lines: Vec<Line>,
+    /// A coupled differential pair. It is then the whole link: `nodes` are
+    /// its four conductor ends and `lines` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Pair>,
+}
+
+/// A lossless symmetric coupled segment between two conductors' ends. See
+/// the module documentation for the convention and the supported topology.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pair {
+    /// The nodes of the positive and negative conductors at one end.
+    pub from: [String; 2],
+    /// The nodes of the same conductors, in the same order, at the other end.
+    pub to: [String; 2],
+    /// Positive even-mode impedance in ohms, of each conductor to ground
+    /// when both carry the same signal.
+    pub z_even_ohm: f64,
+    /// Positive odd-mode impedance in ohms, of each conductor to ground
+    /// when they carry opposite signals.
+    pub z_odd_ohm: f64,
+    /// One-way transit time of the even mode in seconds, at least one step.
+    pub delay_even_s: f64,
+    /// One-way transit time of the odd mode in seconds, at least one step.
+    pub delay_odd_s: f64,
+    /// Positive resistance in ohms between the two `to` conductors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_cross_ohm: Option<f64>,
 }
 
 /// A connection point with optional parallel loads and a Thévenin driver.

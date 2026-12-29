@@ -11,7 +11,10 @@ The Rust library now simulates ideal and lossy transmission lines with
 Thévenin drivers and lumped R, L and C loads. A lossy line is given by
 its per-length R, L, G and C and its length, with an optional skin effect
 and dielectric loss tangent, both causal. The [link module](ibis-si/src/link/mod.rs)
-includes runnable JSON examples. A report holds up to 1,000,000 voltage
+includes runnable JSON examples. One lossless symmetric coupled pair, with
+its even- and odd-mode impedances and delays and an optional resistor across
+the far conductors, simulates with sources and lumped loads; IBIS buffers on
+a pair are not yet supported. A report holds up to 1,000,000 voltage
 values across all pins and the dies behind packages. Larger requests
 return an error. From Rust, a buffer's derived coefficients can drive one
 node with a single edge or a pattern of up to 1,000,000 bits at a unit
@@ -196,7 +199,9 @@ It does not parse Touchstone, convert network parameters or fit macromodels. Tho
 
 Link tests check reflection amplitudes, reactive loads, arrival times and
 stored energy. They also compare both ends of a mismatched line against an
-external `ngspice` run. Lossy-line tests check that a line without loss is
+external `ngspice` run. Coupled-pair tests check each mode's bounce diagram
+and compare all four conductor ends of a mismatched pair with `ngspice`'s
+coupled-line (`CPL`) model. Lossy-line tests check that a line without loss is
 the ideal line, that series resistance and shunt conductance settle by Ohm's
 law and the line equations, including as the start of a driven link, that
 an RC-dominated line follows the diffusion solution and a low-loss line its

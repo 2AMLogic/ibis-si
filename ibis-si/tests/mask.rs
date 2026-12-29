@@ -462,6 +462,7 @@ fn lossy_pulse(ui_s: f64, per_ui: usize) -> Vec<f64> {
                 ..node("rx")
             },
         ],
+        pair: None,
         lines: vec![Line {
             from: "tx".into(),
             to: "rx".into(),
