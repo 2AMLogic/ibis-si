@@ -13,8 +13,11 @@ its per-length R, L, G and C and its length, with an optional skin effect
 and dielectric loss tangent, both causal. The [link module](ibis-si/src/link/mod.rs)
 includes runnable JSON examples. One lossless symmetric coupled pair, with
 its even- and odd-mode impedances and delays and an optional resistor across
-the far conductors, simulates with sources and lumped loads; IBIS buffers on
-a pair are not yet supported. A report holds up to 1,000,000 voltage
+the far conductors, simulates with sources and lumped loads. From Rust, a
+parsed `[Diff Pin]` pair can drive it with complementary IBIS buffers, the
+non-inverting launch skewed by `tdelay`, into a pair of receivers reported as
+`Vp − Vn` and common mode with the crossings of `±vdiff`. A report holds up
+to 1,000,000 voltage
 values across all pins and the dies behind packages. Larger requests
 return an error. From Rust, a buffer's derived coefficients can drive one
 node with a single edge or a pattern of up to 1,000,000 bits at a unit

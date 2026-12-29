@@ -67,6 +67,14 @@ impl<'a> Placed<'a, 'a> {
         })
     }
 
+    /// Delay a pattern's launch of bit 0 to `delay_s`.
+    pub(super) fn delayed(mut self, delay_s: f64) -> Self {
+        if let Trace::Pattern(schedule) = &mut self.trace {
+            schedule.start_s = delay_s;
+        }
+        self
+    }
+
     pub(super) fn pattern(
         driver: &PatternDriver<'a>,
         package: Option<Package>,
@@ -116,20 +124,18 @@ impl<'a> Link<'a> {
     pub(super) fn new(
         net: &Netlist,
         channels: &[Channel],
-        driver: Option<Placed<'a, '_>>,
+        drivers: Vec<Placed<'a, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Self, Error> {
         let count = net.nodes.len();
         // Without a buffer two nodes make a link; with one, a lone node is
         // the buffer's load alone.
-        let (minimum, expected) = match driver {
-            Some(_) => (1, "expected 1–64 nodes and one fewer line than nodes"),
-            None => (2, "expected 2–64 nodes and one fewer line than nodes"),
+        let (minimum, expected) = if drivers.is_empty() {
+            (2, "expected 2–64 nodes and one fewer line than nodes")
+        } else {
+            (1, "expected 1–64 nodes and one fewer line than nodes")
         };
         if net.pair.is_some() {
-            if driver.is_some() || !receivers.is_empty() {
-                return Err(Invalid("buffers on a coupled pair are not supported"));
-            }
             if !channels.is_empty() {
                 return Err(Invalid("channels on a coupled pair are not supported"));
             }
@@ -158,7 +164,7 @@ impl<'a> Link<'a> {
             }
         }
         let packages = || {
-            driver
+            drivers
                 .iter()
                 .filter_map(|d| d.package)
                 .chain(receivers.iter().filter_map(|r| r.package))
@@ -265,7 +271,10 @@ impl<'a> Link<'a> {
             dt,
             receivers: Vec::new(),
         };
-        let driven = driver.map(|d| link.attach(net, d)).transpose()?;
+        let driven = drivers
+            .into_iter()
+            .map(|d| link.attach(net, d))
+            .collect::<Result<Vec<_>, _>>()?;
         for receiver in receivers {
             if ![receiver.vinl, receiver.vinh]
                 .into_iter()
@@ -295,10 +304,13 @@ impl<'a> Link<'a> {
             ));
         }
         link.clusters = Cluster::all(&link.nodes, &link.channels)?;
+        if let Some(pair) = &mut link.pair {
+            pair.cluster(&link.nodes)?;
+        }
         // A driven link starts from its operating point. Without a driver
         // the link rests at zero unless some die draws current there.
-        if driven.is_some() || link.draws_at_zero()? {
-            link.settle(driven)?;
+        if !driven.is_empty() || link.draws_at_zero()? {
+            link.settle(&driven)?;
         }
         Ok(link)
     }
@@ -396,7 +408,7 @@ impl<'a> Link<'a> {
     /// die behind a resistance sits at the voltage its own tables give.
     /// Each line holds the waves of the current it carries, capacitors
     /// are charged and an inductor biased.
-    fn settle(&mut self, driver: Option<usize>) -> Result<(), Error> {
+    fn settle(&mut self, drivers: &[usize]) -> Result<(), Error> {
         // Two elements that are shorts at DC would share one current.
         let sinks: Vec<usize> = self
             .nodes
@@ -405,13 +417,16 @@ impl<'a> Link<'a> {
             .filter(|(_, n)| n.is_sink())
             .map(|(j, _)| j)
             .collect();
-        if self.channels.is_empty() && sinks.len() > 1 {
+        // A pair's two conductors are separate circuits at DC, which
+        // `solve_network` checks one by one.
+        if self.pair.is_none() && self.channels.is_empty() && sinks.len() > 1 {
             return Err(Invalid(
                 "a driven link allows at most one short, ideal source or inductor",
             ));
         }
-        let shorts =
-            self.channels.is_empty() && self.lines.iter().all(|segment| segment.dc().is_none());
+        let shorts = self.pair.is_none()
+            && self.channels.is_empty()
+            && self.lines.iter().all(|segment| segment.dc().is_none());
         let g: f64 = self.nodes.iter().map(|n| n.g_dc).sum();
         let count = self.nodes.len();
         let voltages = match sinks.first() {
@@ -421,7 +436,8 @@ impl<'a> Link<'a> {
                 }
                 vec![0.0; count]
             }
-            None if shorts => vec![self.solve_dc(g, driver)?; count],
+            // Two drivers are attached only to a pair, never here.
+            None if shorts => vec![self.solve_dc(g, drivers.first().copied())?; count],
             _ => self.solve_network(&sinks)?,
         };
         // What each node draws at its voltage: its resistive loads, at a
@@ -458,6 +474,13 @@ impl<'a> Link<'a> {
                     .sum::<f64>();
             }
         }
+        if let Some(pair) = &self.pair {
+            if let Some((a, b, g)) = pair.cross_dc() {
+                let current = g * (voltages[a] - voltages[b]);
+                draw[a] += current;
+                draw[b] -= current;
+            }
+        }
         // Root each tree of lines at its sink, or else at the driver, so
         // that each line carries the draw of the node hanging off it and that
         // node's subtree: the children accumulate into their parents, leaves
@@ -465,7 +488,7 @@ impl<'a> Link<'a> {
         let roots = sinks
             .iter()
             .copied()
-            .chain(driver)
+            .chain(drivers.iter().copied())
             .chain(0..self.nodes.len());
         let (order, parent) = self.forest(roots);
         for &j in order.iter().rev() {
@@ -504,6 +527,14 @@ impl<'a> Link<'a> {
                 [i, -i]
             });
             segment.rest(volts, currents);
+        }
+        if let Some(pair) = &mut self.pair {
+            let currents = pair.ends[0]
+                .iter()
+                .zip(&pair.ends[1])
+                .map(|(&a, &b)| if parent[a] == b { -draw[a] } else { draw[b] })
+                .collect::<Vec<_>>();
+            pair.rest(&voltages, [currents[0], currents[1]]);
         }
         Ok(())
     }
@@ -595,7 +626,7 @@ impl<'a> Link<'a> {
             },
         };
         if let Some(pair) = &mut self.pair {
-            pair.step(&mut self.nodes, k).map_err(failure)?;
+            pair.step(&mut self.nodes, k, time_s).map_err(failure)?;
         } else {
             // Read every port before writing any new waves, even at one-step delays.
             for line in &mut self.lines {
@@ -748,6 +779,15 @@ impl<'a> Link<'a> {
                 }
             }
         }
+        // A pair's conductor is a short from end to end at DC.
+        for (a, b) in self.pair.iter().flat_map(Coupled::conductors) {
+            let (keep, merge) = (group[a], group[b]);
+            for g in &mut group {
+                if *g == merge {
+                    *g = keep;
+                }
+            }
+        }
         let mut row_of = vec![usize::MAX; count];
         let mut rows = 0;
         for &g in &group {
@@ -788,6 +828,17 @@ impl<'a> Link<'a> {
                 }
             }
         }
+        let cross = self
+            .pair
+            .as_ref()
+            .and_then(Coupled::cross_dc)
+            .map(|(a, b, g)| ([row(a), row(b)], g));
+        if let Some(([p, q], y)) = cross {
+            for (g, other) in [(p, q), (q, p)] {
+                linear[g][g] += y;
+                linear[g][other] -= y;
+            }
+        }
         // Each die outside the pinned groups, as the current it draws at
         // its pin. A die in the pinned group sits at zero.
         let mut pieces = Vec::new();
@@ -803,7 +854,7 @@ impl<'a> Link<'a> {
             pieces.extend(Piece::new(die, row(j), die.trace.start_state(), series)?);
         }
         // A pin with no DC path to anything rests at zero.
-        if !self.channels.is_empty() {
+        if !self.channels.is_empty() || self.pair.is_some() {
             for g in 0..rows {
                 let isolated = linear[g].iter().all(|&y| y == 0.0)
                     && pieces.iter().all(|piece| piece.row != g);
@@ -862,6 +913,15 @@ impl<'a> Link<'a> {
                     }
                 }
             }
+            if let Some(([p, q], y)) = cross {
+                for (g, other) in [(p, q), (q, p)] {
+                    if !pinned[g] {
+                        let term = y * (v[g] - v[other]);
+                        residual[g] += term;
+                        rounding[g] += term.abs();
+                    }
+                }
+            }
             for piece in &pieces {
                 let g = piece.row;
                 let current = piece.at(v[g]);
@@ -912,8 +972,8 @@ impl<'a> Link<'a> {
     /// own.
     fn forest(&self, roots: impl Iterator<Item = usize>) -> (Vec<usize>, Vec<usize>) {
         let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
-        for line in &self.lines {
-            let [a, b] = line.ends();
+        let lines = self.lines.iter().map(|line| line.ends().into());
+        for (a, b) in lines.chain(self.pair.iter().flat_map(Coupled::conductors)) {
             neighbours[a].push(b);
             neighbours[b].push(a);
         }
@@ -1142,7 +1202,16 @@ impl<'a> Junction<'a> {
     }
 }
 
-/// The nodes that channels join, solved together at each step. The linear
+/// The linear coupling of a pair's two nodes at one end, beyond what each
+/// node's own `g` holds: `diagonal` adds to each, `between` joins them.
+struct Coupling {
+    nodes: [usize; 2],
+    diagonal: f64,
+    between: f64,
+}
+
+/// The nodes that channels, or one end of a pair with buffers, join, solved
+/// together at each step. The linear
 /// part of their KCL, `M·v = b` less the dies' currents, has a constant
 /// matrix, so its inverse is found once. The unknowns are the free pins and
 /// then each die behind a series element.
@@ -1187,7 +1256,7 @@ impl Cluster {
         }
         groups
             .into_iter()
-            .map(|(members, list)| Self::new(nodes, channels, members, list))
+            .map(|(members, list)| Self::new(nodes, channels, members, list, None))
             .collect()
     }
 
@@ -1196,6 +1265,7 @@ impl Cluster {
         channels: &[Stepper],
         members: Vec<usize>,
         list: Vec<usize>,
+        coupling: Option<Coupling>,
     ) -> Result<Self, Error> {
         let free: Vec<usize> = members
             .iter()
@@ -1227,6 +1297,23 @@ impl Cluster {
                 }
             }
         }
+        if let Some(Coupling {
+            nodes: [p, q],
+            diagonal,
+            between,
+        }) = coupling
+        {
+            for (a, b) in [(p, q), (q, p)] {
+                let Some(i) = row(a) else {
+                    continue;
+                };
+                m[i][i] += diagonal;
+                match row(b) {
+                    Some(k) => m[i][k] += between,
+                    None => held[i].push((b, between)),
+                }
+            }
+        }
         let mut dies = Vec::new();
         let mut next = free.len();
         for (i, &j) in free.iter().enumerate() {
@@ -1247,7 +1334,7 @@ impl Cluster {
         }
         if !positive_definite(&m, 0.0, 1e-12) {
             return Err(Invalid(
-                "nodes joined by a channel have no conductance to ground: their voltages are undetermined",
+                "coupled nodes have no conductance to ground: their voltages are undetermined",
             ));
         }
         let inverse = invert(&m).ok_or(Error::NonFinite)?;
@@ -1435,8 +1522,27 @@ impl Cluster {
                 residual[piece.row] -= piece.at(v[piece.row]);
                 jacobian[piece.row][piece.row] += piece.slope();
             }
+            // A residual within the rounding of its terms is a solution.
+            // One on a table point can otherwise step back and forth across
+            // it without the whole step ever fitting. A die's current is
+            // interpolated from table points that can dwarf it.
+            let settled = residual.iter().enumerate().all(|(row, r)| {
+                let linear: f64 = self.seen[row]
+                    .iter()
+                    .zip(&v)
+                    .map(|(g, v)| (g * v).abs())
+                    .sum();
+                let tables: f64 = pieces
+                    .iter()
+                    .filter(|piece| piece.row == row)
+                    .flat_map(|piece| &piece.ys)
+                    .fold(0.0, |largest, y| y.abs().max(largest));
+                r.abs() <= (supply[row].abs() + linear + tables) * (16.0 * f64::EPSILON)
+            });
             let delta = solve_linear(jacobian, &residual).ok_or(StepFailure::NoSolution)?;
-            if advance_pieces(&mut pieces, &mut v, &delta).ok_or(StepFailure::NoSolution)? {
+            if advance_pieces(&mut pieces, &mut v, &delta).ok_or(StepFailure::NoSolution)?
+                || settled
+            {
                 return Ok(v);
             }
         }
@@ -1646,7 +1752,7 @@ impl<'a> Trace<'a> {
                     coefficients.at(time - start_s + coefficients.start_s)
                 }
             }
-            Self::Pattern(schedule) => schedule.at(time),
+            Self::Pattern(schedule) => schedule.at(time - schedule.start_s),
         }
     }
 }
@@ -1809,6 +1915,8 @@ impl<'a> SwitchingEdge<'a> {
 /// The transitions of a bit pattern, in order of playback time.
 struct Schedule<'a> {
     corner: Corner,
+    /// The simulation time at which bit 0 launches.
+    start_s: f64,
     /// The first bit's ideal state, before any transition.
     start_state: (f64, f64),
     transitions: Vec<Transition<'a>>,
@@ -1828,6 +1936,7 @@ impl<'a> Schedule<'a> {
         }
         Self {
             corner: rising.corner,
+            start_s: 0.0,
             start_state: if bits[0] {
                 falling.start_state()
             } else {
@@ -2029,6 +2138,11 @@ struct Coupled {
     /// What each conductor's line adds from its node to ground beyond the
     /// node's own `g`, which holds the diagonal: `(G_even − G_odd)/2`.
     mutual: f64,
+    /// The cross resistor's conductance, zero without one.
+    cross: f64,
+    /// The joint solve of each end that has a buffer; an end without one
+    /// is linear and solved in closed form.
+    buffered: [Option<Cluster>; 2],
     even: Delay,
     odd: Delay,
 }
@@ -2076,19 +2190,72 @@ impl Coupled {
             ends,
             between: [-mutual, cross - mutual],
             mutual,
+            cross,
+            buffered: [None, None],
             even,
             odd,
         })
     }
 
-    fn step(&mut self, nodes: &mut [Junction], k: usize) -> Result<(), StepFailure> {
+    /// Set up the joint solve of the ends that have buffers, once attached.
+    fn cluster(&mut self, nodes: &[Junction]) -> Result<(), Error> {
+        for (side, (&ends, cluster)) in self.ends.iter().zip(&mut self.buffered).enumerate() {
+            if ends.iter().all(|&j| nodes[j].die.is_none()) {
+                continue;
+            }
+            let cross = if side == 1 { self.cross } else { 0.0 };
+            let coupling = Coupling {
+                nodes: ends,
+                diagonal: cross,
+                between: self.mutual - cross,
+            };
+            *cluster = Some(Cluster::new(
+                nodes,
+                &[],
+                ends.to_vec(),
+                Vec::new(),
+                Some(coupling),
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Each conductor's two end nodes.
+    fn conductors(&self) -> [(usize, usize); 2] {
+        let [[p, n], [far_p, far_n]] = self.ends;
+        [(p, far_p), (n, far_n)]
+    }
+
+    /// The cross resistor's nodes and conductance, if there is one.
+    fn cross_dc(&self) -> Option<(usize, usize, f64)> {
+        let [p, n] = self.ends[1];
+        (self.cross > 0.0).then_some((p, n, self.cross))
+    }
+
+    /// Hold both modes at the operating point: each conductor's voltage and
+    /// the current into it at the `from` end.
+    fn rest(&mut self, voltages: &[f64], [i_p, i_n]: [f64; 2]) {
+        let [v_p, v_n] = self.ends[0].map(|j| 0.5 * voltages[j]);
+        let even = v_p + v_n;
+        self.even.rest([even; 2], 0.5 * i_p + 0.5 * i_n);
+        let odd = v_p - v_n;
+        self.odd.rest([odd; 2], 0.5 * i_p - 0.5 * i_n);
+    }
+
+    fn step(&mut self, nodes: &mut [Junction], k: usize, time_s: f64) -> Result<(), StepFailure> {
         // Read both modes' ports before writing any new waves.
         let (even, odd) = (self.even.receive(), self.odd.receive());
         for (side, &[p, n]) in self.ends.iter().enumerate() {
             nodes[p].incoming_i += even[side] + odd[side];
             nodes[n].incoming_i += even[side] - odd[side];
         }
-        for (&[p, n], &between) in self.ends.iter().zip(&self.between) {
+        for ((&[p, n], &between), cluster) in
+            self.ends.iter().zip(&self.between).zip(&mut self.buffered)
+        {
+            if let Some(cluster) = cluster {
+                cluster.solve(nodes, &mut [], k, time_s)?;
+                continue;
+            }
             let ends = [&nodes[p], &nodes[n]];
             let [v_p, v_n] = solve_pair(ends, ends.map(|node| node.g + self.mutual), between, k)?;
             for (i, v) in [(p, v_p), (n, v_n)] {
@@ -2719,7 +2886,7 @@ mod tests {
         let tol = initial * 1e-12;
         for delay_steps in [10.0, 10.25] {
             net.lines[0].delay_s = Some(delay_steps * net.step_s);
-            let mut link = Link::new(&net, &[], None, &[]).unwrap();
+            let mut link = Link::new(&net, &[], Vec::new(), &[]).unwrap();
             let mut previous = initial;
             for k in 0..net.samples {
                 let (tx, _) = link.step(k).unwrap().next().unwrap();
