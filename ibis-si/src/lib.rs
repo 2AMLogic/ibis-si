@@ -14,7 +14,8 @@
 //! [`eye`] module measures the eye of a bit pattern or estimates the worst case
 //! from a pulse response, and the [`equalize`] module applies transmit and
 //! receive equalization to a pulse response and searches settings for the best
-//! eye.
+//! eye. [`eye::mask`] checks an eye against a mask, including the USB 2.0
+//! high-speed templates.
 
 pub mod buffer;
 pub mod check;
