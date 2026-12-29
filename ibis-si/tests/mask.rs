@@ -1,6 +1,7 @@
 use ibis_si::equalize::{self, Ctle, Dfe, Ffe};
 use ibis_si::eye::mask::{
-    usb_high_speed, Boundary, Error, Extremes, Eye, Mask, Report, Template, Vertex, MAX_VIOLATIONS,
+    usb_full_speed, usb_high_speed, Boundary, Error, Extremes, Eye, Mask, Report, Template, Vertex,
+    MAX_VIOLATIONS,
 };
 use ibis_si::eye::{self, MeasuredPhase, WaveformRequest};
 use ibis_si::link::{Line, Netlist, Node, Rlgc, Skin, Source};
@@ -74,6 +75,27 @@ fn assert_worst(report: &Report, phase: f64, clearance: f64, voltage: f64, bound
     assert!((worst.clearance_v - clearance).abs() < CLOSE, "{worst:?}");
     assert!((worst.voltage_v - voltage).abs() < CLOSE, "{worst:?}");
     assert_eq!(worst.boundary, boundary);
+}
+
+/// Whether `found` is `outline` from any starting vertex, either way round.
+fn same_cycle(found: &[Vertex], outline: &[Vertex]) -> bool {
+    let n = outline.len();
+    let near = |a: &Vertex, b: &Vertex| {
+        (a.phase_ui - b.phase_ui).abs() < CLOSE && (a.voltage_v - b.voltage_v).abs() < CLOSE
+    };
+    found.len() == n
+        && (0..n).any(|start| {
+            [false, true].into_iter().any(|back| {
+                (0..n).all(|i| {
+                    let j = if back {
+                        (start + n - i) % n
+                    } else {
+                        (start + i) % n
+                    };
+                    near(&found[i], &outline[j])
+                })
+            })
+        })
 }
 
 #[test]
@@ -435,6 +457,84 @@ fn the_nominal_bit_center_is_half_a_ui() {
         .unwrap();
     assert!((report.worst.phase_ui - 0.5).abs() < 1e-9, "{report:?}");
     assert!((report.worst.clearance_v + 0.05).abs() < 1e-9, "{report:?}");
+}
+
+/// The USB-IF full-speed template of Compliance Update 93 in chart order,
+/// as (ns from the nominal bit boundary, V), with its rails.
+#[test]
+fn usb_full_speed_template_matches_the_published_outline() {
+    #[rustfmt::skip]
+    let chart = [
+        (8.20, 1.65), (21.15, 2.50), (69.93, 2.50),
+        (75.13, 1.65), (69.93, 0.80), (21.15, 0.80),
+    ];
+    // Phase 0 is the nominal bit boundary of the 12 Mb/s unit interval.
+    let ui_ns = 1e9 / 12e6;
+    let outline: Vec<Vertex> = chart
+        .iter()
+        .map(|&(t_ns, v)| vertex(t_ns / ui_ns, v))
+        .collect();
+    let mask = usb_full_speed();
+    assert_eq!(mask.lower_rail_v, Some(-0.90));
+    assert_eq!(mask.upper_rail_v, Some(4.40));
+    assert_eq!(mask.polygon.len(), outline.len());
+    assert!(same_cycle(&mask.polygon, &outline), "{:?}", mask.polygon);
+}
+
+/// A 12 Mb/s D+ trace in volts against ground at the probe point, eight
+/// samples per UI and flat at the levels given, folded by
+/// `WaveformRequest::envelopes` and checked against the full-speed mask.
+#[test]
+fn a_full_speed_waveform_eye_passes_through_the_template() {
+    let bits = [false, true, false, true, false];
+    let ui_s = 1.0 / 12e6;
+    let mask = usb_full_speed();
+    let check = |low: f64, high: f64| {
+        let samples: Vec<f64> = bits
+            .iter()
+            .flat_map(|&bit| [if bit { high } else { low }; 8])
+            .collect();
+        let request = WaveformRequest {
+            samples: &samples,
+            bits: &bits,
+            step_s: ui_s / 8.0,
+            ui_s,
+            first_sample_s: 0.0,
+            alignment_delay_s: 0.0,
+            skip_bits: 1,
+            threshold_v: 1.8,
+        };
+        mask.check(&request.envelopes(0.0).unwrap().eye(ui_s, 0.0))
+            .unwrap()
+    };
+    // The shoulder where the ones must clear 2.50 V and the zeros 0.80 V.
+    let shoulder = 21.15 / (1e9 / 12e6);
+
+    let pass = check(0.3, 3.3);
+    assert!(pass.pass, "{pass:?}");
+    assert_worst(&pass, shoulder, 0.5, 0.3, Boundary::Zero);
+
+    // Contact with the polygon fails, from above and from below.
+    let high = check(0.3, 2.50);
+    assert!(!high.pass, "{high:?}");
+    assert_worst(&high, shoulder, 0.0, 2.50, Boundary::One);
+    let low = check(0.80, 3.3);
+    assert!(!low.pass, "{low:?}");
+    assert_worst(&low, shoulder, 0.0, 0.80, Boundary::Zero);
+
+    // Each rail is touched in passing, and crossed beyond the tolerance.
+    let top = check(0.3, 4.40);
+    assert!(top.pass, "{top:?}");
+    assert_worst(&top, 0.0, 0.0, 4.40, Boundary::UpperRail);
+    let over = check(0.3, 4.41);
+    assert!(!over.pass, "{over:?}");
+    assert_worst(&over, 0.0, -0.01, 4.41, Boundary::UpperRail);
+    let bottom = check(-0.90, 3.3);
+    assert!(bottom.pass, "{bottom:?}");
+    assert_worst(&bottom, 0.0, 0.0, -0.90, Boundary::LowerRail);
+    let under = check(-0.91, 3.3);
+    assert!(!under.pass, "{under:?}");
+    assert_worst(&under, 0.0, -0.01, -0.91, Boundary::LowerRail);
 }
 
 /// The far end of 3 m of lossy line into a matched load, from a 1 UI pulse

@@ -125,9 +125,12 @@ eye against a convex keep-out polygon and optional voltage rails, and reports
 pass or fail, the least signed clearance with its phase and voltage, and at
 most 16 violating phases with the full count. `usb_high_speed` gives the four
 required USB 2.0 high-speed templates, in differential volts at the test
-plane, with the transmit rails of the DC Resistance ECN. A pass describes the
-supplied signal against the template's geometry; it is not certification or a
-receiver test. Full-speed templates are not provided.
+plane, with the transmit rails of the DC Resistance ECN. `usb_full_speed`
+gives the USB 2.0 full-speed transmit template of USB-IF Compliance Update
+93, for one conductor in volts against ground at the probe point of the
+USB-IF setup. A pass describes the supplied signal against the template's
+geometry; it is not certification, a receiver test, or any of the other
+criteria the USB-IF procedure judges.
 
 ## Inspect an IBIS file
 
