@@ -244,6 +244,15 @@ pub struct AddedSubmodel {
     pub submodel: Submodel,
 }
 
+/// An `[Add Submodel]` row whose `[Submodel]` is absent or has no
+/// `Submodel_type` the specification lists. It is kept so that a simulation
+/// refuses the model rather than leave out what it declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnresolvedSubmodel {
+    pub name: String,
+    pub mode: SubmodelMode,
+}
+
 /// The parts of a `[Model]` that the checker and the buffer module read. An
 /// absent keyword is `None` or an empty list.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -278,6 +287,8 @@ pub struct Model {
     /// submodel removed, and [`crate::link`] adds the ones that apply to a
     /// buffer's state.
     pub submodels: Vec<AddedSubmodel>,
+    /// The `[Add Submodel]` rows that name no usable `[Submodel]`.
+    pub unresolved_submodels: Vec<UnresolvedSubmodel>,
 }
 
 impl Model {
@@ -291,6 +302,18 @@ impl Model {
     /// non-driving state when `driving` is false.
     pub fn submodels(&self, driving: bool) -> impl Iterator<Item = &AddedSubmodel> {
         self.submodels.iter().filter(move |added| {
+            if driving {
+                added.mode.driving()
+            } else {
+                added.mode.non_driving()
+            }
+        })
+    }
+
+    /// The first unresolved row that applies to the buffer in its `driving`
+    /// state, or in its non-driving state when `driving` is false.
+    pub fn unresolved_submodel(&self, driving: bool) -> Option<&UnresolvedSubmodel> {
+        self.unresolved_submodels.iter().find(|added| {
             if driving {
                 added.mode.driving()
             } else {

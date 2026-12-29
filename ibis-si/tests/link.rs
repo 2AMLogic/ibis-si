@@ -1,4 +1,4 @@
-use ibis_si::buffer::{derive_with_ramp, Error as BufferError, Missing};
+use ibis_si::buffer::{derive_with_ramp, drive, Error as BufferError, Load, Missing};
 use ibis_si::check::{Edge, TableKind};
 use ibis_si::link::{
     simulate_json, Driver, Error, Line, Netlist, Node, Package, Pair, Receiver, Source, Waveform,
@@ -1215,7 +1215,8 @@ fn a_triggered_clamp_follows_its_pulse_table_in_closed_form() {
     // within a step, holds it to 10 ns and returns by 11 ns, and the clamp
     // moves by the offset. The crossing is interpolated between the
     // midpoints of the samples either side of it, at the fraction `f` of a
-    // step, so sample 20 finds the pulse `(11 − f)` ns old, `f` of the way
+    // step, and sample 10, which holds it, is already `(1 − f)` ns into
+    // the pulse's 1 ns rise. Sample 20 finds the pulse `(11 − f)` ns old, `f` of the way
     // back, and the knee moved by `f` times the offset. The solver finds a
     // linear segment's root to rounding; 1e-9 V covers it.
     let tolerance = 1e-9;
@@ -1248,9 +1249,10 @@ fn a_triggered_clamp_follows_its_pulse_table_in_closed_form() {
         let unshifted = level(knee);
         let held = level(knee + offset);
         let fraction = trigger / unshifted;
+        let started = level(knee + offset * (1.0 - fraction));
         let returned = level(knee + offset * fraction);
         for (sample, expected) in [
-            (10, unshifted),
+            (10, started),
             (11, held),
             (15, held),
             (19, held),
@@ -1282,6 +1284,86 @@ fn a_triggered_clamp_follows_its_pulse_table_in_closed_form() {
             serde_json::to_vec(&wave).unwrap(),
             serde_json::to_vec(&again).unwrap()
         );
+    }
+}
+
+#[test]
+fn a_trigger_moves_its_clamp_in_the_sample_that_reaches_it_on_every_path() {
+    // The case above through a series package, where the die is solved
+    // apart from its pin, and through an uncoupled 50 ohm pair, where the
+    // two receivers are solved together. The die sees `volts` behind
+    // `50 + r` ohms, and sample 10 is already `(1 − f)` ns into the rise.
+    let (volts, trigger, offset, knee) = (5.0, 2.0, -1.0, 3.3);
+    let model = Model {
+        submodels: vec![dynamic_clamp(
+            "clamp",
+            SubmodelMode::All,
+            TableKind::PowerClamp,
+            ohmic_clamp(TableKind::PowerClamp),
+            Some((trigger, pulse(offset))),
+        )],
+        ..bare(3.3)
+    };
+    // The die voltage and the pin voltage with the knee at `knee`.
+    let level = |r: f64, knee: f64| {
+        let ratio = (50.0 + r) / 20.0;
+        let die = (volts + ratio * knee) / (1.0 + ratio);
+        (die, volts - 50.0 * (die - knee) / 20.0)
+    };
+    let expected = |r: f64| {
+        let fraction = trigger / level(r, knee).0;
+        level(r, knee + offset * (1.0 - fraction)).1
+    };
+    let package = Package {
+        r_ohm: 30.0,
+        ..Package::default()
+    };
+    let net = driven_line(volts);
+    let wave = net
+        .simulate_with(None, &[receiver("rx", &model, Some(package))])
+        .unwrap();
+    check(&wave, "rx", 10, expected(30.0), 1e-9);
+    check(&wave, "rx", 11, level(30.0, knee + offset).1, 1e-9);
+
+    let mut pair = driven_line(volts);
+    pair.lines.clear();
+    let second = Node {
+        source: pair.nodes[0].source,
+        ..node("txn")
+    };
+    pair.nodes.extend([second, node("rxn")]);
+    pair.pair = Some(Pair {
+        from: ["tx".into(), "txn".into()],
+        to: ["rx".into(), "rxn".into()],
+        z_even_ohm: 50.0,
+        z_odd_ohm: 50.0,
+        delay_even_s: 1e-8,
+        delay_odd_s: 1e-8,
+        r_cross_ohm: None,
+    });
+    let both = [receiver("rx", &model, None), receiver("rxn", &model, None)];
+    for receivers in [&both[..1], &both[..]] {
+        let wave = pair.simulate_with(None, receivers).unwrap();
+        for r in receivers {
+            check(&wave, r.node, 10, expected(0.0), 1e-9);
+            check(&wave, r.node, 11, level(0.0, knee + offset).1, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn an_add_submodel_row_without_its_submodel_is_refused_not_dropped() {
+    let text = "[IBIS Ver] 7.2\n[Model] M\nModel_type I/O\nC_comp 1p NA NA\n\
+                [Voltage Range] 3.3 NA NA\n[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n\
+                [Add Submodel]\nMissing All\n[End]\n";
+    let file = parse(text.as_bytes()).unwrap();
+    let model = file.models[0].model(&file.submodels);
+    let result = driven_line(1.0).simulate_with(None, &[receiver("rx", &model, None)]);
+    match result {
+        Err(Error::UnresolvedSubmodel { name, driving }) => {
+            assert_eq!((name.as_str(), driving), ("Missing", false));
+        }
+        other => panic!("expected an unresolved submodel, got {other:?}"),
     }
 }
 
@@ -1701,4 +1783,20 @@ fn coupled_pair_rejects_invalid_parameters_and_topologies() {
     });
     // Four nodes and no lines is not a link without a pair.
     rejected(&|net| net.pair = None);
+}
+
+#[test]
+fn driving_a_buffer_alone_refuses_a_submodel_that_applies_to_it() {
+    let file = parse(include_str!("fixtures/submodel.ibs").as_bytes()).unwrap();
+    let mut model = file.models[0].model(&file.submodels);
+    let coefficients = derive_with_ramp(&model, Corner::Typ, Edge::Rising).unwrap();
+    let load = Load {
+        r_ohm: 50.0,
+        volts: 0.0,
+        c_f: None,
+    };
+    let refused = drive(&model, &coefficients, load, 1e-10, 8);
+    assert_eq!(refused, Err(BufferError::Submodel("Dyn_clamp".into())));
+    model.submodels.clear();
+    assert!(drive(&model, &coefficients, load, 1e-10, 8).is_ok());
 }

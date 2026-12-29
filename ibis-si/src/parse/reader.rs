@@ -5,10 +5,10 @@
 use super::lexer::{number, optional, optional_number};
 use super::require::{self, Stated, C_COMP, PACKAGE, RESERVED_MODELS, SUBMODEL_TABLES};
 use super::{
-    AddedSubmodelRow, Component, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile, IvRow,
-    IvSection, Located, ModelSection, ModelSelector, Package, Pin, PulseSection, RampSection, Row,
-    Section, Selection, Severity, SpecSection, SubmodelMode, SubmodelSection, WaveformRow,
-    WaveformSection,
+    AddedSubmodelRow, Component, Corner, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile,
+    IvRow, IvSection, Located, ModelSection, ModelSelector, Package, Pin, PulseSection,
+    RampSection, Row, Section, Selection, Severity, SpecSection, SubmodelMode, SubmodelSection,
+    WaveformRow, WaveformSection,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -53,16 +53,13 @@ const NO_SUBMODEL: [&str; 2] = ["Series", "Series_switch"];
 const NEVER_DRIVES: [&str; 4] = ["Input", "Input_ECL", "Input_diff", "Terminator"];
 /// §6.1 `[Add Submodel]`: "an Open or Output type", which has no
 /// non-driving state for a `Non-Driving` submodel.
-const ALWAYS_DRIVES: [&str; 9] = [
+const ALWAYS_DRIVES: [&str; 6] = [
     "Output",
     "Output_diff",
     "Output_ECL",
     "Open_drain",
-    "I/O_open_drain",
     "Open_sink",
-    "I/O_open_sink",
     "Open_source",
-    "I/O_open_source",
 ];
 /// §6.1: the values of `Model_type`, `Polarity` and `Enable`.
 const MODEL_TYPES: [&str; 21] = [
@@ -379,10 +376,21 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                                 let message = format!("duplicate [{keyword}]");
                                 diagnostics.push(Diagnostic::error(line, keyword, message));
                             } else {
-                                *slot = Some(iv_table(&section, diagnostics));
+                                let table = iv_table(&section, diagnostics);
+                                let rows = table.rows.iter().map(|r| (r.line, r.current));
+                                endpoints(keyword, rows, diagnostics);
+                                *slot = Some(table);
                             }
                         }
                         _ => {
+                            // The structure a bus hold or a fall back must
+                            // have is checked from the keywords present.
+                            match name.as_str() {
+                                "pullup" => submodels[index].insert("[Pullup]"),
+                                "pulldown" => submodels[index].insert("[Pulldown]"),
+                                "ramp" => submodels[index].insert("[Ramp]"),
+                                _ => false,
+                            };
                             diagnostics.push(retained(&section));
                             file.unknown.push(section);
                         }
@@ -491,6 +499,9 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                             }
                             "V_trigger_f" => {
                                 submodels[index].insert("V_trigger_f");
+                            }
+                            "Off_delay" => {
+                                submodels[index].insert("Off_delay");
                             }
                             _ => {}
                         }
@@ -1119,9 +1130,39 @@ fn pulse_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> 
             }
         }
     }
+    let rows = points.iter().map(|point| (point.line, point.voltage));
+    endpoints(keyword, rows, diagnostics);
     PulseSection {
         line: section.line,
         points,
+    }
+}
+
+/// The endpoints of a submodel's clamp or pulse table: the first and last
+/// rows state a typ value, and a min or max value unless the whole column is
+/// `NA` (§6.2). The checker, which reports them for a `[Model]`, does not
+/// read a submodel's tables.
+fn endpoints<'a>(
+    keyword: &'a str,
+    rows: impl Iterator<Item = (usize, Corners)>,
+    diagnostics: &mut Diagnostics<'a>,
+) {
+    let rows: Vec<_> = rows.collect();
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return;
+    };
+    for (column, corner) in [
+        ("typ", Corner::Typ),
+        ("min", Corner::Min),
+        ("max", Corner::Max),
+    ] {
+        let stated = corner == Corner::Typ || rows.iter().any(|r| r.1.get(corner).is_some());
+        for (line, values) in [first, last] {
+            if stated && values.get(corner).is_none() {
+                let message = format!("the {column} value of an endpoint is NA");
+                diagnostics.push(Diagnostic::error(line, keyword, message));
+            }
+        }
     }
 }
 

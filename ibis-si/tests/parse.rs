@@ -1636,16 +1636,6 @@ fn add_submodel_rows_take_a_name_and_a_mode_that_fit_the_model_type() {
         ("Terminator", "Driving", "Driving mode conflicts"),
         ("Output", "Non-Driving", "Non-Driving mode conflicts"),
         ("Output_diff", "Non-Driving", "Non-Driving mode conflicts"),
-        (
-            "I/O_open_drain",
-            "Non-Driving",
-            "Non-Driving mode conflicts",
-        ),
-        (
-            "I/O_open_source",
-            "Non-Driving",
-            "Non-Driving mode conflicts",
-        ),
     ] {
         let text = file(kind, &format!("S {mode}\n"));
         assert_error(text.as_bytes(), 9, "Add Submodel", reason);
@@ -1658,6 +1648,10 @@ fn add_submodel_rows_take_a_name_and_a_mode_that_fit_the_model_type() {
         ("Input", "All"),
         ("Output", "Driving"),
         ("Output", "All"),
+        // An open output that is also an input has a non-driving state.
+        ("I/O_open_drain", "Non-Driving"),
+        ("I/O_open_sink", "Non-Driving"),
+        ("I/O_open_source", "Non-Driving"),
     ] {
         let text = file(kind, &format!("S {mode}\n"));
         let parsed = parse(text.as_bytes()).unwrap();
@@ -2276,4 +2270,36 @@ fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
         derive_with_ramp(&model, Corner::Min, Edge::Rising),
         Err(Error::Missing(Missing::Table(TableKind::Pullup)))
     );
+}
+
+#[test]
+fn submodel_table_endpoints_and_structures_are_checked() {
+    let fixture = include_str!("fixtures/submodel.ibs");
+    let pulse = "[GND Pulse Table]\n0 0 NA 0\n1n 1 NA 1\n2n 0 NA 0\n";
+    let file = |table: &str| {
+        format!("[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Dynamic_clamp\n{table}[End]\n")
+    };
+    // A whole min or max column may be NA; an endpoint of a stated one, or
+    // of the typ column, may not.
+    let spec = "[Submodel Spec]\nV_trigger_f 1 NA NA\n";
+    assert!(parse(file(&format!("{spec}{pulse}")).as_bytes()).is_ok());
+    let text = file(&pulse.replace("1n 1 NA 1\n2n 0 NA 0", "1n 1 1 1\n2n 0 NA 0"));
+    assert_error(
+        text.as_bytes(),
+        5,
+        "GND Pulse Table",
+        "min value of an endpoint",
+    );
+    let text = file("[GND Clamp]\n-3.3 NA 0 0\n0 0 0 0\n");
+    assert_error(text.as_bytes(), 5, "GND Clamp", "typ value of an endpoint");
+    // A fall back has one output table, not both.
+    let text = fixture.replace(
+        "Submodel_type Fall_back\n",
+        "Submodel_type Fall_back\n[Pullup]\n0 0 NA NA\n1 -1m NA NA\n",
+    );
+    let parsed = parse(text.as_bytes()).unwrap();
+    assert!(parsed
+        .violations
+        .iter()
+        .any(|v| v.kind == ViolationKind::NotPermitted && v.owner == Some("Fall_back_1")));
 }

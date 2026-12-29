@@ -115,6 +115,36 @@ pub(super) fn violations<'a>(
                 owner: Some(submodel.name),
             });
         }
+        // §6.2: a bus hold and a fall back are a switching buffer, with a
+        // [Ramp], both triggers and an output table. A fall back has only
+        // one of the two tables, and `Off_delay` needs a bus hold that does.
+        let fall_back = submodel.submodel_type == Some("Fall_back");
+        if fall_back || submodel.submodel_type == Some("Bus_hold") {
+            let mut violate = |kind, item| {
+                found.push(Violation {
+                    line: submodel.line,
+                    kind,
+                    item,
+                    owner: Some(submodel.name),
+                })
+            };
+            for item in ["[Ramp]", "V_trigger_r", "V_trigger_f"] {
+                if !stated.contains(item) {
+                    violate(ViolationKind::Missing, item);
+                }
+            }
+            let pullup = stated.contains("[Pullup]");
+            let pulldown = stated.contains("[Pulldown]");
+            if !(pullup || pulldown) {
+                violate(ViolationKind::Missing, "[Pullup]");
+            }
+            if pullup && pulldown && fall_back {
+                violate(ViolationKind::NotPermitted, "[Pulldown]");
+            }
+            if pullup && pulldown && !fall_back && stated.contains("Off_delay") {
+                violate(ViolationKind::NotPermitted, "Off_delay");
+            }
+        }
     }
 
     // §3.2 rule 1: model and submodel names are content, so they match by case.

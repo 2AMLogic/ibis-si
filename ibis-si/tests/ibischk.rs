@@ -99,6 +99,36 @@ const SUBMODEL_VARIANTS: &[(&str, &[(&str, &str)])] = &[
         "[Voltage Range] 3.3 NA NA\n",
         "[Voltage Range] 3.3 NA NA\n[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\n",
     )]),
+    // §6.2: the endpoints of a submodel's clamp and pulse tables.
+    ("pulse-endpoints-na", &[
+        ("[GND Pulse Table]                                    | GND Clamp offset table\n|    Time          V(typ)       V(min)        V(max)\n       0             0            0             0\n",
+         "[GND Pulse Table]                                    | GND Clamp offset table\n|    Time          V(typ)       V(min)        V(max)\n       0             0           NA             0\n"),
+    ]),
+    ("pulse-typ-all-na", &[(
+        "       0             0            0             0\n    1e-9             0            0             0\n    2e-9           0.9          0.8           1.0\n   10e-9           0.9          0.8           1.0\n   11e-9             0            0             0\n[GND Clamp]",
+        "       0            NA            0             0\n    1e-9            NA            0             0\n    2e-9            NA          0.8           1.0\n   10e-9            NA          0.8           1.0\n   11e-9            NA            0             0\n[GND Clamp]",
+    )]),
+    ("clamp-endpoint-na", &[(
+        "     5.0      0.000e+00     0.000e+00     0.000e+00\n",
+        "     5.0      0.000e+00            NA     0.000e+00\n",
+    )]),
+    // §6.2: the structure of a bus hold and a fall back.
+    ("bus-hold-no-ramp", &[(
+        "[Ramp]\n|                       typ             min             max\ndV/dt_r                 2.0/0.50n       2.0/0.75n       2.0/0.35n\ndV/dt_f                 2.0/0.50n       2.0/0.75n       2.0/0.35n\nR_load = 500\n",
+        "",
+    )]),
+    ("bus-hold-no-trigger", &[(
+        "V_trigger_r               3.1        2.6        4.6  | Rising edge trigger\n",
+        "",
+    )]),
+    ("bus-hold-two-sided-off-delay", &[(
+        "V_trigger_r               3.1        2.6        4.6  | Rising edge trigger\n",
+        "V_trigger_r               3.1        2.6        4.6  | Rising edge trigger\nOff_delay                 5n         4n         6n\n",
+    )]),
+    ("fall-back-two-sided", &[(
+        "Submodel_type Fall_back\n",
+        "Submodel_type Fall_back\n[Pullup]\n-5V 100uA 80uA 120uA\n0V 0 0 0\n5V -100uA -80uA -120uA\n",
+    )]),
 ];
 
 /// Single edits of `linear.ibs`, which ibischk passes unedited.

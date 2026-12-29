@@ -35,6 +35,8 @@ pub(super) struct Pulse {
     offset: f64,
     /// The simulation time of the last trigger, `None` until one occurs.
     since: Option<f64>,
+    /// Whether the trigger can still fire in the interval being solved.
+    armed: bool,
 }
 
 impl Pulse {
@@ -92,6 +94,7 @@ impl Pulse {
                 rising,
                 offset: 0.0,
                 since: None,
+                armed: false,
             });
         }
         Ok(pulses)
@@ -107,10 +110,17 @@ impl Pulse {
         self.curve.points().iter().map(move |p| p.0 + self.offset)
     }
 
-    /// Bring the pulse into the interval whose midpoint is `time_s`: its
-    /// offset is the pulse table this long since the trigger, zero without
-    /// one. True if the offset moved, so the grid of table points is stale.
+    /// Bring the pulse into the interval whose midpoint is `time_s`, with
+    /// its trigger armed. True if the offset moved, so the grid of table
+    /// points is stale.
     pub(super) fn retime(&mut self, time_s: f64) -> bool {
+        self.armed = true;
+        self.shift(time_s)
+    }
+
+    /// Set the offset at `time_s`: the pulse table this long since the
+    /// trigger, zero without one. True if it moved.
+    fn shift(&mut self, time_s: f64) -> bool {
         let offset = self.since.map_or(0.0, |since| self.at_time(time_s - since));
         let moved = offset != self.offset;
         self.offset = offset;
@@ -135,23 +145,29 @@ impl Pulse {
         v0 + (v1 - v0) * ((elapsed - t0) / (t1 - t0))
     }
 
-    /// Start the pulse if the die voltage crossed its trigger between the
-    /// midpoints of two consecutive intervals, `step` apart, where it was
-    /// `before` and then `after` at `time_s`: the pulse restarts from the
-    /// crossing, which a straight segment between the two puts at the
-    /// trigger's fraction of the step.
-    pub(super) fn trigger(&mut self, time_s: f64, step: f64, before: f64, after: f64) {
+    /// Start the pulse if the die voltage reached or passed its trigger
+    /// between the midpoints of two consecutive intervals, `step` apart,
+    /// where it was `before` and then `after` at `time_s`: the pulse restarts
+    /// from the crossing, which a straight segment between the two puts at
+    /// the trigger's fraction of the step. Reaching the trigger counts and
+    /// leaving it does not, so an edge that rests on it fires once. It fires
+    /// at most once in an interval. True if the offset at `time_s` moved, so
+    /// the interval must be solved again.
+    pub(super) fn trigger(&mut self, time_s: f64, step: f64, before: f64, after: f64) -> bool {
         let Some(trigger) = self.trigger else {
-            return;
+            return false;
         };
         let crossed = if self.rising {
-            before < trigger && trigger < after
+            before < trigger && trigger <= after
         } else {
-            after < trigger && trigger < before
+            after <= trigger && trigger < before
         };
-        if crossed {
-            self.since = Some(time_s - step + (trigger - before) / (after - before) * step);
+        if !(self.armed && crossed) {
+            return false;
         }
+        self.armed = false;
+        self.since = Some(time_s - step + (trigger - before) / (after - before) * step);
+        self.shift(time_s)
     }
 }
 
@@ -180,5 +196,33 @@ fn offsets(
         Ok(points)
     } else {
         Err(Error::InvalidPulse(kind))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trigger_reached_exactly_fires_once() {
+        for (rising, wave) in [(true, [0.0, 2.0, 2.0, 4.0]), (false, [4.0, 2.0, 2.0, 0.0])] {
+            let curve = Curve::new(vec![(-1.0, -1.0), (0.0, 0.0)]).expect("two rows");
+            let mut pulse = Pulse {
+                curve,
+                table: Some(vec![(0.0, 0.0), (1.0, 1.0)]),
+                trigger: Some(2.0),
+                rising,
+                offset: 0.0,
+                since: None,
+                armed: false,
+            };
+            for (i, pair) in wave.windows(2).enumerate() {
+                let time = (i + 1) as f64;
+                pulse.retime(time);
+                pulse.trigger(time, 1.0, pair[0], pair[1]);
+            }
+            // Reached at the end of the first interval, and not again.
+            assert_eq!(pulse.since, Some(1.0), "rising {rising}");
+        }
     }
 }

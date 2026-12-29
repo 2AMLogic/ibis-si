@@ -425,6 +425,9 @@ pub enum Error {
     /// A submodel's `[GND Pulse Table]` or `[POWER Pulse Table]` has fewer
     /// than two points with finite, increasing times in the corner.
     InvalidPulse(TableKind),
+    /// A submodel applies to the driving buffer and is not simulated: its
+    /// name.
+    Submodel(String),
     /// `C_comp` is negative.
     InvalidCapacitance,
     /// The waveform's fixture has a non-positive `R_fixture` or a value
@@ -483,6 +486,10 @@ impl fmt::Display for Error {
             Self::InvalidPulse(kind) => {
                 write!(f, "the {kind:?} pulse table has fewer than two usable points")
             }
+            Self::Submodel(name) => write!(
+                f,
+                "the submodel {name} applies to this driving buffer and is not simulated"
+            ),
             Self::InvalidCapacitance => f.write_str("C_comp is negative"),
             Self::InvalidFixture(i) => write!(f, "the fixture of waveform {i} is invalid"),
             Self::UnsupportedFixture(i) => {
@@ -802,12 +809,15 @@ impl Tables {
         moved
     }
 
-    /// Record the triggers between two consecutive intervals `step` apart,
-    /// where the die voltage was `before` and is `after` at `time_s`.
-    pub(crate) fn trigger(&mut self, time_s: f64, step: f64, before: f64, after: f64) {
+    /// Fire the triggers between two consecutive intervals `step` apart,
+    /// where the die voltage was `before` and is `after` at `time_s`. True
+    /// if an offset moved at `time_s`, so the interval must be solved again.
+    pub(crate) fn trigger(&mut self, time_s: f64, step: f64, before: f64, after: f64) -> bool {
+        let mut moved = false;
         for pulse in &mut self.pulses {
-            pulse.trigger(time_s, step, before, after);
+            moved |= pulse.trigger(time_s, step, before, after);
         }
+        moved
     }
 }
 

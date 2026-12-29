@@ -23,6 +23,13 @@ pub(super) fn drive(
     if !end.is_finite() {
         return Err(Error::InvalidStep);
     }
+    // Every submodel that applies to a driving buffer is left out of these
+    // tables, so the model that declares one is refused by its name.
+    let unresolved = model.unresolved_submodel(true).map(|added| &added.name);
+    let unsimulated = model.unsimulated_submodel(true);
+    if let Some(name) = unresolved.or(unsimulated.map(|added| &added.submodel.name)) {
+        return Err(Error::Submodel(name.clone()));
+    }
     let tables = Tables::new(model, coefficients.corner)?;
     let (low, high) = tables.range();
     if low > high {

@@ -119,6 +119,7 @@ Section numbers refer to [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf).
 | `linear:diff-reserved-gnd` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
 | `linear:diff-reserved-nc` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
 | `linear:diff-reserved-circuitcall` | passes | rejects at line 15 | A pin of the pair has a reserved model name. §5 gives such a pin no buffer model to drive or receive with, so the reader rejects the pair (a project rule). ibischk accepts it. |
+| `submodel:fall-back-two-sided` | fails at line 139 | rejects at line 133 | A `Fall_back` submodel has a `[Pullup]` and a `[Pulldown]`, which §6.2 does not allow. Both reject it. The reader's violation is at the `[Submodel]` keyword; ibischk names a line inside the submodel. |
 
 ## Submodel rules the cases do not reach
 
@@ -130,9 +131,10 @@ need a row above. No fixture or variant does.
   for every input and every open or output type. ibischk rejects `Driving`
   under `Input`, `Input_ECL` and `Terminator` and `Non-Driving` under
   `Output`, `Output_ECL`, `Open_drain`, `Open_sink` and `Open_source`, but
-  accepts `Input_diff` with `Driving` and `Output_diff`, `I/O_open_drain`,
-  `I/O_open_sink` and `I/O_open_source` with `Non-Driving`; the reader
-  rejects those too.
+  accepts `Input_diff` with `Driving` and `Output_diff` with `Non-Driving`;
+  the reader rejects those too. `I/O_open_drain`, `I/O_open_sink` and
+  `I/O_open_source` are I/O types with a non-driving state, and both tools
+  accept either mode under them.
 - §6.2 limits a submodel name to 20 characters; ibischk does not check it.
 - §6.2 lists `[Initial Delay]` among the keywords a `[Submodel]` may hold;
   read with the rules of 7.2, ibischk reports it as unknown under a

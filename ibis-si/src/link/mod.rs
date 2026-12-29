@@ -378,15 +378,18 @@
 //! clamp along the voltage axis, linearly between its points, and the clamp
 //! is `I_clamp(v − offset)`, as the ground offset is added to and the power
 //! offset subtracted from voltages that measure down from the reference.
-//! The crossing is found between the midpoints of two consecutive
-//! intervals, and the pulse restarts at each new crossing, so a step held
-//! across a trigger retriggers its own clamp. Before any trigger the clamp
+//! The crossing, which reaching the trigger counts as, is found between the
+//! midpoints of two consecutive intervals, and the later interval is solved
+//! with the pulse already running. The pulse restarts at each new crossing,
+//! so a step held across a trigger can retrigger its own clamp. Before any trigger the clamp
 //! stands unshifted, which is also the link's DC operating point. A
 //! submodel used in the driving state only does not apply to a receiver.
 //! No other submodel is simulated: a `Bus_hold` or `Fall_back` that applies
 //! to a receiver, and any submodel that applies to a driver, gives
 //! [`Error::Submodel`] naming it, since a driver's coefficients come from
-//! its V-T data alone, which §6.1 takes with every submodel removed.
+//! its V-T data alone, which §6.1 takes with every submodel removed. An
+//! `[Add Submodel]` row with no usable `[Submodel]` that applies to the
+//! buffer gives [`Error::UnresolvedSubmodel`].
 //!
 //! A [`Package`] goes between a node, which is the pin, and the die where
 //! the buffer sits. The lines and the node's own elements connect at the
@@ -1178,6 +1181,12 @@ pub enum Error {
         kind: SubmodelType,
         driving: bool,
     },
+    /// A buffer's model has an `[Add Submodel]` row that applies to the
+    /// state the buffer is in here and names no usable `[Submodel]`.
+    UnresolvedSubmodel {
+        name: String,
+        driving: bool,
+    },
     /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
@@ -1237,6 +1246,11 @@ impl fmt::Display for Error {
             Self::Submodel { name, kind, driving } => write!(
                 f,
                 "the submodel {name} ({kind:?}) applies to this {} buffer and is not simulated",
+                if *driving { "driving" } else { "non-driving" }
+            ),
+            Self::UnresolvedSubmodel { name, driving } => write!(
+                f,
+                "the submodel {name} applies to this {} buffer and has no usable [Submodel]",
                 if *driving { "driving" } else { "non-driving" }
             ),
             Self::NonFinite => f.write_str("an intermediate value is not finite"),

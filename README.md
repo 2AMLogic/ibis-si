@@ -44,7 +44,8 @@ along the voltage axis from the moment the die voltage crosses its
 subtracted from the clamp voltages. One used in the driving state only
 leaves a receiver unchanged. No link silently ignores the rest: a `Bus_hold`
 or `Fall_back` that applies to a receiver, and any submodel that applies to
-a driver, is refused with an error naming the submodel, as the switching
+a driver, is refused with an error naming the submodel, as is an
+`[Add Submodel]` row with no usable `[Submodel]`. The switching
 coefficients of a driver are derived from its V-T data alone, which §6.1
 takes with every submodel removed.
 
@@ -185,7 +186,9 @@ file lacks: `[File Name]`, `[File Rev]`, a component's `[Manufacturer]`,
 `[Package]` (`R_pkg`, `L_pkg`, `C_pkg`) and `[Pin]`, a model's `Model_type`,
 `C_comp` (or any one `C_comp_*`) and, unless it is an input, terminator or
 series model, `[Ramp]`; and of §6.2, a submodel's `Submodel_type` and, for a
-`Dynamic_clamp`, one of its clamp or pulse tables. It also lists each `[Pin]`
+`Dynamic_clamp`, one of its clamp or pulse tables; for a `Bus_hold` or
+`Fall_back`, `[Ramp]`, both triggers and an output table, with no second
+table in a `Fall_back` and no `Off_delay` beside two in a `Bus_hold`. It also lists each `[Pin]`
 or `[Model Selector]` entry whose model does not exist, and each
 `[Add Submodel]` row whose submodel does not. `POWER`, `GND`, `NC` and
 `CIRCUITCALL` pins need none. A missing item reports the line of its

@@ -40,7 +40,9 @@
 //!
 //! [`IbisFile::violations`] lists what the file lacks of the items §§4 to 6.1
 //! require, and the `[Pin]`, `[Model Selector]` and `[Add Submodel]` entries
-//! that name no model or submodel. A violation is not a [`Diagnostic`]:
+//! that name no model or submodel, and what a bus hold or fall back
+//! submodel lacks or may not hold (§6.2). A violation is not a
+//! [`Diagnostic`]:
 //! [`parse`] still returns the file. It does not require a `[Component]` or a
 //! `[Model]`, and it leaves version-specific keyword sets and electrical
 //! checks to later stages.
@@ -62,7 +64,7 @@ mod require;
 use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
 use crate::model::{
     AddedSubmodel, Corner, Corners, Fixture, IvPoint, Model, ModelType, PulseTable, Ramp, Submodel,
-    SubmodelMode, SubmodelType, Waveform, WaveformPoint,
+    SubmodelMode, SubmodelType, UnresolvedSubmodel, Waveform, WaveformPoint,
 };
 use serde::{Serialize, Serializer};
 use std::fmt;
@@ -289,6 +291,9 @@ pub enum ViolationKind {
     UnknownModel,
     /// An `[Add Submodel]` row names no `[Submodel]` of the file.
     UnknownSubmodel,
+    /// A `[Submodel]` states something its `Submodel_type` does not permit
+    /// beside what else it states (§6.2).
+    NotPermitted,
 }
 
 /// Text of an untyped section, stripped of comments and surrounding whitespace.
@@ -796,6 +801,20 @@ impl<'a> ModelSection<'a> {
                         mode: added.mode,
                         submodel: section.submodel()?,
                     })
+                })
+                .collect(),
+            unresolved_submodels: self
+                .submodels
+                .iter()
+                .filter(|added| {
+                    !submodels
+                        .iter()
+                        .find(|section| section.name == added.name)
+                        .is_some_and(|section| section.submodel().is_some())
+                })
+                .map(|added| UnresolvedSubmodel {
+                    name: added.name.to_owned(),
+                    mode: added.mode,
                 })
                 .collect(),
         }

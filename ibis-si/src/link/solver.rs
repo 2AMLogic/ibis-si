@@ -356,6 +356,12 @@ impl<'a> Link<'a> {
         // A submodel that applies to the buffer's state here is either
         // simulated, as a dynamic clamp on a receiver is, or refused.
         let driving = !matches!(trace, Trace::Receiver(_));
+        if let Some(added) = model.unresolved_submodel(driving) {
+            return Err(Error::UnresolvedSubmodel {
+                name: added.name.clone(),
+                driving,
+            });
+        }
         if let Some(added) = model.unsimulated_submodel(driving) {
             return Err(Error::Submodel {
                 name: added.submodel.name.clone(),
@@ -1174,40 +1180,52 @@ impl<'a> Junction<'a> {
         } else if let Some(die) = &mut self.die {
             die.enter(time_s);
             let state = die.trace.at(time_s);
+            // A trigger reached in this interval moves its clamp in this
+            // interval, which is then solved again. Each fires at most
+            // once, so this ends.
             match &die.series {
-                None => {
+                None => loop {
                     // The buffer balances its tables at the midpoint time against
                     // the rest of the node: its linear parts draw g·v − supply.
                     let supply = self.incoming_i + self.g_source * drive - self.inductor_i;
                     let capacitor = (self.g_c != 0.0).then_some((self.g_c, self.cap_v));
-                    self.v = die.tables.solve(
+                    let v = die.tables.solve(
                         &die.grid,
                         die.range,
                         state,
                         capacitor,
                         (self.g - self.g_c, supply),
                     )?;
-                    die.v = self.v;
-                }
-                Some(series) => {
-                    // Behind a package the die balances its tables, its own
-                    // capacitance and the branch to the pin, which itself draws
-                    // what the node holds and the lines bring.
-                    let supply = self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
-                        - self.inductor_i;
-                    let (v_die, v_pin) = die.tables.solve_through(
-                        &die.grid,
-                        die.range,
-                        state,
-                        (die.g_d, die.cap_v),
-                        (series.g, series.bias * die.inductor_i),
-                        (self.g, supply),
-                    )?;
-                    self.v = v_pin;
-                    die.advance(v_pin, v_die);
+                    if !die.fire(time_s, v) {
+                        self.v = v;
+                        die.v = v;
+                        break;
+                    }
+                },
+                Some(_) => {
+                    while let Some(series) = &die.series {
+                        // Behind a package the die balances its tables, its own
+                        // capacitance and the branch to the pin, which itself draws
+                        // what the node holds and the lines bring.
+                        let supply =
+                            self.incoming_i + self.g_source * drive + self.g_c * self.cap_v
+                                - self.inductor_i;
+                        let (v_die, v_pin) = die.tables.solve_through(
+                            &die.grid,
+                            die.range,
+                            state,
+                            (die.g_d, die.cap_v),
+                            (series.g, series.bias * die.inductor_i),
+                            (self.g, supply),
+                        )?;
+                        if !die.fire(time_s, v_die) {
+                            self.v = v_pin;
+                            die.advance(v_pin, v_die);
+                            break;
+                        }
+                    }
                 }
             }
-            die.leave(time_s);
         } else {
             self.v = self.supply(drive) / self.g;
         }
@@ -1457,7 +1475,21 @@ impl Cluster {
                 .iter()
                 .map(|row| row.iter().zip(&open).map(|(g, v)| g * v).sum())
                 .collect();
-            let volts = self.solve_dies(nodes, &supply, time_s)?;
+            // A trigger reached in this interval moves its clamp in this
+            // interval, which is then solved again. Each fires at most
+            // once, so this ends.
+            let volts = loop {
+                let volts = self.solve_dies(nodes, &supply, time_s)?;
+                let mut moved = false;
+                for (&(j, _), &volt) in self.dies.iter().zip(&volts) {
+                    if let Some(die) = &mut nodes[j].die {
+                        moved |= die.fire(time_s, volt);
+                    }
+                }
+                if !moved {
+                    break volts;
+                }
+            };
             // What each die draws, from the linear side of its equation.
             let currents: Vec<f64> = self
                 .seen
@@ -1486,7 +1518,6 @@ impl Cluster {
                 } else {
                     die.v = pin;
                 }
-                die.leave(time_s);
             }
         }
         for &c in &self.channels {
@@ -1678,15 +1709,25 @@ impl Die<'_> {
     fn enter(&mut self, time_s: f64) {
         self.before = self.v;
         if self.tables.retime(time_s) {
-            let (low, high) = self.tables.range();
-            self.grid = self.tables.grid(low, high);
+            self.regrid();
         }
     }
 
-    /// Record the triggers between the midpoints of this interval and the
-    /// one before, where the die voltage went from `self.before` to `self.v`.
-    fn leave(&mut self, time_s: f64) {
-        self.tables.trigger(time_s, self.dt, self.before, self.v);
+    /// Fire the triggers the die voltage reaches between the midpoint of
+    /// the interval before, at `self.before`, and this one at `v`. True if a
+    /// clamp moved, so the interval must be solved again before it is
+    /// committed.
+    fn fire(&mut self, time_s: f64, v: f64) -> bool {
+        let moved = self.tables.trigger(time_s, self.dt, self.before, v);
+        if moved {
+            self.regrid();
+        }
+        moved
+    }
+
+    fn regrid(&mut self) {
+        let (low, high) = self.tables.range();
+        self.grid = self.tables.grid(low, high);
     }
 
     /// Advance the states of a die behind a series element past an interval
