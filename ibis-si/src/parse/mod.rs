@@ -435,6 +435,32 @@ impl Component<'_> {
             Err(PackageError::Invalid)
         }
     }
+
+    /// The [`Self::package`] of each pin of `pair` in `corner`, the
+    /// non-inverting pin first.
+    pub fn diff_pin_packages(
+        &self,
+        pair: &DiffPin<'_>,
+        corner: Corner,
+    ) -> Result<[crate::link::Package; 2], PackageError> {
+        let package = |name: &str| {
+            let pin = self.pins.iter().find(|pin| pin.name == name);
+            self.package(pin.ok_or(PackageError::UnknownPin)?, corner)
+        };
+        Ok([package(pair.pin)?, package(pair.inv_pin)?])
+    }
+}
+
+impl DiffPin<'_> {
+    /// The launch delay of `pin` relative to `inv_pin` in `corner`, in
+    /// seconds: the typ, min or max column.
+    pub fn tdelay(&self, corner: Corner) -> f64 {
+        match corner {
+            Corner::Typ => self.tdelay_typ,
+            Corner::Min => self.tdelay_min,
+            Corner::Max => self.tdelay_max,
+        }
+    }
 }
 
 /// Why a pin's package cannot be read for the link.
@@ -451,6 +477,8 @@ pub enum PackageError {
     },
     /// A value is negative or not finite.
     Invalid,
+    /// A pin of the pair is not in the component's `[Pin]` list.
+    UnknownPin,
 }
 
 impl fmt::Display for PackageError {
@@ -463,6 +491,7 @@ impl fmt::Display for PackageError {
                 write!(f, "{parameter} is NA in the {corner:?} corner")
             }
             Self::Invalid => f.write_str("a package value is negative or not finite"),
+            Self::UnknownPin => f.write_str("a pin of the pair is not in [Pin]"),
         }
     }
 }

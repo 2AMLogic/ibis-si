@@ -1254,20 +1254,4 @@ fn coupled_pair_rejects_invalid_parameters_and_topologies() {
     });
     // Four nodes and no lines is not a link without a pair.
     rejected(&|net| net.pair = None);
-    // Buffers on a pair are not simulated, and never silently dropped.
-    let model = Model::default();
-    let receiver = Receiver {
-        node: "rxp",
-        model: &model,
-        corner: Corner::Typ,
-        package: None,
-        vinl: None,
-        vinh: None,
-    };
-    assert!(matches!(
-        coupled([1.0, -1.0], None).simulate_with(None, &[receiver]),
-        Err(Error::Invalid(
-            "buffers on a coupled pair are not supported"
-        ))
-    ));
 }

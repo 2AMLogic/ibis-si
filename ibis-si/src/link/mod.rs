@@ -57,10 +57,10 @@
 //!
 //! The one supported topology is a single pair and its four distinct nodes,
 //! with `lines` empty. Each node takes the same sources and shunt loads as
-//! on any link. Cascades, stubs, several pairs and IBIS buffers on a pair
-//! are refused with [`Error::Invalid`], as are [`Channel`]s.
-//! The run starts at rest. Fractional delays are handled per mode as for a
-//! single line.
+//! on any link. Cascades, stubs, several pairs and [`Channel`]s are refused
+//! with [`Error::Invalid`]. Without buffers, or where no die draws current
+//! at 0 V, a run without a driver starts at rest. Fractional delays are
+//! handled per mode as for a single line.
 //!
 //! ```
 //! use ibis_si::link::simulate_json;
@@ -88,6 +88,38 @@
 //! assert!((at("rxn", 10) + 0.5).abs() < 1e-12);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # IBIS buffers on a pair
+//!
+//! [`Netlist::drive_pair`] puts complementary buffers on the two `from`
+//! nodes and a [`DiffReceiver`] on the two `to` nodes. Index 0 of each
+//! pair-wise array is the non-inverting pin, `[Diff Pin]`'s first, on the
+//! positive conductor; index 1 is `inv_pin`, on the negative one (IBIS 7.2
+//! §5). Each pin has its own [`Package`], from
+//! [`crate::parse::Component::diff_pin_packages`], and each node its own
+//! loads.
+//!
+//! The inverting buffer launches the opposite edge, or the complemented
+//! bits. `tdelay` in the corner of the driver's coefficients
+//! ([`crate::parse::DiffPin::tdelay`]) is the non-inverting launch relative
+//! to the inverting one. Time is never negative: the earlier leg launches
+//! at the stimulus's own time, [`DiffStimulus::Edge`]'s `start_s` or 0 for
+//! a pattern's bit 0, and the other `|tdelay|` later. So a positive delay
+//! moves the non-inverting leg and a negative one the inverting leg.
+//! Coefficients are read at interval midpoints, so a delay shows to within
+//! one step.
+//!
+//! An end with a buffer solves both its dies together against the pair. With
+//! a die on each conductor, tables whose joint solution cannot be shown
+//! unique give [`Error::AmbiguousSolution`], as for dies joined by a
+//! [`Channel`]. The run starts at the DC operating point, where each
+//! conductor is a short from end to end.
+//!
+//! The [`DiffReport`] reads the two receiver dies: `Vp − Vn` and
+//! `(Vp + Vn)/2` at their extremes, and the crossings of `+|vdiff|` and
+//! `−|vdiff|`, interpolated as a receiver's. [`Waveform::differential`] and
+//! [`Waveform::common_mode`] give the traces themselves. A die with no
+//! series package element is its pin.
 //!
 //! # Lossy lines
 //!
@@ -545,7 +577,9 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::Coefficients;
+use crate::check::Edge;
 use crate::model::{Corner, Model};
+use crate::parse::DiffPin;
 
 /// Maximum number of voltage values in one report, across all pins and
 /// the dies behind packages.
@@ -713,6 +747,116 @@ pub struct PatternDriver<'a> {
     pub bits: &'a [bool],
     /// The unit interval in seconds: finite and positive.
     pub ui_s: f64,
+}
+
+/// Complementary IBIS buffers on the `from` nodes of a netlist's [`Pair`].
+/// See the module documentation for the pin order and the launch delay.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffDriver<'a> {
+    /// The transmitting component's pin pair, whose `tdelay` is read.
+    pub diff_pin: DiffPin<'a>,
+    /// The model of both pins.
+    pub model: &'a Model,
+    /// The rising edge, in the corner the tables are read in.
+    pub rising: &'a Coefficients,
+    /// The falling edge, in the same corner.
+    pub falling: &'a Coefficients,
+    /// The packages of the non-inverting and inverting pins.
+    pub packages: [Option<Package>; 2],
+    pub stimulus: DiffStimulus<'a>,
+}
+
+/// What the non-inverting pin of a [`DiffDriver`] sends; the inverting pin
+/// sends its complement.
+#[derive(Clone, Copy, Debug)]
+pub enum DiffStimulus<'a> {
+    /// One edge, the earlier leg's trace beginning at `start_s`, which is
+    /// finite and not negative.
+    Edge { edge: Edge, start_s: f64 },
+    /// A bit pattern, as [`PatternDriver`]'s.
+    Pattern { bits: &'a [bool], ui_s: f64 },
+}
+
+/// The two receiving buffers of a differential input.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffReceiver<'a> {
+    /// The receiving component's pin pair, whose `vdiff` is read.
+    pub diff_pin: DiffPin<'a>,
+    /// The non-inverting and inverting buffers, at the pair's `to` nodes in
+    /// that order.
+    pub pins: [Receiver<'a>; 2],
+}
+
+/// The result of [`Netlist::drive_pair`].
+#[derive(Debug, Serialize)]
+pub struct DiffWaveform {
+    /// Both conductors at pin and die, and each receiver's own report.
+    pub waveform: Waveform,
+    pub report: DiffReport,
+}
+
+/// What the receiver saw between and in common on its two dies.
+#[derive(Debug, Serialize)]
+pub struct DiffReport {
+    /// The extremes of `Vp − Vn`.
+    pub differential: Excursion,
+    /// The extremes of `(Vp + Vn)/2`.
+    pub common_mode: Excursion,
+    /// The crossings of `+|vdiff|` by `Vp − Vn`.
+    pub positive: Crossings,
+    /// The crossings of `−|vdiff|` by `Vp − Vn`.
+    pub negative: Crossings,
+}
+
+/// The least and greatest voltage of a trace.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Excursion {
+    pub min_v: f64,
+    pub max_v: f64,
+}
+
+impl Excursion {
+    fn of(trace: &[f64]) -> Self {
+        let (min_v, max_v) = trace
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        Self { min_v, max_v }
+    }
+}
+
+impl Waveform {
+    /// The voltage at the die of `node`: its own trace behind a series
+    /// package element, else the pin's.
+    pub fn die_trace(&self, node: &str) -> Option<&[f64]> {
+        self.die_volts
+            .get(node)
+            .or_else(|| self.volts.get(node))
+            .map(Vec::as_slice)
+    }
+
+    /// `Vp − Vn` between the dies of `positive` and `negative`.
+    pub fn differential(&self, positive: &str, negative: &str) -> Option<Vec<f64>> {
+        let traces = self.die_trace(positive)?.iter();
+        Some(
+            traces
+                .zip(self.die_trace(negative)?)
+                .map(|(p, n)| p - n)
+                .collect(),
+        )
+    }
+
+    /// `(Vp + Vn)/2` of the dies of `positive` and `negative`.
+    pub fn common_mode(&self, positive: &str, negative: &str) -> Option<Vec<f64>> {
+        let traces = self.die_trace(positive)?.iter();
+        Some(
+            traces
+                .zip(self.die_trace(negative)?)
+                .map(|(p, n)| 0.5 * p + 0.5 * n)
+                .collect(),
+        )
+    }
 }
 
 /// Bidirectional line between two named nodes: an ideal line by its
@@ -1128,7 +1272,7 @@ impl WithChannels<'_> {
     ) -> Result<Waveform, Error> {
         self.net.run(
             self.channels,
-            driver.map(Placed::edge).transpose()?,
+            driver.map(Placed::edge).transpose()?.into_iter().collect(),
             receivers,
         )
     }
@@ -1147,7 +1291,7 @@ impl WithChannels<'_> {
     ) -> Result<Waveform, Error> {
         self.net.run(
             self.channels,
-            Some(Placed::pattern(&driver, package)?),
+            vec![Placed::pattern(&driver, package)?],
             receivers,
         )
     }
@@ -1208,13 +1352,125 @@ impl Netlist {
             .drive_pattern_with(driver, package, receivers)
     }
 
+    /// Drive the netlist's [`Pair`] with complementary buffers at its
+    /// `from` nodes and receive it at its `to` nodes. See the module
+    /// documentation for the pin order, the delay and the report.
+    pub fn drive_pair(
+        &self,
+        driver: DiffDriver<'_>,
+        receiver: DiffReceiver<'_>,
+    ) -> Result<DiffWaveform, Error> {
+        let pair = self
+            .pair
+            .as_ref()
+            .ok_or(Error::Invalid("a differential driver needs a coupled pair"))?;
+        let [p, n] = &pair.to;
+        if receiver.pins[0].node != p || receiver.pins[1].node != n {
+            return Err(Error::Invalid(
+                "a differential receiver sits at the pair's `to` nodes, non-inverting first",
+            ));
+        }
+        let threshold = receiver.diff_pin.vdiff.abs();
+        if !threshold.is_finite() {
+            return Err(Error::Invalid("vdiff must be finite"));
+        }
+        let DiffDriver {
+            diff_pin,
+            model,
+            rising,
+            falling,
+            packages,
+            stimulus,
+        } = driver;
+        if rising.corner != falling.corner
+            || rising.edge != Edge::Rising
+            || falling.edge != Edge::Falling
+        {
+            return Err(Error::Invalid(
+                "a differential driver takes the rising and falling coefficients of one corner",
+            ));
+        }
+        let delay = diff_pin.tdelay(rising.corner);
+        if !delay.is_finite() {
+            return Err(Error::Invalid("tdelay must be finite"));
+        }
+        // The earlier leg launches at the stimulus's own time.
+        let late = [delay.max(0.0), (-delay).max(0.0)];
+        let [non_inverting, inverting] = &pair.from;
+        let mut complement: Vec<bool> = Vec::new();
+        let drivers = match stimulus {
+            DiffStimulus::Edge { edge, start_s } => {
+                if !(start_s.is_finite() && start_s >= 0.0) {
+                    return Err(Error::Invalid(
+                        "driver start_s must be finite and nonnegative",
+                    ));
+                }
+                let edges = match edge {
+                    Edge::Rising => [rising, falling],
+                    Edge::Falling => [falling, rising],
+                };
+                [non_inverting, inverting]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, node)| {
+                        Placed::edge(&Driver {
+                            node,
+                            model,
+                            coefficients: edges[i],
+                            start_s: start_s + late[i],
+                            package: packages[i],
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            DiffStimulus::Pattern { bits, ui_s } => {
+                if bits.len() > MAX_BITS {
+                    return Err(Error::BitLimit);
+                }
+                complement.extend(bits.iter().map(|&bit| !bit));
+                [(non_inverting, bits), (inverting, &complement[..])]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (node, bits))| {
+                        let leg = PatternDriver {
+                            node,
+                            model,
+                            rising,
+                            falling,
+                            bits,
+                            ui_s,
+                        };
+                        Ok(Placed::pattern(&leg, packages[i])?.delayed(late[i]))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?
+            }
+        };
+        let waveform = self.run(&[], drivers, &receiver.pins)?;
+        let (Some(differential), Some(common_mode)) =
+            (waveform.differential(p, n), waveform.common_mode(p, n))
+        else {
+            return Err(Error::Invalid("a receiver lost its trace"));
+        };
+        // Finite voltages can have an unrepresentable difference.
+        if differential.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        let report = DiffReport {
+            differential: Excursion::of(&differential),
+            common_mode: Excursion::of(&common_mode),
+            positive: Crossings::of(&differential, self.step_s, threshold),
+            negative: Crossings::of(&differential, self.step_s, -threshold),
+        };
+        Ok(DiffWaveform { waveform, report })
+    }
+
     fn run(
         &self,
         channels: &[Channel],
-        driver: Option<Placed<'_, '_>>,
+        drivers: Vec<Placed<'_, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        let mut link = solver::Link::new(self, channels, driver, receivers)?;
+        let mut link = solver::Link::new(self, channels, drivers, receivers)?;
         let traces = link.trace(self.samples)?;
         let receivers = link.reports(self, &traces)?;
         let lines = link.fits(self);
