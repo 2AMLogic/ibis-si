@@ -425,6 +425,14 @@ pub(super) fn read<'a>(
                 );
                 return true;
             };
+            if data.closed {
+                error(
+                    diagnostics,
+                    section,
+                    format!("expected {item} before [End Model Data]"),
+                );
+                return true;
+            }
             data.close_current(
                 open.model.pins.len(),
                 Some((section.line, section.keyword)),

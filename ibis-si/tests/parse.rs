@@ -2664,6 +2664,13 @@ fn package_model_errors_name_their_lines() {
         ),
         (
             "[End Model Data]\n",
+            "[End Model Data]\n[Resistance Matrix] Full_matrix\n",
+            107,
+            "Resistance Matrix",
+            "expected [Resistance Matrix] before [End Model Data]",
+        ),
+        (
+            "[End Model Data]\n",
             "[End Model Data]\n[Row] A\n1n\n",
             107,
             "Row",
@@ -3004,4 +3011,26 @@ fn duplicate_structural_submodel_keywords_report_the_second_line() {
             assert_error(text.as_bytes(), 6, keyword, "duplicate");
         }
     }
+}
+
+#[test]
+fn a_matrix_after_end_model_data_is_rejected_and_not_kept() {
+    // [End Model Data] moved up to just before the capacitance matrix.
+    let text = PACKAGE.replace("[End Model Data]\n", "").replace(
+        "[Capacitance Matrix]",
+        "[End Model Data]\n[Capacitance Matrix]",
+    );
+    let line = 1 + text
+        .lines()
+        .position(|l| l.starts_with("[Capacitance Matrix]"))
+        .unwrap();
+    assert_error(
+        text.as_bytes(),
+        line,
+        "Capacitance Matrix",
+        "before [End Model Data]",
+    );
+    // The capacitance matrix is required, so none of the model's are kept.
+    let err = parse(text.as_bytes()).unwrap_err();
+    assert!(err.partial.package_models[0].data.is_none());
 }
