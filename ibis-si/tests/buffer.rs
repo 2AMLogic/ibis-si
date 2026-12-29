@@ -2433,7 +2433,7 @@ fn clamped_receiver_pattern_eye_compared_with_its_isolated_pulse() {
     let falling = derive(&driver, corner, Edge::Falling).unwrap();
     let file = parse(include_bytes!("fixtures/tables.ibs")).unwrap();
     let component = &file.components[0];
-    let input = file.models[0].model();
+    let input = file.models[0].model(&file.submodels);
     let receiver = Receiver {
         node: "rx",
         model: &input,

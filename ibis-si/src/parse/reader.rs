@@ -5,11 +5,12 @@
 
 use super::lexer::{number, optional, optional_number};
 use super::package;
-use super::require::{self, Stated, C_COMP, PACKAGE, RESERVED_MODELS};
+use super::require::{self, Stated, C_COMP, PACKAGE, RESERVED_MODELS, SUBMODEL_TABLES};
 use super::{
-    Component, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile, IvRow, IvSection, Located,
-    ModelSection, ModelSelector, Package, PackageModel, Pin, RampSection, Row, Section, Selection,
-    Severity, WaveformRow, WaveformSection,
+    AddedSubmodelRow, Component, Corner, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile,
+    IvRow, IvSection, Located, ModelSection, ModelSelector, Package, PackageModel, Pin,
+    PulseSection, RampSection, Row, Section, Selection, Severity, SpecSection, SubmodelMode,
+    SubmodelSection, WaveformRow, WaveformSection,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +45,25 @@ const DIFF_THRESHOLD: f64 = 0.2;
 
 /// §5: the allowed values of `Si_location` and `Timing_location`.
 const LOCATIONS: [&str; 2] = ["Die", "Pin"];
+/// §6.2 `[Submodel]`: "must not contain more than 20 characters".
+const SUBMODEL_NAME_LENGTH: usize = 20;
+/// §6.2 `[Submodel]`: the values of `Submodel_type`.
+const SUBMODEL_TYPES: [&str; 3] = ["Dynamic_clamp", "Bus_hold", "Fall_back"];
+/// §6.1 `[Add Submodel]`: "not defined for Series or Series_switch model types".
+const NO_SUBMODEL: [&str; 2] = ["Series", "Series_switch"];
+/// §6.1 `[Add Submodel]`: the model types that never drive, so a `Driving`
+/// submodel would conflict with them.
+const NEVER_DRIVES: [&str; 4] = ["Input", "Input_ECL", "Input_diff", "Terminator"];
+/// §6.1 `[Add Submodel]`: "an Open or Output type", which has no
+/// non-driving state for a `Non-Driving` submodel.
+const ALWAYS_DRIVES: [&str; 6] = [
+    "Output",
+    "Output_diff",
+    "Output_ECL",
+    "Open_drain",
+    "Open_sink",
+    "Open_source",
+];
 /// §6.1: the values of `Model_type`, `Polarity` and `Enable`.
 const MODEL_TYPES: [&str; 21] = [
     "Input",
@@ -74,6 +94,8 @@ const ENABLES: [&str; 2] = ["Active-High", "Active-Low"];
 /// §6.1: the rows of an I-V table, and of a V-T table.
 const IV_ROWS: std::ops::RangeInclusive<usize> = 2..=100;
 const WAVEFORM_ROWS: std::ops::RangeInclusive<usize> = 2..=1000;
+/// §6.2: the rows of a `[GND Pulse Table]` or `[POWER Pulse Table]`.
+const PULSE_ROWS: std::ops::RangeInclusive<usize> = 2..=100;
 /// §6.1: the waveforms of one edge in a `[Model]`.
 const WAVEFORMS: usize = 100;
 
@@ -118,7 +140,7 @@ enum Owner {
     Component(usize),
     Model(usize),
     /// The tables of a `[Submodel]` belong to it, not to the `[Model]` before.
-    Submodel,
+    Submodel(usize),
     /// A top-level declaration kept as text, outside any component or model.
     Retained,
     /// A retained `[Interconnect Model Set]`, which holds a `[Manufacturer]`
@@ -151,9 +173,11 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     let mut owner = Owner::File;
     // The `[Define Package Model]` block being read, if any.
     let mut definition: Option<package::Definition> = None;
-    // What each entry of `file.components` and `file.models` states.
+    // What each entry of `file.components`, `file.models` and `file.submodels`
+    // states.
     let mut components: Vec<Stated> = Vec::new();
     let mut models: Vec<Stated> = Vec::new();
+    let mut submodels: Vec<Stated> = Vec::new();
     let diagnostics = &mut file.diagnostics;
     let mut sections = sections
         .into_iter()
@@ -331,6 +355,33 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 owner = Owner::Model(file.models.len());
                 file.models.push(model);
             }
+            "add submodel" => {
+                let Owner::Model(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Model]"));
+                    continue;
+                };
+                if !models[index].insert("[Add Submodel]") {
+                    diagnostics.push(error("duplicate [Add Submodel]"));
+                    continue;
+                }
+                section.require_rows(diagnostics);
+                section.reject_argument(diagnostics);
+                let kind = file.models[index].model_type;
+                if kind.is_some_and(|kind| NO_SUBMODEL.contains(&kind)) {
+                    diagnostics.push(error(
+                        "[Add Submodel] is not defined for a Series or Series_switch model",
+                    ));
+                    continue;
+                }
+                for row in &section.rows {
+                    match added_submodel(row, kind) {
+                        Ok(added) => file.models[index].submodels.push(added),
+                        Err(reason) => {
+                            diagnostics.push(Diagnostic::error(row.line, section.keyword, reason));
+                        }
+                    }
+                }
+            }
             "voltage range"
             | "temperature range"
             | "pullup reference"
@@ -357,13 +408,51 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
             }
             "pullup" | "pulldown" | "gnd clamp" | "power clamp" | "ramp" | "rising waveform"
             | "falling waveform" => {
-                let Owner::Model(index) = owner else {
-                    if matches!(owner, Owner::Submodel) {
-                        diagnostics.push(retained(&section));
-                        file.unknown.push(section);
-                    } else {
-                        diagnostics.push(error("expected a preceding [Model]"));
+                if let Owner::Submodel(index) = owner {
+                    // A dynamic clamp's clamp tables are read; the tables a
+                    // bus hold or a fall back submodel holds are kept as text.
+                    match name.as_str() {
+                        "gnd clamp" | "power clamp" => {
+                            let keyword = section.keyword;
+                            submodels[index]
+                                .insert(SUBMODEL_TABLES[usize::from(name == "power clamp")]);
+                            let submodel = &mut file.submodels[index];
+                            let slot = match name.as_str() {
+                                "gnd clamp" => &mut submodel.gnd_clamp,
+                                _ => &mut submodel.power_clamp,
+                            };
+                            if slot.is_some() {
+                                let message = format!("duplicate [{keyword}]");
+                                diagnostics.push(Diagnostic::error(line, keyword, message));
+                            } else {
+                                let table = iv_table(&section, diagnostics);
+                                let rows = table.rows.iter().map(|r| (r.line, r.current));
+                                endpoints(keyword, rows, diagnostics);
+                                *slot = Some(table);
+                            }
+                        }
+                        _ => {
+                            // The structure a bus hold or a fall back must
+                            // have is checked from the keywords present.
+                            let unique = match name.as_str() {
+                                "pullup" => Some("[Pullup]"),
+                                "pulldown" => Some("[Pulldown]"),
+                                "ramp" => Some("[Ramp]"),
+                                _ => None,
+                            };
+                            if unique.is_some_and(|item| !submodels[index].insert(item)) {
+                                let keyword = section.keyword;
+                                let message = format!("duplicate [{keyword}]");
+                                diagnostics.push(Diagnostic::error(line, keyword, message));
+                            }
+                            diagnostics.push(retained(&section));
+                            file.unknown.push(section);
+                        }
                     }
+                    continue;
+                }
+                let Owner::Model(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Model]"));
                     continue;
                 };
                 let keyword = section.keyword;
@@ -410,9 +499,102 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 }
             }
             "submodel" => {
-                owner = Owner::Submodel;
-                diagnostics.push(retained(&section));
-                file.unknown.push(section);
+                section.require_name_within(
+                    diagnostics,
+                    SUBMODEL_NAME_LENGTH,
+                    "submodel name exceeds 20 characters",
+                );
+                let mut submodel = SubmodelSection {
+                    line,
+                    name: argument,
+                    ..SubmodelSection::default()
+                };
+                section.parameters(diagnostics, |p| match p.name {
+                    "Submodel_type" => {
+                        let value = choice(
+                            single(p.plain()?)?,
+                            &SUBMODEL_TYPES,
+                            "unknown Submodel_type value",
+                        )?;
+                        assign(&mut submodel.submodel_type, value)
+                    }
+                    _ => Err("unknown submodel parameter"),
+                });
+                if !argument.is_empty() && file.submodels.iter().any(|s| s.name == argument) {
+                    diagnostics.push(error("duplicate [Submodel] name"));
+                }
+                let mut stated = Stated::new();
+                if given(&section, "Submodel_type") {
+                    stated.insert("Submodel_type");
+                }
+                submodels.push(stated);
+                owner = Owner::Submodel(file.submodels.len());
+                file.submodels.push(submodel);
+            }
+            "submodel spec" | "gnd pulse table" | "power pulse table" => {
+                let Owner::Submodel(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Submodel]"));
+                    continue;
+                };
+                let keyword = section.keyword;
+                let submodel = &mut file.submodels[index];
+                if name == "submodel spec" {
+                    if submodel.spec.is_some() {
+                        diagnostics.push(error("duplicate [Submodel Spec]"));
+                        continue;
+                    }
+                    section.reject_argument(diagnostics);
+                    // A trigger row that is present but malformed has its own
+                    // diagnostic, and still counts as stated for a pulse table.
+                    for row in &section.rows {
+                        match section.parameter(row).name {
+                            "V_trigger_r" => {
+                                submodels[index].insert("V_trigger_r");
+                            }
+                            "V_trigger_f" => {
+                                submodels[index].insert("V_trigger_f");
+                            }
+                            "Off_delay" => {
+                                submodels[index].insert("Off_delay");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let bus_hold = |kind: Option<&str>| kind.is_none_or(|kind| kind == "Bus_hold");
+                    let mut spec = SpecSection {
+                        line,
+                        ..SpecSection::default()
+                    };
+                    section.parameters(diagnostics, |p| {
+                        let value = Located {
+                            line: p.line,
+                            value: triple(p.plain()?, number)?,
+                        };
+                        match p.name {
+                            "V_trigger_r" => assign(&mut spec.v_trigger_r, value),
+                            "V_trigger_f" => assign(&mut spec.v_trigger_f, value),
+                            "Off_delay" if bus_hold(submodel.submodel_type) => {
+                                assign(&mut spec.off_delay, value)
+                            }
+                            "Off_delay" => Err("Off_delay is only for a Bus_hold submodel"),
+                            _ => Err("unknown submodel spec parameter"),
+                        }
+                    });
+                    submodel.spec = Some(spec);
+                    continue;
+                }
+                let slot = match name.as_str() {
+                    "gnd pulse table" => &mut submodel.gnd_pulse,
+                    _ => &mut submodel.power_pulse,
+                };
+                submodels[index]
+                    .insert(SUBMODEL_TABLES[2 + usize::from(name == "power pulse table")]);
+                if slot.is_some() {
+                    let message = format!("duplicate [{keyword}]");
+                    diagnostics.push(Diagnostic::error(line, keyword, message));
+                } else {
+                    *slot = Some(pulse_table(&section, diagnostics));
+                }
             }
             "test data" | "test load" | "external circuit" => {
                 owner = Owner::Retained;
@@ -488,7 +670,30 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
             }
         }
     }
-    file.violations = require::violations(file, &components, &models);
+    // §6.2: a pulse table is started by its trigger, which the [Submodel
+    // Spec] states before or after it.
+    for (submodel, stated) in file.submodels.iter().zip(&submodels) {
+        for (pulse, trigger, keyword, needed) in [
+            (
+                &submodel.gnd_pulse,
+                stated.contains("V_trigger_f"),
+                "GND Pulse Table",
+                "V_trigger_f",
+            ),
+            (
+                &submodel.power_pulse,
+                stated.contains("V_trigger_r"),
+                "POWER Pulse Table",
+                "V_trigger_r",
+            ),
+        ] {
+            if pulse.is_some() && !trigger {
+                let message = format!("[{keyword}] needs {needed} in the [Submodel Spec]");
+                diagnostics.push(Diagnostic::error(submodel.line, "Submodel", message));
+            }
+        }
+    }
+    file.violations = require::violations(file, &components, &models, &submodels);
 }
 
 impl<'a> Section<'a> {
@@ -554,9 +759,17 @@ impl<'a> Section<'a> {
     }
 
     fn require_name(&self, diagnostics: &mut Diagnostics<'a>) {
+        self.require_name_within(diagnostics, NAME_LENGTH, "name exceeds 40 characters");
+    }
+
+    fn require_name_within(
+        &self,
+        diagnostics: &mut Diagnostics<'a>,
+        max: usize,
+        reason: &'static str,
+    ) {
         self.require_argument(diagnostics);
-        if let Err(reason) = within_limit(self.argument, NAME_LENGTH, "name exceeds 40 characters")
-        {
+        if let Err(reason) = within_limit(self.argument, max, reason) {
             diagnostics.push(Diagnostic::error(self.line, self.keyword, reason));
         }
     }
@@ -972,6 +1185,98 @@ fn optional_value(value: Option<Located<Option<f64>>>) -> Option<Located<f64>> {
     })
 }
 
+/// A `[GND Pulse Table]` or `[POWER Pulse Table]` (§6.2): rows of
+/// `time V(typ) V(min) V(max)`, 2 to 100 of them, with increasing times and
+/// the first offset of each column equal to the last, as the pulse returns
+/// its clamp to where it was. A malformed row is reported and not kept.
+fn pulse_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> PulseSection {
+    section.reject_argument(diagnostics);
+    let keyword = section.keyword;
+    if *PULSE_ROWS.start() > section.rows.len() {
+        let message = format!("expected at least {} rows", PULSE_ROWS.start());
+        diagnostics.push(Diagnostic::error(section.line, keyword, message));
+    }
+    let mut points = Vec::new();
+    let mut data_rows = 0;
+    for row in &section.rows {
+        data_rows += 1;
+        if data_rows > *PULSE_ROWS.end() {
+            if data_rows == *PULSE_ROWS.end() + 1 {
+                let message = format!("table exceeds {} rows", PULSE_ROWS.end());
+                diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            }
+            continue;
+        }
+        match table_row(row.text, "expected a time and typ, min and max offsets") {
+            Ok((time, voltage)) => {
+                if points
+                    .last()
+                    .is_some_and(|last: &WaveformRow| time <= last.time)
+                {
+                    diagnostics.push(Diagnostic::error(
+                        row.line,
+                        keyword,
+                        "time values must increase",
+                    ));
+                    continue;
+                }
+                points.push(WaveformRow {
+                    line: row.line,
+                    time,
+                    voltage,
+                });
+            }
+            Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
+        }
+    }
+    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+        for (column, a, b) in [
+            ("typ", first.voltage.typ, last.voltage.typ),
+            ("min", first.voltage.min, last.voltage.min),
+            ("max", first.voltage.max, last.voltage.max),
+        ] {
+            if a != b {
+                let message = format!("the first and last {column} offsets differ");
+                diagnostics.push(Diagnostic::error(section.line, keyword, message));
+            }
+        }
+    }
+    let rows = points.iter().map(|point| (point.line, point.voltage));
+    endpoints(keyword, rows, diagnostics);
+    PulseSection {
+        line: section.line,
+        points,
+    }
+}
+
+/// The endpoints of a submodel's clamp or pulse table: the first and last
+/// rows state a typ value, and a min or max value unless the whole column is
+/// `NA` (§6.2). The checker, which reports them for a `[Model]`, does not
+/// read a submodel's tables.
+fn endpoints<'a>(
+    keyword: &'a str,
+    rows: impl Iterator<Item = (usize, Corners)>,
+    diagnostics: &mut Diagnostics<'a>,
+) {
+    let rows: Vec<_> = rows.collect();
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return;
+    };
+    for (column, corner) in [
+        ("typ", Corner::Typ),
+        ("min", Corner::Min),
+        ("max", Corner::Max),
+    ] {
+        let stated = corner == Corner::Typ || rows.iter().any(|r| r.1.get(corner).is_some());
+        for (line, values) in [first, last] {
+            if stated && values.get(corner).is_none() {
+                let message = format!("the {column} value of an endpoint is NA");
+                diagnostics.push(Diagnostic::error(line, keyword, message));
+            }
+        }
+    }
+}
+
 impl<'a> ModelSection<'a> {
     fn set(&mut self, p: Parameter<'a>) -> Result<(), &'static str> {
         match p.name {
@@ -1170,4 +1475,44 @@ fn diff_pin<'a>(
         tdelay_min: value(min)?.unwrap_or(0.0),
         tdelay_max: value(max)?.unwrap_or(typ),
     })
+}
+
+/// One row of an `[Add Submodel]` (§6.1): a submodel name and its mode under
+/// a top-level model of type `kind`, which the mode cannot conflict with.
+fn added_submodel<'a>(
+    row: &Row<'a>,
+    kind: Option<&str>,
+) -> Result<AddedSubmodelRow<'a>, &'static str> {
+    let mut fields = row.text.split_ascii_whitespace();
+    let (Some(name), Some(mode), None) = (fields.next(), fields.next(), fields.next()) else {
+        return Err("expected a submodel name and mode");
+    };
+    Ok(AddedSubmodelRow {
+        line: row.line,
+        name,
+        mode: submodel_mode(mode, kind)?,
+    })
+}
+
+/// §6.1 `[Add Submodel]`: the mode `text` of a submodel under a model of
+/// type `kind`. A model that never drives takes no `Driving` submodel, an
+/// Open or Output type no `Non-Driving` one; without a `Model_type` the
+/// conflict cannot be decided.
+fn submodel_mode(text: &str, kind: Option<&str>) -> Result<SubmodelMode, &'static str> {
+    let mode = match text {
+        "Driving" => SubmodelMode::Driving,
+        "Non-Driving" => SubmodelMode::NonDriving,
+        "All" => SubmodelMode::All,
+        _ => return Err("expected Driving, Non-Driving or All"),
+    };
+    let conflict = match (mode, kind) {
+        (SubmodelMode::Driving, Some(kind)) if NEVER_DRIVES.contains(&kind) => {
+            "Driving mode conflicts with an Input or Terminator model type"
+        }
+        (SubmodelMode::NonDriving, Some(kind)) if ALWAYS_DRIVES.contains(&kind) => {
+            "Non-Driving mode conflicts with an Output or Open model type"
+        }
+        _ => return Ok(mode),
+    };
+    Err(conflict)
 }

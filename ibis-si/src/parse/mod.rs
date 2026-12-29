@@ -36,6 +36,9 @@
 //!   `voltage/time` rates, and may give `R_load = ohms`.
 //! - Each table keyword is read once under its `[Model]`. A `[Submodel]`
 //!   and the tables that follow it are kept as text and belong to no model.
+//!   (§6.2) is read with its `Submodel_type`, `[Submodel Spec]`, clamp
+//!   tables and pulse tables, and the `[Add Submodel]` rows of a `[Model]`
+//!   name one. Its other tables are kept as text.
 //! - A `[Define Package Model]` (§7) gives its pins under `[Pin Numbers]`
 //!   and its resistance, inductance and capacitance matrices under
 //!   `[Model Data]`, each read from `Full_matrix`, `Banded_matrix`
@@ -48,10 +51,13 @@
 //!   component.
 //!
 //! [`IbisFile::violations`] lists what the file lacks of the items §§4 to 6.1
-//! require, and the `[Pin]` and `[Model Selector]` entries that name no
-//! model. A violation is not a [`Diagnostic`]: [`parse`] still returns the
-//! file. It does not require a `[Component]` or a `[Model]`, and it leaves
-//! version-specific keyword sets and electrical checks to later stages.
+//! require, and the `[Pin]`, `[Model Selector]` and `[Add Submodel]` entries
+//! that name no model or submodel, and what a bus hold or fall back
+//! submodel lacks or may not hold (§6.2). A violation is not a
+//! [`Diagnostic`]:
+//! [`parse`] still returns the file. It does not require a `[Component]` or a
+//! `[Model]`, and it leaves version-specific keyword sets and electrical
+//! checks to later stages.
 //! A [`ModelSection`] records what the file says, with line numbers,
 //! including unavailable corners. [`ModelSection::model`] is the
 //! [`crate::model::Model`] the checker reads; [`IbisFile::check`] runs the
@@ -75,7 +81,8 @@ mod require;
 
 use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
 use crate::model::{
-    Corner, Corners, Fixture, IvPoint, Model, ModelType, Ramp, Waveform, WaveformPoint,
+    AddedSubmodel, Corner, Corners, Fixture, IvPoint, Model, ModelType, PulseTable, Ramp, Submodel,
+    SubmodelMode, SubmodelType, UnresolvedSubmodel, Waveform, WaveformPoint,
 };
 use serde::{Serialize, Serializer};
 use std::fmt;
@@ -146,6 +153,9 @@ pub struct IbisFile<'a> {
     pub components: Vec<Component<'a>>,
     #[serde(serialize_with = "preview")]
     pub model_selectors: Vec<ModelSelector<'a>>,
+    /// The `[Submodel]` sections (§6.2) in file order.
+    #[serde(serialize_with = "preview")]
+    pub submodels: Vec<SubmodelSection<'a>>,
     #[serde(serialize_with = "preview")]
     pub models: Vec<ModelSection<'a>>,
     /// The `[Define Package Model]` blocks (§7) in file order.
@@ -170,7 +180,7 @@ impl IbisFile<'_> {
     pub fn check(&self) -> Check {
         let mut check = Check::default();
         for section in &self.models {
-            let report = check_model(&section.model());
+            let report = check_model(&section.model(&self.submodels));
             check.findings.total += report.total_findings;
             check
                 .findings
@@ -288,10 +298,10 @@ pub struct Violation<'a> {
     /// An unknown model reports its `[Pin]` or `[Model Selector]` row.
     pub line: usize,
     pub kind: ViolationKind,
-    /// The missing keyword, in brackets, or sub-parameter; or the model
-    /// name that no `[Model]` has.
+    /// The missing keyword, in brackets, or sub-parameter; the model or
+    /// submodel name that no `[Model]` or `[Submodel]` has.
     pub item: &'a str,
-    /// The component, model or selector concerned; `None` for the file.
+    /// The component, model, selector or submodel concerned; `None` for the file.
     pub owner: Option<&'a str>,
 }
 
@@ -300,6 +310,11 @@ pub struct Violation<'a> {
 pub enum ViolationKind {
     Missing,
     UnknownModel,
+    /// An `[Add Submodel]` row names no `[Submodel]` of the file.
+    UnknownSubmodel,
+    /// A `[Submodel]` states something its `Submodel_type` does not permit
+    /// beside what else it states (§6.2).
+    NotPermitted,
 }
 
 /// Text of an untyped section, stripped of comments and surrounding whitespace.
@@ -387,6 +402,117 @@ pub struct WaveformSection {
     pub fixture: FixtureSection,
     #[serde(serialize_with = "preview")]
     pub points: Vec<WaveformRow>,
+}
+
+/// A `[GND Pulse Table]` or `[POWER Pulse Table]` of a submodel (§6.2):
+/// rows of `time V(typ) V(min) V(max)`, the offset in the keyword's own
+/// sign, points in file order.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PulseSection {
+    pub line: usize,
+    #[serde(serialize_with = "preview")]
+    pub points: Vec<WaveformRow>,
+}
+
+/// A `[Submodel Spec]` (§6.2): `V_trigger_r`, `V_trigger_f` and `Off_delay`
+/// as typ, min and max, where `NA` in the min or max column stands for the
+/// typ value.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct SpecSection {
+    pub line: usize,
+    pub v_trigger_r: Option<Located<Corners>>,
+    pub v_trigger_f: Option<Located<Corners>>,
+    pub off_delay: Option<Located<Corners>>,
+}
+
+/// One `[Add Submodel]` row (§6.1): the submodel's name and its mode.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct AddedSubmodelRow<'a> {
+    pub line: usize,
+    pub name: &'a str,
+    pub mode: SubmodelMode,
+}
+
+/// A `[Submodel]` (§6.2): its type, its specification and the tables of a
+/// dynamic clamp, with line numbers. The other tables a bus hold or a fall
+/// back submodel may hold are kept as text in [`IbisFile::unknown`].
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct SubmodelSection<'a> {
+    pub line: usize,
+    pub name: &'a str,
+    pub submodel_type: Option<&'a str>,
+    pub spec: Option<SpecSection>,
+    pub gnd_clamp: Option<IvSection>,
+    pub power_clamp: Option<IvSection>,
+    pub gnd_pulse: Option<PulseSection>,
+    pub power_pulse: Option<PulseSection>,
+}
+
+impl SubmodelSection<'_> {
+    /// The line of the submodel's `[Submodel]` keyword or of the table
+    /// `kind` names: a clamp table or, for a pulse table, the pulse of the
+    /// same clamp.
+    pub fn line_of(&self, kind: TableKind) -> usize {
+        match kind {
+            TableKind::GndClamp => self
+                .gnd_clamp
+                .as_ref()
+                .map_or(self.line, |table| table.line),
+            TableKind::PowerClamp => self
+                .power_clamp
+                .as_ref()
+                .map_or(self.line, |table| table.line),
+            _ => self.line,
+        }
+    }
+
+    /// The [`Submodel`] that [`crate::buffer`] reads, as the file states it;
+    /// `None` without a `Submodel_type` the specification lists.
+    pub fn submodel(&self) -> Option<Submodel> {
+        let table = |section: &Option<IvSection>| {
+            section.as_ref().map(|table| {
+                table
+                    .rows
+                    .iter()
+                    .map(|row| IvPoint {
+                        voltage: row.voltage,
+                        current: row.current,
+                    })
+                    .collect()
+            })
+        };
+        let pulse = |section: &Option<PulseSection>| {
+            section.as_ref().map(|table| {
+                table
+                    .points
+                    .iter()
+                    .map(|point| WaveformPoint {
+                        time: point.time,
+                        voltage: point.voltage,
+                    })
+                    .collect::<PulseTable>()
+            })
+        };
+        Submodel {
+            name: self.name.to_owned(),
+            kind: SubmodelType::of(self.submodel_type)?,
+            v_trigger_r: self
+                .spec
+                .as_ref()
+                .and_then(|s| s.v_trigger_r)
+                .map(|v| v.value),
+            v_trigger_f: self
+                .spec
+                .as_ref()
+                .and_then(|s| s.v_trigger_f)
+                .map(|v| v.value),
+            gnd_clamp: table(&self.gnd_clamp),
+            power_clamp: table(&self.power_clamp),
+            gnd_pulse: pulse(&self.gnd_pulse),
+            power_pulse: pulse(&self.power_pulse),
+        }
+        .into()
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -848,12 +974,18 @@ pub struct ModelSection<'a> {
     pub rising: Vec<WaveformSection>,
     #[serde(serialize_with = "preview")]
     pub falling: Vec<WaveformSection>,
+    /// The `[Add Submodel]` rows in file order.
+    #[serde(serialize_with = "preview")]
+    pub submodels: Vec<AddedSubmodelRow<'a>>,
 }
 
-impl ModelSection<'_> {
+impl<'a> ModelSection<'a> {
     /// The [`Model`] used by the checker and buffer solver, with attributes,
-    /// tables, waveform fixtures and the `[Ramp]` as stated in the file.
-    pub fn model(&self) -> Model {
+    /// tables, waveform fixtures and the `[Ramp]` as stated in the file,
+    /// and the `[Submodel]` of each `[Add Submodel]` row among `submodels`
+    /// that has a `Submodel_type`. A row that names none, or one without a
+    /// type, adds nothing; the file's violations and diagnostics say so.
+    pub fn model(&self, submodels: &[SubmodelSection<'a>]) -> Model {
         let table = |section: &Option<IvSection>| {
             section.as_ref().map(|table| {
                 table
@@ -915,6 +1047,33 @@ impl ModelSection<'_> {
             }),
             rising: self.rising.iter().map(waveform).collect(),
             falling: self.falling.iter().map(waveform).collect(),
+            submodels: self
+                .submodels
+                .iter()
+                .filter_map(|added| {
+                    let section = submodels
+                        .iter()
+                        .find(|section| section.name == added.name)?;
+                    Some(AddedSubmodel {
+                        mode: added.mode,
+                        submodel: section.submodel()?,
+                    })
+                })
+                .collect(),
+            unresolved_submodels: self
+                .submodels
+                .iter()
+                .filter(|added| {
+                    !submodels
+                        .iter()
+                        .find(|section| section.name == added.name)
+                        .is_some_and(|section| section.submodel().is_some())
+                })
+                .map(|added| UnresolvedSubmodel {
+                    name: added.name.to_owned(),
+                    mode: added.mode,
+                })
+                .collect(),
         }
     }
 

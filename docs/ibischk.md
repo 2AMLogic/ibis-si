@@ -50,11 +50,17 @@ or `ngspice` therefore fails that job.
 ## What is compared
 
 The cases are every `.ibs` file in `ibis-si/tests/fixtures` and the variants
-of `linear.ibs` and `package.ibs` defined in the test, each named `linear:`
-or `package:` and its variant name. `linear.ibs` is a complete buffer that
-ibischk passes; `package.ibs` adds a component whose `[Package Model]` is
-defined in the file with a `Banded_matrix`, a `Full_matrix` and a
-`Sparse_matrix` (§7). A variant changes a few lines of its base.
+of `linear.ibs`, `package.ibs` and `submodel.ibs` defined in the test, each
+named `linear:`, `package:` or `submodel:` and its variant name. `linear.ibs`
+is a complete buffer that ibischk passes; a variant changes a few lines of its
+base. `package.ibs` adds a component whose `[Package Model]` is defined in the
+file with a `Banded_matrix`, a `Full_matrix` and a `Sparse_matrix` (§7).
+`submodel.ibs` is the linear buffer with a `Dynamic_clamp`, a `Bus_hold` and a
+`Fall_back` submodel (IBIS 7.2 §6.2) written from the specification's own
+examples, which ibischk passes; each of its variants breaks one rule of §6.1 or
+§6.2 on `[Add Submodel]`, `[Submodel]`, `[Submodel Spec]` or a pulse table, and
+both tools reject it on the same line or with ibischk's first error carrying no
+line.
 
 For each case the test records whether each tool accepts the file and the line
 of its first error.
@@ -124,3 +130,23 @@ Section numbers refer to [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf).
 | `package:pkg-pin-count` | fails at line 70 | rejects at line 66 | `[Pin Numbers]` lists as many names as `[Number Of Pins]` gives (§7). ibis-si reports the count on the `[Pin Numbers]` keyword; ibischk reports its first consequence, in the matrices that follow. |
 | `package:pkg-sparse-diagonal-missing` | fails at line 105 | rejects at line 95 | The last row of a `Sparse_matrix` "has just a single entry (the diagonal entry)" (§7, "Sparse_matrix"). The reader requires the diagonal of every sparse row, so that no pin reads as 0 H or 0 F unnoticed (a project rule), and reports its lack on the `[Row]` keyword; ibischk reports at the end of the matrix. |
 | `package:pkg-sparse-two-per-line` | fails at line 96 | rejects at line 95 | A sparse row lists two entries on one line. §7, "Sparse_matrix": "Each (Index, Value) pair is listed upon a separate line." ibis-si reports the line, and the diagonal the malformed line did not give on the `[Row]` keyword before it, which comes first; ibischk reports the line alone. |
+| `submodel:fall-back-two-sided` | fails at line 139 | rejects at line 133 | A `Fall_back` submodel has a `[Pullup]` and a `[Pulldown]`, which §6.2 does not allow. Both reject it. The reader's violation is at the `[Submodel]` keyword; ibischk names a line inside the submodel. |
+
+## Submodel rules the cases do not reach
+
+On `[Submodel]` (§6.2) the reader follows the specification where ibischk
+8.0.0 is silent, so a file that exercised one of these would disagree and
+need a row above. No fixture or variant does.
+
+- §6.1 has an `[Add Submodel]` mode conflict with the top-level model type
+  for every input and every open or output type. ibischk rejects `Driving`
+  under `Input`, `Input_ECL` and `Terminator` and `Non-Driving` under
+  `Output`, `Output_ECL`, `Open_drain`, `Open_sink` and `Open_source`, but
+  accepts `Input_diff` with `Driving` and `Output_diff` with `Non-Driving`;
+  the reader rejects those too. `I/O_open_drain`, `I/O_open_sink` and
+  `I/O_open_source` are I/O types with a non-driving state, and both tools
+  accept either mode under them.
+- §6.2 limits a submodel name to 20 characters; ibischk does not check it.
+- §6.2 lists `[Initial Delay]` among the keywords a `[Submodel]` may hold;
+  read with the rules of 7.2, ibischk reports it as unknown under a
+  `[Submodel]`, while the reader keeps it as text with a warning.

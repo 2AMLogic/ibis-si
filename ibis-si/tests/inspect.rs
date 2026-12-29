@@ -158,6 +158,96 @@ fn each_missing_item_names_the_line_that_should_hold_it() {
     }
 }
 
+/// `submodel.ibs` with each `(from, to)` edit applied once.
+fn edited_submodel(edits: &[(&str, &str)]) -> String {
+    let mut text = include_str!("fixtures/submodel.ibs").to_owned();
+    for (from, to) in edits {
+        assert!(text.contains(from), "{from:?} is not in submodel.ibs");
+        text = text.replacen(from, to, 1);
+    }
+    text
+}
+
+/// The `(line, kind, item, owner)` of each violation of `text` as `violations`
+/// does, allowing the warnings with which the reader keeps the tables of a
+/// bus hold or a fall back as text.
+fn submodel_violations(name: &str, text: &str) -> Vec<(u64, String, String, Option<String>)> {
+    let output = scratch(name, text);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let warnings = |item: &serde_json::Value| item["severity"] == "warning";
+    assert_eq!(report["diagnostics"]["total"], 5, "{name}");
+    assert!(
+        report["diagnostics"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(warnings),
+        "{name}"
+    );
+    assert_eq!(report["check"]["findings"]["total"], 0, "{name}");
+    let items = report["violations"]["items"].as_array().unwrap();
+    let status = i32::from(!items.is_empty());
+    assert_eq!(output.status.code(), Some(status), "{name}");
+    items
+        .iter()
+        .map(|item| {
+            let text = |key: &str| item[key].as_str().map(str::to_owned);
+            (
+                item["line"].as_u64().unwrap(),
+                text("kind").unwrap(),
+                text("item").unwrap(),
+                text("owner"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn submodel_violations_name_their_row_or_keyword() {
+    // A row that names no [Submodel] is a violation at the row, in the
+    // model's name, as an unknown model is.
+    let renamed = edited_submodel(&[("[Submodel] Dyn_clamp\n", "[Submodel] Other\n")]);
+    assert_eq!(
+        submodel_violations("submodel-unknown", &renamed),
+        [(
+            line_of(&renamed, "Dyn_clamp") as u64,
+            "unknown_submodel".to_owned(),
+            "Dyn_clamp".to_owned(),
+            Some("Linear".to_owned())
+        )]
+    );
+    // A [Submodel] without its Submodel_type reports its keyword, and a
+    // dynamic clamp without a clamp or pulse table likewise.
+    let untyped = edited_submodel(&[("Submodel_type Dynamic_clamp\n", "")]);
+    assert_eq!(
+        submodel_violations("submodel-untyped", &untyped),
+        [(
+            line_of(&untyped, "[Submodel] Dyn_clamp") as u64,
+            "missing".to_owned(),
+            "Submodel_type".to_owned(),
+            Some("Dyn_clamp".to_owned())
+        )]
+    );
+    for (name, kind) in [("Bus_hold_1", "Bus_hold"), ("Fall_back_1", "Fall_back")] {
+        let dynamic = edited_submodel(&[(
+            &format!("[Submodel] {name}\nSubmodel_type {kind}\n"),
+            &format!("[Submodel] {name}\nSubmodel_type Dynamic_clamp\n"),
+        )]);
+        assert_eq!(
+            submodel_violations("submodel-tableless", &dynamic),
+            [(
+                line_of(&dynamic, &format!("[Submodel] {name}")) as u64,
+                "missing".to_owned(),
+                "[GND Clamp]".to_owned(),
+                Some(name.to_owned())
+            )],
+            "{name}"
+        );
+    }
+    // The file as written has none.
+    assert!(submodel_violations("submodel", include_str!("fixtures/submodel.ibs")).is_empty());
+}
+
 #[test]
 fn an_unknown_model_names_its_row_and_model_names_match_by_case() {
     for model in ["Nope", "linear"] {
@@ -303,6 +393,23 @@ fn every_preview_has_a_limit_and_total_and_a_late_error_still_fails() {
                 input.push_str(&format!("{t}n 0 NA NA\n"));
             }
         }
+        // Each model adds every submodel, which the file defines later.
+        input.push_str("[Add Submodel]\n");
+        for j in 0..n {
+            input.push_str(&format!("D{j} All\n"));
+        }
+    }
+    for i in 0..n {
+        input.push_str(&format!(
+            "[Submodel] D{i}\nSubmodel_type Dynamic_clamp\n[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\n[GND Pulse Table]\n"
+        ));
+        for t in 0..n {
+            input.push_str(&format!("{t}n 0 NA NA\n"));
+        }
+        input.push_str("[GND Clamp]\n");
+        for v in 0..n {
+            input.push_str(&format!("{v} 0 NA NA\n"));
+        }
     }
     input.push_str("[Voltage Range] NA NA NA\n[End]\n");
     let err = parse(input.as_bytes()).unwrap_err();
@@ -310,6 +417,10 @@ fn every_preview_has_a_limit_and_total_and_a_late_error_still_fails() {
     assert_eq!(model.pulldown.as_ref().unwrap().rows.len(), n);
     assert_eq!(model.rising.len(), n);
     assert_eq!(model.rising[0].points.len(), n);
+    assert_eq!(model.submodels.len(), n);
+    let submodel = &err.partial.submodels[n - 1];
+    assert_eq!(submodel.gnd_clamp.as_ref().unwrap().rows.len(), n);
+    assert_eq!(submodel.gnd_pulse.as_ref().unwrap().points.len(), n);
     assert_eq!(err.partial.unknown[n - 1].rows.len(), n);
     assert_eq!(err.partial.components[n - 1].pins.len(), n);
     assert_eq!(err.partial.diagnostics.len(), n + 1);
@@ -327,6 +438,7 @@ fn every_preview_has_a_limit_and_total_and_a_late_error_still_fails() {
         "metadata",
         "components",
         "model_selectors",
+        "submodels",
         "models",
         "unknown",
     ] {
@@ -340,11 +452,19 @@ fn every_preview_has_a_limit_and_total_and_a_late_error_still_fails() {
     check(&first["pulldown"]["rows"], n);
     check(&first["rising"], n);
     check(&first["rising"]["items"][0]["points"], n);
+    check(&first["submodels"], n);
+    let submodel = &report["submodels"]["items"][0];
+    check(&submodel["gnd_clamp"]["rows"], n);
+    check(&submodel["gnd_pulse"]["points"], n);
+    assert_eq!(
+        report["submodels"]["items"][0]["line"],
+        line_of(&input, "[Submodel] D0")
+    );
     let totals: Vec<_> = err
         .partial
         .models
         .iter()
-        .map(|model| check_model(&model.model()))
+        .map(|model| check_model(&model.model(&err.partial.submodels)))
         .collect();
     check(
         &report["check"]["findings"],
@@ -380,7 +500,7 @@ fn the_check_total_counts_findings_beyond_every_cap() {
     }
     input.push_str("[End]\n");
     let file = parse(input.as_bytes()).unwrap();
-    let report = check_model(&file.models[0].model());
+    let report = check_model(&file.models[0].model(&file.submodels));
     assert!(report.total_findings > MAX_FINDINGS);
     let check = file.check();
     assert_eq!(check.findings.total, report.total_findings);
