@@ -1,7 +1,7 @@
 //! CLI checks using synthetic IBIS 7.2 §§3–6 input.
 
 use ibis_si::check::{check_model, MAX_FINDINGS};
-use ibis_si::parse::{parse, MAX_ITEMS};
+use ibis_si::parse::{parse, Severity, MAX_ITEMS};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -591,4 +591,57 @@ fn a_bad_diff_pin_row_or_header_is_named_by_line() {
     rejected(&text, line_of(&text, "A Y"), undeclared);
     let text = edited(&[("[Pin]", &format!("[Diff Pin] {FOUR}\nA Z 0V 1ns\n[Pin]"))]);
     rejected(&text, line_of(&text, "A Z"), undeclared);
+}
+
+#[test]
+fn a_retained_top_level_declaration_ends_the_component() {
+    let extension = format!("[Diff Pin] {FOUR}\nA Z -150mV -1ns\n");
+    let pins = "A OUT Linear\nZ INV Linear\n";
+    for keyword in [
+        "[Test Data] Data1",
+        "[Test Load] Load1",
+        "[External Circuit] Circuit1",
+        "[Define Package Model] Package1",
+        "[Interconnect Model Set] Set1",
+    ] {
+        let inside = format!("{pins}{extension}{keyword}\n");
+        let text = edited(&[("A OUT Linear\n", &inside)]);
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.components[0].diff_pins.len(), 1, "{keyword}");
+
+        let outside = format!("{pins}{keyword}\n{extension}");
+        let text = edited(&[("A OUT Linear\n", &outside)]);
+        let file = parse(text.as_bytes()).unwrap_err().partial;
+        // The retained keyword warns first; the header is the only error.
+        let errors: Vec<_> = file
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| (d.line, d.message.as_ref()))
+            .collect();
+        let header = line_of(&text, "[Diff Pin]");
+        assert_eq!(
+            errors,
+            [(header, "expected a preceding [Component]")],
+            "{keyword}"
+        );
+        assert!(file.components[0].diff_pins.is_empty(), "{keyword}");
+    }
+}
+
+#[test]
+fn a_retained_definition_keeps_its_own_manufacturer() {
+    for keyword in ["Define Package Model", "Interconnect Model Set"] {
+        let block = format!("[{keyword}] Block1\n[Manufacturer] Other Lab\n[End]");
+        let text = edited(&[("[End]", &block)]);
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.components[0].manufacturer, Some("Example Lab"));
+        assert!(
+            file.diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Warning),
+            "{keyword}: {:?}",
+            file.diagnostics
+        );
+    }
 }

@@ -112,6 +112,11 @@ enum Owner {
     Model(usize),
     /// The tables of a `[Submodel]` belong to it, not to the `[Model]` before.
     Submodel,
+    /// A top-level declaration kept as text, outside any component or model.
+    Retained,
+    /// A retained `[Define Package Model]` or `[Interconnect Model Set]`,
+    /// which holds a `[Manufacturer]` of its own.
+    Definition,
 }
 
 /// The diagnostic of a section the reader keeps as text.
@@ -197,6 +202,10 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 owner = Owner::Component(file.components.len());
                 file.components.push(component);
                 components.push(Stated::new());
+            }
+            "manufacturer" if matches!(owner, Owner::Definition) => {
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
             }
             "manufacturer" | "package" | "pin" | "diff pin" => {
                 let Owner::Component(index) = owner else {
@@ -353,6 +362,16 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
             }
             "submodel" => {
                 owner = Owner::Submodel;
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "test data" | "test load" | "external circuit" => {
+                owner = Owner::Retained;
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "define package model" | "interconnect model set" => {
+                owner = Owner::Definition;
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
