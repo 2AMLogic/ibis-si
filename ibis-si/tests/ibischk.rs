@@ -874,6 +874,54 @@ const VARIANTS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The `[Pin]` rows of the `[Diff Pin]` variants, in place of the one of
+/// `linear.ibs`.
+const DIFF_PINS: &str = "A OUT Linear\nZ OUTN Linear\nC CLK Linear\n";
+const DIFF_FOUR: &str = "[Diff Pin] inv_pin vdiff tdelay_typ\n";
+const DIFF_SIX: &str = "[Diff Pin] inv_pin vdiff tdelay_typ tdelay_min tdelay_max\n";
+
+/// Name, header line and rows of each `[Diff Pin]` variant.
+const DIFF_VARIANTS: &[(&str, &str, &str)] = &[
+    ("diff-four-na", DIFF_FOUR, "A Z NA NA\n"),
+    ("diff-six-signed", DIFF_SIX, "A Z -150mV -1ns 0ns -2ns\n"),
+    ("diff-six-header-four-row", DIFF_SIX, "A Z 150mV 1ns\n"),
+    ("diff-four-header-six-row", DIFF_FOUR, "A Z 0V 1ns NA NA\n"),
+    (
+        "diff-header-min-only",
+        "[Diff Pin] inv_pin vdiff tdelay_typ tdelay_min\n",
+        "A Z 0V 1ns\n",
+    ),
+    (
+        "diff-header-name",
+        "[Diff Pin] inv vdiff tdelay_typ\n",
+        "A Z 0V 1ns\n",
+    ),
+    (
+        "diff-header-case",
+        "[Diff Pin] Inv_Pin Vdiff Tdelay_typ\n",
+        "A Z 0V 1ns\n",
+    ),
+    ("diff-empty", DIFF_FOUR, ""),
+    ("diff-row-three", DIFF_FOUR, "A Z 0V\n"),
+    ("diff-row-five", DIFF_SIX, "A Z 0V 1ns NA\n"),
+    ("diff-number-bad", DIFF_FOUR, "A Z abc 1ns\n"),
+    ("diff-number-nine", DIFF_FOUR, "A Z 0.150000V 1ns\n"),
+    ("diff-number-ten", DIFF_FOUR, "A Z 0.1500000V 1ns\n"),
+    ("diff-missing-mate", DIFF_FOUR, "A Q 0V 1ns\n"),
+    ("diff-unknown-pin", DIFF_FOUR, "Q Z 0V 1ns\n"),
+    ("diff-pin-case", DIFF_FOUR, "a Z 0V 1ns\n"),
+    ("diff-self", DIFF_FOUR, "A A 0V 1ns\n"),
+    ("diff-reuse-pin", DIFF_FOUR, "A Z 0V 1ns\nA C 0V 1ns\n"),
+    ("diff-reuse-inv-pin", DIFF_FOUR, "A Z 0V 1ns\nC Z 0V 1ns\n"),
+    ("diff-reversed", DIFF_FOUR, "A Z 0V 1ns\nZ A 0V 1ns\n"),
+    ("diff-repeated", DIFF_FOUR, "A Z 0V 1ns\nA Z 0V 1ns\n"),
+    (
+        "diff-twice",
+        DIFF_FOUR,
+        "A Z 0V 1ns\n[Diff Pin] inv_pin vdiff tdelay_typ\nA Z 0V 1ns\n",
+    ),
+];
+
 /// What a tool says about one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Outcome {
@@ -909,6 +957,37 @@ struct Case {
     bytes: Vec<u8>,
 }
 
+/// Each variant's name and text.
+fn variants() -> Vec<(String, String)> {
+    let edited = |name: &str, edits: &[(&str, &str)]| {
+        let mut text = LINEAR.to_owned();
+        for (from, to) in edits {
+            assert!(text.contains(from), "{name}: {from:?} is not in linear.ibs");
+            text = text.replace(from, to);
+        }
+        (name.to_owned(), text)
+    };
+    let mut variants: Vec<_> = VARIANTS
+        .iter()
+        .map(|(name, edits)| edited(name, edits))
+        .collect();
+    for (name, header, rows) in DIFF_VARIANTS {
+        let pins = format!("{DIFF_PINS}{header}{rows}");
+        variants.push(edited(name, &[("A OUT Linear\n", &pins)]));
+    }
+    for model in ["POWER", "GND", "NC", "CIRCUITCALL"] {
+        let pins = format!("A OUT Linear\nZ X {model}\n{DIFF_FOUR}A Z 0V 1ns\n");
+        let name = format!("diff-reserved-{}", model.to_ascii_lowercase());
+        variants.push(edited(&name, &[("A OUT Linear\n", &pins)]));
+    }
+    let before = format!("{DIFF_FOUR}A Z 0V 1ns\n[Pin]");
+    variants.push(edited(
+        "diff-before-pin",
+        &[("A OUT Linear\n", DIFF_PINS), ("[Pin]", &before)],
+    ));
+    variants
+}
+
 /// The fixtures, then one file per variant under the name `linear.ibs`, so
 /// that `[File Name]` stays true.
 fn cases() -> Vec<Case> {
@@ -928,15 +1007,10 @@ fn cases() -> Vec<Case> {
         });
     }
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ibischk");
-    for (name, edits) in VARIANTS {
-        let mut text = LINEAR.to_owned();
-        for (from, to) in *edits {
-            assert!(text.contains(from), "{name}: {from:?} is not in linear.ibs");
-            text = text.replace(from, to);
-        }
+    for (name, text) in variants() {
         assert_ne!(text, LINEAR, "{name}: no edit applied");
-        fs::create_dir_all(root.join(name)).unwrap();
-        let path = root.join(name).join("linear.ibs");
+        fs::create_dir_all(root.join(&name)).unwrap();
+        let path = root.join(&name).join("linear.ibs");
         fs::write(&path, &text).unwrap();
         cases.push(Case {
             name: format!("linear:{name}"),

@@ -11,6 +11,11 @@
 //! - Component, manufacturer, model and selector names and the `[Date]`
 //!   argument have at most 40 characters, pin names at most 5, and a pin
 //!   name is not repeated within a `[Pin]` (§§4, 5 and 6.1).
+//! - A `[Diff Pin]` lists `inv_pin vdiff tdelay_typ`, and optionally both
+//!   `tdelay_min` and `tdelay_max`. Its rows have four columns, or six under
+//!   the longer header, with numbers of at most 9 characters. Both pins are
+//!   declared by the component's preceding `[Pin]` (§5). As project rules,
+//!   neither has a reserved model and no pin is in two rows.
 //! - Sub-parameter names and values are case-sensitive (§3.2 rule 1).
 //!   `Vinh`, `Vinl`, `Vmeas`, `Cref`, `Rref` and `Vref` are written
 //!   `name = value`; the other sub-parameters take no `=` (§§5 and 6.1).
@@ -380,6 +385,9 @@ pub struct Component<'a> {
     pub package_model: Option<usize>,
     #[serde(serialize_with = "preview")]
     pub pins: Vec<Pin<'a>>,
+    /// The `[Diff Pin]` pairs in file order, empty without the keyword.
+    #[serde(serialize_with = "preview")]
+    pub diff_pins: Vec<DiffPin<'a>>,
 }
 
 impl Component<'_> {
@@ -479,6 +487,28 @@ pub struct Pin<'a> {
     pub r_pin: Option<f64>,
     pub l_pin: Option<f64>,
     pub c_pin: Option<f64>,
+}
+
+/// One `[Diff Pin]` pair (IBIS 7.2 §5), with what each `NA` stands for filled
+/// in. The models of the two pins, not the columns given, decide which of the
+/// values apply.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DiffPin<'a> {
+    pub line: usize,
+    /// The non-inverting pin.
+    pub pin: &'a str,
+    /// The inverting pin.
+    pub inv_pin: &'a str,
+    /// The receiver threshold magnitude in volts; 0.2 for `NA`.
+    pub vdiff: f64,
+    /// The launch time of `pin` relative to `inv_pin` in seconds, signed;
+    /// 0 for `NA`.
+    pub tdelay_typ: f64,
+    /// The minimum-magnitude delay in seconds; 0 for `NA` or four columns.
+    pub tdelay_min: f64,
+    /// The maximum-magnitude delay in seconds; `tdelay_typ` for `NA` or four
+    /// columns.
+    pub tdelay_max: f64,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
