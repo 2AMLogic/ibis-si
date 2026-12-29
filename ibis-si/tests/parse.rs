@@ -1,10 +1,15 @@
-//! Synthetic IBIS 7.2 files exercising §§3.2–4, 5 and 6.1, with its tables.
+//! Synthetic IBIS 7.2 files exercising §§3.2–4, 5, 6.1 and 7, with its
+//! tables and package models.
 
 use ibis_si::buffer::{derive, derive_with_ramp, Error, Method, Missing};
 use ibis_si::check::{DrivenState, Edge, FindingKind, Subject, TableKind};
-use ibis_si::model::{Corner, Corners, Fixture, IvPoint, IvTable, ModelType, Ramp, WaveformPoint};
+use ibis_si::model::{
+    Corner, Corners, Fixture, IvPoint, IvTable, ModelType, Ramp, SubmodelMode, SubmodelType,
+    WaveformPoint,
+};
 use ibis_si::parse::{
-    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, Severity, WaveformRow,
+    parse, Check, FixtureSection, IbisFile, IvRow, IvSection, Located, MatrixFormat, MatrixRow,
+    Severity, ViolationKind, WaveformRow,
 };
 
 const BOARD: &str = include_str!("fixtures/board.ibs");
@@ -57,7 +62,7 @@ fn components_pins_selectors_and_models_stay_in_file_order() {
     assert_eq!(slow.pullup_reference.unwrap().typ, Some(3.3));
     assert_eq!(slow.gnd_clamp_reference.unwrap().typ, Some(0.));
     assert!(slow.voltage_range.is_none());
-    let model = slow.model();
+    let model = slow.model(&file.submodels);
     assert_eq!(model.c_comp, None);
     assert_eq!(model.c_comp_pullup, slow.c_comp_pullup);
     assert_eq!(model.c_comp_pulldown, slow.c_comp_pulldown);
@@ -875,7 +880,7 @@ fn every_table_keyword_is_read_with_its_lines() {
 #[test]
 fn the_model_keeps_the_electrical_values_as_the_file_states_them() {
     let file = parse(TABLES.as_bytes()).unwrap();
-    let model = file.models[0].model();
+    let model = file.models[0].model(&file.submodels);
     assert_eq!(model.name, "Tables");
     assert_eq!(model.model_type, ModelType::PushPull);
     assert_eq!(
@@ -990,13 +995,14 @@ fn model_types_group_by_how_the_buffer_drives() {
     ] {
         let text = TABLES.replace("Model_type I/O", &format!("Model_type {kind}"));
         let file = parse(text.as_bytes()).unwrap();
-        let model = file.models[0].model();
+        let model = file.models[0].model(&file.submodels);
         assert_eq!(model.model_type, group, "{kind}");
         assert_eq!(model.ecl(), ecl, "{kind}");
     }
     // A model with no Model_type states none.
     let text = TABLES.replace("Model_type I/O\n", "");
-    let model = parse(text.as_bytes()).unwrap().models[0].model();
+    let file = parse(text.as_bytes()).unwrap();
+    let model = file.models[0].model(&file.submodels);
     assert_eq!(model.model_type, Unstated);
     assert_eq!(ModelType::of(Some("Series_switch")), Passive);
     assert_eq!(ModelType::of(Some("Shmegulator")), Passive);
@@ -1077,7 +1083,7 @@ fn na_is_absent_in_any_column_and_an_endpoint_is_left_to_the_checker() {
         (rising.fixture.v_fixture_min, rising.fixture.r_dut),
         (None, None)
     );
-    let fixture = &file.models[0].model().rising[0].fixture;
+    let fixture = &file.models[0].model(&file.submodels).rising[0].fixture;
     assert_eq!((fixture.v_fixture_min, fixture.r_dut), (None, None));
 }
 
@@ -1400,11 +1406,14 @@ fn a_non_monotonic_table_is_a_check_finding_at_the_output_keyword() {
     }
 }
 
+const SUBMODEL: &str = include_str!("fixtures/submodel.ibs");
+
 #[test]
-fn tables_after_a_submodel_belong_to_no_model() {
+fn a_submodel_is_read_and_the_tables_of_a_bus_hold_are_kept_as_text() {
     let input = b"[IBIS Ver] 7.2\n\
-                  [Model] M\nModel_type Output\nC_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n\
-                  [Submodel] S\nSubmodel_type Output\nC_comp 1p NA NA\n\
+                  [Model] M\nModel_type I/O\nC_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n\
+                  [Add Submodel]\nS Non-Driving\n\
+                  [Submodel] S\nSubmodel_type Bus_hold\n\
                   [Pulldown]\n-3.3 0 NA NA\n0 0 NA NA\n\
                   [Ramp]\ndV/dt_r 1/1n NA NA\ndV/dt_f 1/1n NA NA\n\
                   [Rising Waveform]\nR_fixture = 50\nV_fixture = 0\n0 0 NA NA\n1n 0 NA NA\n\
@@ -1415,6 +1424,34 @@ fn tables_after_a_submodel_belong_to_no_model() {
         .diagnostics
         .iter()
         .all(|d| d.severity == Severity::Warning));
+    // The bus hold's tables belong to it, not to the [Model] before, and
+    // are kept as text.
+    let retained: Vec<_> = file
+        .unknown
+        .iter()
+        .map(|section| (section.line, section.keyword))
+        .collect();
+    assert_eq!(
+        retained,
+        [(10, "Pulldown"), (13, "Ramp"), (16, "Rising Waveform")]
+    );
+    let model = &file.models[0];
+    assert!(model.pulldown.is_none() && model.ramp.is_none());
+    assert!(model.rising.is_empty() && model.falling.is_empty());
+    assert!(file.models[1].gnd_clamp.is_some());
+    // A keyword the submodel does not take still needs a [Model].
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel] S\nSubmodel_type Bus_hold\n[Voltage Range] 3.3 NA NA\n[End]\n",
+        5,
+        "Voltage Range",
+        "preceding [Model]",
+    );
+}
+
+#[test]
+fn a_dynamic_clamp_is_read_with_its_triggers_and_pulse_tables() {
+    let file = parse(SUBMODEL.as_bytes()).unwrap();
+    // The bus hold's and the fall back's tables are kept as text.
     let retained: Vec<_> = file
         .unknown
         .iter()
@@ -1423,23 +1460,415 @@ fn tables_after_a_submodel_belong_to_no_model() {
     assert_eq!(
         retained,
         [
-            (6, "Submodel"),
-            (9, "Pulldown"),
-            (12, "Ramp"),
-            (15, "Rising Waveform")
+            (110, "Pulldown"),
+            (118, "Pullup"),
+            (126, "Ramp"),
+            (138, "Pulldown"),
+            (142, "Ramp")
         ]
     );
+    assert!(file
+        .diagnostics
+        .iter()
+        .all(|d| d.severity == Severity::Warning));
+    assert!(file.violations.is_empty(), "{:?}", file.violations);
+    assert_eq!(file.submodels.len(), 3);
     let model = &file.models[0];
-    assert!(model.pulldown.is_none() && model.ramp.is_none());
-    assert!(model.rising.is_empty() && model.falling.is_empty());
-    assert!(file.models[1].gnd_clamp.is_some());
-    // A keyword the submodel does not take still needs a [Model].
+    let rows: Vec<_> = model
+        .submodels
+        .iter()
+        .map(|added| (added.line, added.name, added.mode))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (58, "Dyn_clamp", SubmodelMode::All),
+            (59, "Bus_hold_1", SubmodelMode::NonDriving),
+            (60, "Fall_back_1", SubmodelMode::Driving)
+        ]
+    );
+    let [dynamic, bus_hold, fall_back] = &file.submodels[..] else {
+        panic!("three submodels");
+    };
+    assert_eq!((dynamic.line, dynamic.name), (63, "Dyn_clamp"));
+    assert_eq!(dynamic.submodel_type, Some("Dynamic_clamp"));
+    let spec = dynamic.spec.as_ref().unwrap();
+    assert_eq!(spec.line, 65);
+    assert_eq!(spec.v_trigger_f.as_ref().unwrap().value.typ, Some(1.4));
+    assert_eq!(spec.v_trigger_f.as_ref().unwrap().value.min, Some(1.2));
+    assert_eq!(spec.v_trigger_r.as_ref().unwrap().line, 68);
+    assert!(spec.off_delay.is_none());
+    let gnd_pulse = dynamic.gnd_pulse.as_ref().unwrap();
+    assert_eq!(gnd_pulse.line, 73);
+    assert_eq!(gnd_pulse.points.len(), 5);
+    assert_eq!(
+        (gnd_pulse.points[2].line, gnd_pulse.points[2].time),
+        (77, 2e-9)
+    );
+    assert_eq!(gnd_pulse.points[2].voltage, Corners::new(0.9, 0.8, 1.0));
+    assert_eq!(dynamic.power_pulse.as_ref().unwrap().line, 88);
+    let clamp = dynamic.gnd_clamp.as_ref().unwrap();
+    assert_eq!((clamp.line, clamp.rows.len()), (80, 5));
+    assert_eq!(clamp.rows[0].voltage, -3.3);
+    assert_eq!(dynamic.power_clamp.as_ref().unwrap().line, 95);
+    // The tables stay off the top-level model, which keeps its own.
+    assert_eq!(model.gnd_clamp.as_ref().unwrap().line, 45);
+    assert_eq!(model.gnd_clamp.as_ref().unwrap().rows.len(), 4);
+    assert_eq!(bus_hold.submodel_type, Some("Bus_hold"));
+    assert!(bus_hold.gnd_clamp.is_none() && bus_hold.gnd_pulse.is_none());
+    assert_eq!(fall_back.submodel_type, Some("Fall_back"));
+    // The [Submodel] the rows name, as the buffer module reads them.
+    let typed = file.models[0].model(&file.submodels);
+    let names: Vec<_> = typed
+        .submodels
+        .iter()
+        .map(|added| (added.submodel.name.as_str(), added.submodel.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Dyn_clamp", SubmodelType::DynamicClamp),
+            ("Bus_hold_1", SubmodelType::BusHold),
+            ("Fall_back_1", SubmodelType::FallBack)
+        ]
+    );
+    let clamp = &typed.submodels[0].submodel;
+    assert_eq!(clamp.v_trigger_r.unwrap().max, Some(4.3));
+    assert_eq!(clamp.gnd_clamp.as_ref().unwrap().len(), 5);
+    assert_eq!(clamp.power_pulse.as_ref().unwrap()[3].time, 10e-9);
+    assert_eq!(
+        clamp.power_pulse.as_ref().unwrap()[2].voltage,
+        Corners::new(-0.9, -1.0, -0.8)
+    );
+    assert!(typed.submodels[1].submodel.v_trigger_f.is_some());
+}
+
+#[test]
+fn submodel_references_names_and_types_report_their_line() {
+    let head = "[IBIS Ver] 7.2\n[Model] M\nModel_type I/O\nC_comp 1p NA NA\n\
+                [Voltage Range] 3.3 NA NA\n[Add Submodel]\n";
+    let tail = "[Submodel] S\nSubmodel_type Dynamic_clamp\n[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n";
+    // A row that names no [Submodel] is a violation at the row, in the
+    // model's name, and adds nothing to the model.
+    let text = format!("{head}S Non-Driving\nT All\n[End]\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let unknown: Vec<_> = file
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::UnknownSubmodel)
+        .map(|v| (v.line, v.item, v.owner))
+        .collect();
+    // Neither row names a [Submodel] of this file.
+    assert_eq!(unknown, [(7, "S", Some("M")), (8, "T", Some("M"))]);
+    let typed = file.models[0].model(&file.submodels);
+    assert_eq!(typed.submodels.len(), 0);
+    // A [Submodel] without its Submodel_type is a violation at its keyword,
+    // and one without a clamp or pulse table a second one.
+    let text = format!(
+        "{head}S Non-Driving\n[Submodel] S\n[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\n[End]\n"
+    );
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let items: Vec<_> = file
+        .violations
+        .iter()
+        .filter(|v| v.owner == Some("S"))
+        .map(|v| (v.line, v.kind, v.item, v.owner))
+        .collect();
+    assert_eq!(
+        items,
+        [(8, ViolationKind::Missing, "Submodel_type", Some("S"))]
+    );
+    let typed = file.models[0].model(&file.submodels);
+    assert!(typed.submodels.is_empty());
+    // Named by case (section 3.2 rule 1).
+    let text = format!("{head}s Non-Driving\n{tail}[End]\n");
+    let file = parse(text.as_bytes()).unwrap();
+    assert!(file
+        .violations
+        .iter()
+        .any(|v| v.kind == ViolationKind::UnknownSubmodel && v.item == "s"));
+    // A dynamic clamp with a table meets the requirement; a submodel of
+    // another type needs none.
+    for (kind, required) in [
+        ("Dynamic_clamp", true),
+        ("Bus_hold", false),
+        ("Fall_back", false),
+    ] {
+        let text = format!("{head}S Non-Driving\n[Submodel] S\nSubmodel_type {kind}\n[End]\n");
+        let file = parse(text.as_bytes()).unwrap();
+        let missing = file
+            .violations
+            .iter()
+            .any(|v| v.line == 8 && v.item == "[GND Clamp]");
+        assert_eq!(required, missing, "{kind}");
+    }
+    let text = format!("{head}S Non-Driving\n{tail}{tail}");
+    assert_error(text.as_bytes(), 13, "Submodel", "duplicate [Submodel] name");
+    let name = "S".repeat(21);
+    let text =
+        format!("{head}S Non-Driving\n[Submodel] {name}\nSubmodel_type Dynamic_clamp\n[End]\n");
+    assert_error(text.as_bytes(), 8, "Submodel", "exceeds 20");
+    let text = format!("{head}S Non-Driving\n[Submodel] S\nSubmodel_type Dynamic\n[End]\n");
     assert_error(
-        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel] S\n[Voltage Range] 3.3 NA NA\n[End]\n",
-        4,
-        "Voltage Range",
+        text.as_bytes(),
+        9,
+        "Submodel",
+        "unknown Submodel_type value",
+    );
+    let text = format!("{head}S Non-Driving\n[Submodel] S\nC_comp 1p NA NA\n[End]\n");
+    assert_error(text.as_bytes(), 9, "Submodel", "unknown submodel parameter");
+}
+
+#[test]
+fn add_submodel_rows_take_a_name_and_a_mode_that_fit_the_model_type() {
+    let file = |model: &str, rows: &str| {
+        format!(
+            "[IBIS Ver] 7.2\n[File Name] f\n[File Rev] 1\n[Model] M\nModel_type {model}\n\
+             C_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n[Add Submodel]\n{rows}\
+             [Submodel] S\nSubmodel_type Dynamic_clamp\n[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n[End]\n"
+        )
+    };
+    // The mode cannot conflict with the model type (section 6.1).
+    for (kind, mode, reason) in [
+        ("Input", "Driving", "Driving mode conflicts"),
+        ("Input_diff", "Driving", "Driving mode conflicts"),
+        ("Terminator", "Driving", "Driving mode conflicts"),
+        ("Output", "Non-Driving", "Non-Driving mode conflicts"),
+        ("Output_diff", "Non-Driving", "Non-Driving mode conflicts"),
+    ] {
+        let text = file(kind, &format!("S {mode}\n"));
+        assert_error(text.as_bytes(), 9, "Add Submodel", reason);
+    }
+    for (kind, mode) in [
+        ("I/O", "Driving"),
+        ("I/O", "Non-Driving"),
+        ("3-state_diff", "All"),
+        ("Input", "Non-Driving"),
+        ("Input", "All"),
+        ("Output", "Driving"),
+        ("Output", "All"),
+        // An open output that is also an input has a non-driving state.
+        ("I/O_open_drain", "Non-Driving"),
+        ("I/O_open_sink", "Non-Driving"),
+        ("I/O_open_source", "Non-Driving"),
+    ] {
+        let text = file(kind, &format!("S {mode}\n"));
+        let parsed = parse(text.as_bytes()).unwrap();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{kind} {mode}: {:?}",
+            parsed.diagnostics
+        );
+        assert!(
+            parsed
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::UnknownSubmodel),
+            "{kind} {mode}: {:?}",
+            parsed.violations
+        );
+        assert_eq!(parsed.models[0].submodels[0].mode, mode_of(mode));
+    }
+    for (rows, reason) in [
+        ("S\n", "expected a submodel name and mode"),
+        ("S All extra\n", "expected a submodel name and mode"),
+        ("S Sometimes\n", "expected Driving, Non-Driving or All"),
+        ("S driving\n", "expected Driving, Non-Driving or All"),
+    ] {
+        let text = file("I/O", rows);
+        assert_error(text.as_bytes(), 9, "Add Submodel", reason);
+    }
+    for (kind, line, reason) in [
+        (
+            "Series",
+            6,
+            "not defined for a Series or Series_switch model",
+        ),
+        (
+            "Series_switch",
+            6,
+            "not defined for a Series or Series_switch model",
+        ),
+    ] {
+        let text = file(kind, "S All\n");
+        assert_error(text.as_bytes(), line + 2, "Add Submodel", reason);
+    }
+    let text = file("I/O", "S All\n[Add Submodel]\nS All\n");
+    assert_error(
+        text.as_bytes(),
+        10,
+        "Add Submodel",
+        "duplicate [Add Submodel]",
+    );
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Add Submodel]\nS All\n[End]\n",
+        2,
+        "Add Submodel",
         "preceding [Model]",
     );
+    // A bad row does not keep the good ones.
+    let text = file("I/O", "S All\nT Sometimes\n");
+    let parsed = parse(text.as_bytes()).unwrap_err().partial;
+    let names: Vec<_> = parsed.models[0]
+        .submodels
+        .iter()
+        .map(|added| added.name)
+        .collect();
+    assert_eq!(names, ["S"]);
+}
+
+#[test]
+fn submodel_spec_and_pulse_tables_report_their_line() {
+    let head = "[IBIS Ver] 7.2\n[Model] M\nModel_type I/O\nC_comp 1p NA NA\n\
+                [Voltage Range] 3.3 NA NA\n[Add Submodel]\nS All\n\
+                [Submodel] S\nSubmodel_type Dynamic_clamp\n";
+    let spec = "[Submodel Spec]\nV_trigger_f 1.4 1.2 1.6\nV_trigger_r 3.6 2.9 4.3\n";
+    let gnd_pulse = "[GND Pulse Table]\n0 0 0 0\n1n 0.9 0.8 1\n10n 0.9 0.8 1\n11n 0 0 0\n";
+    let clamp = "[GND Clamp]\n-3.3 0 NA NA\n0 0 NA NA\n";
+    for (keyword, text, line, reason) in [
+        (
+            "Submodel Spec",
+            format!("{spec}{spec}"),
+            13,
+            "duplicate [Submodel Spec]",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_f 1.4 1.2\n".to_owned(),
+            11,
+            "typ, min and max",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_f NA 1.2 1.6\n".to_owned(),
+            11,
+            "numeric typ",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_f = 1.4 1.2 1.6\n".to_owned(),
+            11,
+            "unexpected =",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_r 3.6 2.9 4.3\nV_trigger_r 3.6 2.9 4.3\n".to_owned(),
+            12,
+            "duplicate",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nOff_delay 5n 4n 6n\n".to_owned(),
+            11,
+            "Off_delay is only for a Bus_hold",
+        ),
+        (
+            "Submodel Spec",
+            "[Submodel Spec]\nV_trigger_x 1.4 1.2 1.6\n".to_owned(),
+            11,
+            "unknown submodel spec parameter",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 0 0\n".to_owned(),
+            10,
+            "at least 2 rows",
+        ),
+        (
+            "GND Pulse Table",
+            format!(
+                "[GND Pulse Table]\n{}",
+                (0..=100)
+                    .map(|k| format!("{k}n 0 0 0\n"))
+                    .collect::<String>()
+            ),
+            111,
+            "exceeds 100 rows",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 0 0\n1n 0.9 0.8 1\n1n 0 0 0\n".to_owned(),
+            13,
+            "must increase",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 0 0\n1n 0.9 0.8 1\n2n 0.5 0 0\n".to_owned(),
+            10,
+            "first and last typ offsets differ",
+        ),
+        (
+            "GND Pulse Table",
+            "[GND Pulse Table]\n0 0 NA NA\n1n 0 0.9 1\n2n 0 NA 0\n".to_owned(),
+            10,
+            "first and last max offsets differ",
+        ),
+        (
+            "GND Pulse Table",
+            format!("{gnd_pulse}{gnd_pulse}"),
+            15,
+            "duplicate [GND Pulse Table]",
+        ),
+        (
+            "GND Clamp",
+            format!("{clamp}{clamp}"),
+            13,
+            "duplicate [GND Clamp]",
+        ),
+    ] {
+        let text = format!("{head}{text}{clamp}[End]\n");
+        assert_error(text.as_bytes(), line, keyword, reason);
+    }
+    // A pulse table is started by its trigger, wherever the spec is.
+    for text in [
+        format!("{head}{spec}{gnd_pulse}"),
+        format!("{head}{gnd_pulse}{spec}"),
+    ] {
+        let text = format!("{text}{clamp}[End]\n");
+        let parsed = parse(text.as_bytes()).unwrap();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert!(parsed
+            .violations
+            .iter()
+            .all(|v| v.item != "[GND Clamp]" && v.item != "Submodel_type"));
+    }
+    let text = format!("{head}{gnd_pulse}{clamp}[End]\n");
+    assert_error(
+        text.as_bytes(),
+        8,
+        "Submodel",
+        "[GND Pulse Table] needs V_trigger_f",
+    );
+    // A trigger without its pulse table leaves the clamp static.
+    let text = format!("{head}{spec}{clamp}[End]\n");
+    let parsed = parse(text.as_bytes()).unwrap();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    // The submodel keywords need a [Submodel], and the model's a [Model].
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Model] M\n[Submodel Spec]\nV_trigger_f 1 1 1\n[End]\n",
+        3,
+        "Submodel Spec",
+        "preceding [Submodel]",
+    );
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Bus_hold\n[POWER Pulse Table]\n0 0 0 0\n1n 0 0 0\n[End]\n",
+        2,
+        "Submodel",
+        "needs V_trigger_r",
+    );
+    // Bus hold takes the Off_delay.
+    let bus = "[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Bus_hold\n[Submodel Spec]\nOff_delay 5n 4n 6n\n[End]\n";
+    assert!(parse(bus.as_bytes()).unwrap().diagnostics.is_empty());
+}
+
+fn mode_of(mode: &str) -> SubmodelMode {
+    match mode {
+        "Driving" => SubmodelMode::Driving,
+        "Non-Driving" => SubmodelMode::NonDriving,
+        _ => SubmodelMode::All,
+    }
 }
 
 #[test]
@@ -1808,7 +2237,8 @@ fn table_keywords_normalize_but_subparameter_names_do_not() {
 #[test]
 fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
     // linear.ibs states a [Ramp] and no waveform.
-    let model = parse(LINEAR.as_bytes()).unwrap().models[0].model();
+    let file = parse(LINEAR.as_bytes()).unwrap();
+    let model = file.models[0].model(&file.submodels);
     assert!(model.rising.is_empty() && model.falling.is_empty());
     assert_eq!(
         model.ramp,
@@ -1841,4 +2271,766 @@ fn a_ramp_only_model_drives_an_edge_only_when_the_ramp_is_allowed() {
         derive_with_ramp(&model, Corner::Min, Edge::Rising),
         Err(Error::Missing(Missing::Table(TableKind::Pullup)))
     );
+}
+
+const PACKAGE: &str = include_str!("fixtures/package.ibs");
+const BANDED: &str = include_str!("fixtures/package-banded.ibs");
+
+fn located(line: usize, value: &str) -> Located<&str> {
+    Located { line, value }
+}
+
+fn row(line: usize, entries: &[f64]) -> MatrixRow {
+    MatrixRow {
+        line,
+        entries: entries.to_vec(),
+    }
+}
+
+#[test]
+fn a_package_model_is_read_with_its_pins_and_matrices() {
+    // package.ibs: a Banded_matrix of bandwidth 0, a Full_matrix and a
+    // Sparse_matrix, each completed by symmetry.
+    let file = parse(PACKAGE.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let component = &file.components[0];
+    assert_eq!(component.package_model, Some(located(12, "example_pkg")));
+    assert_eq!(component.interconnect, None);
+    assert_eq!(file.package_models.len(), 1);
+    let model = &file.package_models[0];
+    assert_eq!((model.line, model.name), (61, "example_pkg"));
+    assert_eq!(model.manufacturer, Some("Example Lab"));
+    assert_eq!(model.oem, Some("Acme Package Co."));
+    assert_eq!(
+        model.description,
+        Some("4-pin synthetic package in three matrix formats")
+    );
+    assert_eq!(
+        model.pins,
+        [
+            located(67, "A"),
+            located(68, "B"),
+            located(69, "C"),
+            located(70, "D")
+        ]
+    );
+    assert_eq!(model.pin("C"), Some(2));
+    assert_eq!(model.pin("E"), None);
+    assert!(model.sections.is_none());
+    let data = model.data.as_ref().unwrap();
+    let resistance = data.resistance.as_ref().unwrap();
+    assert_eq!(
+        (resistance.line, resistance.format),
+        (
+            73,
+            MatrixFormat::Banded {
+                bandwidth: 0,
+                wrap: false
+            }
+        )
+    );
+    assert_eq!(
+        resistance.rows,
+        [
+            row(75, &[0.010, 0.0, 0.0, 0.0]),
+            row(77, &[0.0, 0.015, 0.0, 0.0]),
+            row(79, &[0.0, 0.0, 0.015, 0.0]),
+            row(81, &[0.0, 0.0, 0.0, 0.010])
+        ]
+    );
+    assert!(!resistance.coupled());
+    assert_eq!(
+        (data.inductance.line, data.inductance.format),
+        (84, MatrixFormat::Full)
+    );
+    assert_eq!(
+        data.inductance.rows,
+        [
+            row(85, &[1.0 * N, 0.2 * N, 0.1 * N, 0.05 * N]),
+            row(87, &[0.2 * N, 1.1 * N, 0.2 * N, 0.1 * N]),
+            row(89, &[0.1 * N, 0.2 * N, 1.2 * N, 0.2 * N]),
+            row(91, &[0.05 * N, 0.1 * N, 0.2 * N, 1.3 * N]),
+        ]
+    );
+    assert!(data.inductance.coupled());
+    assert_eq!(data.inductance.entry(3, 0), Some(0.05 * N));
+    assert_eq!(data.inductance.entry(0, 3), Some(0.05 * N));
+    assert_eq!(data.inductance.entry(4, 0), None);
+    assert_eq!(data.inductance.diagonal(1), Some(1.1 * N));
+    assert_eq!(
+        (data.capacitance.line, data.capacitance.format),
+        (94, MatrixFormat::Sparse)
+    );
+    assert_eq!(
+        data.capacitance.rows,
+        [
+            row(95, &[2.0 * P, -0.2 * P, 0.0, 0.0]),
+            row(98, &[-0.2 * P, 2.1 * P, -0.2 * P, 0.0]),
+            row(101, &[0.0, -0.2 * P, 2.2 * P, -0.2 * P]),
+            row(104, &[0.0, 0.0, -0.2 * P, 2.3 * P]),
+        ]
+    );
+    assert!(data.coupled);
+    assert_eq!(data.diagonal(2), Some([0.015, 1.2 * N, 2.2 * P]));
+    assert_eq!(data.diagonal(4), None);
+}
+
+#[test]
+fn a_banded_matrix_ends_at_the_last_pin_or_circles_back() {
+    // package-banded.ibs: a resistance matrix that ends at the last pin and
+    // two that circle back from it to the first, so that row D also gives
+    // the coupling of D to A.
+    let file = parse(BANDED.as_bytes()).unwrap();
+    assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+    let data = file.package_models[0].data.as_ref().unwrap();
+    assert_eq!(
+        data.resistance.as_ref().unwrap().format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: false
+        }
+    );
+    assert_eq!(
+        data.resistance.as_ref().unwrap().rows,
+        [
+            row(75, &[0.010, 0.001, 0.0, 0.0]),
+            row(77, &[0.001, 0.015, 0.001, 0.0]),
+            row(79, &[0.0, 0.001, 0.015, 0.001]),
+            row(81, &[0.0, 0.0, 0.001, 0.010]),
+        ]
+    );
+    assert_eq!(
+        data.inductance.format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: true
+        }
+    );
+    assert_eq!(
+        data.inductance.rows,
+        [
+            row(86, &[1.0 * N, 0.2 * N, 0.0, 0.2 * N]),
+            row(88, &[0.2 * N, 1.1 * N, 0.2 * N, 0.0]),
+            row(90, &[0.0, 0.2 * N, 1.2 * N, 0.2 * N]),
+            row(92, &[0.2 * N, 0.0, 0.2 * N, 1.3 * N]),
+        ]
+    );
+    assert_eq!(data.inductance.entry(0, 3), Some(0.2 * N));
+    assert_eq!(data.inductance.entry(3, 0), Some(0.2 * N));
+    assert_eq!(data.capacitance.format, data.inductance.format);
+    assert_eq!(data.capacitance.entry(3, 0), Some(-0.2 * P));
+}
+
+/// A file whose one package model lists `pins` names and holds `data` under
+/// `[Model Data]`.
+fn definition(pins: usize, numbers: &str, data: &str) -> String {
+    format!(
+        "[IBIS Ver] 7.2\n[Define Package Model] M\n[Manufacturer] Lab\n[OEM] OEM\n\
+         [Description] test\n[Number Of Pins] {pins}\n[Pin Numbers]\n{numbers}\
+         [Model Data]\n{data}[End Model Data]\n[End Package Model]\n[End]\n"
+    )
+}
+
+/// A diagonal `Full_matrix` of three pins, the upper half only.
+const FULL_C: &str =
+    "[Capacitance Matrix] Full_matrix\n[Row] A\n1p 0p 0p\n[Row] B\n1p 0p\n[Row] C\n1p\n";
+const NUMBERS: &str = "A\nB\nC\n";
+
+#[test]
+fn banded_rows_may_end_at_the_last_pin_or_circle_back_but_not_both() {
+    // Three pins and bandwidth 1: rows A and B are the same either way; row
+    // C has one entry, or two with the coupling of C to A.
+    for (row_c, wrap, entries) in [
+        ("1n\n", false, [0.0, 0.2 * N, 1.0 * N]),
+        ("1n 0.3n\n", true, [0.3 * N, 0.2 * N, 1.0 * N]),
+    ] {
+        let data = format!(
+            "[Inductance Matrix] Banded_matrix\n[Bandwidth] 1\n[Row] A\n1n 0.2n\n[Row] B\n1n 0.2n\n[Row] C\n{row_c}{FULL_C}"
+        );
+        let text = definition(3, NUMBERS, &data);
+        let file = parse(text.as_bytes()).unwrap();
+        let data = file.package_models[0].data.as_ref().unwrap();
+        assert_eq!(
+            data.inductance.format,
+            MatrixFormat::Banded { bandwidth: 1, wrap }
+        );
+        assert_eq!(data.inductance.rows[2].entries, entries);
+    }
+    // Bandwidth 0 is a diagonal matrix, the same either way.
+    let data = format!(
+        "[Inductance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n1n\n[Row] B\n1n\n[Row] C\n1n\n{FULL_C}"
+    );
+    let text = definition(3, NUMBERS, &data);
+    let file = parse(text.as_bytes()).unwrap();
+    let data = file.package_models[0].data.as_ref().unwrap();
+    assert_eq!(
+        data.inductance.format,
+        MatrixFormat::Banded {
+            bandwidth: 0,
+            wrap: false
+        }
+    );
+    assert!(!data.coupled);
+
+    // Four pins and bandwidth 1: row D is the first that can circle back,
+    // to A; the rows before it are the same in both forms.
+    let numbers = "A\nB\nC\nD\n";
+    let full_c = "[Capacitance Matrix] Full_matrix\n[Row] A\n1p 0p 0p 0p\n[Row] B\n1p 0p 0p\n[Row] C\n1p 0p\n[Row] D\n1p\n";
+    let banded = |bandwidth: usize, rows: &str| {
+        format!("[Inductance Matrix] Banded_matrix\n[Bandwidth] {bandwidth}\n{rows}{full_c}")
+    };
+    let rows = "[Row] A\n1n 0.2n\n[Row] B\n1n 0.2n\n[Row] C\n1n 0.2n\n[Row] D\n1n 0.2n\n";
+    let text = definition(4, numbers, &banded(1, rows));
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        file.package_models[0]
+            .data
+            .as_ref()
+            .unwrap()
+            .inductance
+            .format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: true
+        }
+    );
+    let rows = "[Row] A\n1n 0.2n\n[Row] B\n1n 0.2n\n[Row] C\n1n 0.2n\n[Row] D\n1n\n";
+    let text = definition(4, numbers, &banded(1, rows));
+    let file = parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        file.package_models[0]
+            .data
+            .as_ref()
+            .unwrap()
+            .inductance
+            .format,
+        MatrixFormat::Banded {
+            bandwidth: 1,
+            wrap: false
+        }
+    );
+
+    // Five pins and bandwidth 2: rows D and E may circle back or end at the
+    // last pin, but both the same way; and no row is longer than its band.
+    let numbers = "A\nB\nC\nD\nE\n";
+    let full_c = full_c
+        .replace("1p 0p 0p 0p", "1p 0p 0p 0p 0p")
+        .replace("[Row] B\n1p 0p 0p", "[Row] B\n1p 0p 0p 0p")
+        .replace("[Row] C\n1p 0p\n", "[Row] C\n1p 0p 0p\n")
+        .replace("[Row] D\n1p\n", "[Row] D\n1p 0p\n[Row] E\n1p\n");
+    let banded =
+        |rows: &str| format!("[Inductance Matrix] Banded_matrix\n[Bandwidth] 2\n{rows}{full_c}");
+    let full = "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n 0.2n 0.1n\n";
+    let text = definition(5, numbers, &banded(full));
+    let file = parse(text.as_bytes()).unwrap();
+    let data = file.package_models[0].data.as_ref().unwrap();
+    assert_eq!(
+        data.inductance.format,
+        MatrixFormat::Banded {
+            bandwidth: 2,
+            wrap: true
+        }
+    );
+    assert_eq!(data.inductance.entry(4, 0), Some(0.2 * N));
+    assert_eq!(data.inductance.entry(4, 1), Some(0.1 * N));
+    assert_eq!(data.inductance.entry(0, 4), Some(0.2 * N));
+    assert_eq!(data.inductance.entry(1, 4), Some(0.1 * N));
+    assert_eq!(data.inductance.entry(3, 0), Some(0.1 * N));
+    for (rows, line, reason) in [
+        (
+            "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n\n",
+            24,
+            "rows disagree on circling back",
+        ),
+        (
+            "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n\n[Row] E\n1n 0.2n 0.1n\n",
+            24,
+            "rows disagree on circling back",
+        ),
+        (
+            "[Row] A\n1n 0.2n 0.1n 0.05n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n 0.2n 0.1n\n",
+            16,
+            "expected 3 entries, found 4",
+        ),
+        (
+            "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n[Row] D\n1n 0.2n 0.1n\n[Row] E\n1n 0.2n\n",
+            24,
+            "expected 3 entries, found 2",
+        ),
+    ] {
+        assert_error(definition(5, numbers, &banded(rows)).as_bytes(), line, "Row", reason);
+    }
+    // Bandwidth 2 among 3 pins: rows A and B fill their band, and row C
+    // could circle back only further than (N - 1) / 2 allows.
+    let rows = "[Row] A\n1n 0.2n 0.1n\n[Row] B\n1n 0.2n 0.1n\n[Row] C\n1n 0.2n 0.1n\n";
+    assert_error(
+        definition(
+            3,
+            NUMBERS,
+            &format!("[Inductance Matrix] Banded_matrix\n[Bandwidth] 2\n{rows}{FULL_C}"),
+        )
+        .as_bytes(),
+        18,
+        "Row",
+        "a bandwidth of 2 cannot circle back among 3 pins",
+    );
+}
+
+#[test]
+fn package_model_errors_name_their_lines() {
+    // Edits of package.ibs: the line, the keyword and the message of an
+    // error each edit causes.
+    for (from, to, line, keyword, reason) in [
+        ("[OEM] Acme Package Co.\n", "", 61, "Define Package Model", "expected [OEM]"),
+        (
+            "[Description] 4-pin synthetic package in three matrix formats\n",
+            "",
+            61,
+            "Define Package Model",
+            "expected [Description]",
+        ),
+        (
+            "[Manufacturer] Example Lab\n[OEM]",
+            "[OEM]",
+            61,
+            "Define Package Model",
+            "expected [Manufacturer]",
+        ),
+        (
+            "[Manufacturer] Example Lab\n[OEM]",
+            "[Manufacturer] Example Lab\n[Manufacturer] Other\n[OEM]",
+            63,
+            "Manufacturer",
+            "duplicate [Manufacturer]",
+        ),
+        (
+            "[Description] 4-pin synthetic package in three matrix formats\n",
+            "[Description] x\nextra\n",
+            65,
+            "Description",
+            "unexpected data row",
+        ),
+        ("[Number Of Pins] 4", "[Number Of Pins] 0", 65, "Number Of Pins", "expected a positive integer"),
+        ("[Number Of Pins] 4", "[Number Of Pins]", 65, "Number Of Pins", "expected a positive integer"),
+        ("[Number Of Pins] 4\n", "[Number Of Pins] 4\nextra\n", 66, "Number Of Pins", "unexpected data row"),
+        ("[Number Of Pins] 4\n", "[Number Of Pins] 4\n[Number Of Pins] 4\n", 66, "Number Of Pins", "duplicate [Number Of Pins]"),
+        ("[Number Of Pins] 4\n", "[Number Of Pins] 3\n", 66, "Pin Numbers", "expected 3 pin names, found 4"),
+        (
+            "[Number Of Pins] 4\n[Pin Numbers]\nA\nB\nC\nD\n",
+            "[Pin Numbers]\nA\nB\nC\nD\n[Number Of Pins] 4\n",
+            70,
+            "Number Of Pins",
+            "expected [Number Of Pins] before [Pin Numbers]",
+        ),
+        ("[Pin Numbers]\n", "[Pin Numbers] x\n", 66, "Pin Numbers", "unexpected keyword argument"),
+        ("[Pin Numbers]\nA\nB\nC\n", "[Pin Numbers]\nA\nB\nA\n", 69, "Pin Numbers", "pin name repeated"),
+        ("[Pin Numbers]\nA\nB\n", "[Pin Numbers]\nA B\nB\n", 67, "Pin Numbers", "expected a pin name alone"),
+        ("[Pin Numbers]\nA\nB\n", "[Pin Numbers]\nABCDEF\nB\n", 67, "Pin Numbers", "pin name exceeds 5 characters"),
+        (
+            "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n",
+            "[Model Data]\n",
+            66,
+            "Model Data",
+            "expected a preceding [Pin Numbers]",
+        ),
+        (
+            "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n",
+            "[Pin Numbers]\nA\nB\nC\nD\n[Number Of Sections] 2\n[Model Data]\n",
+            72,
+            "Model Data",
+            "[Model Data] and [Number Of Sections] are mutually exclusive",
+        ),
+        (
+            "[Pin Numbers]\nA\nB\nC\nD\n[Model Data]\n",
+            "[Pin Numbers]\nA\nB\nC\nD\n[Number Of Sections] 0\n[Model Data]\n",
+            71,
+            "Number Of Sections",
+            "expected a positive integer",
+        ),
+        ("[Model Data]\n", "[Model Data] x\n", 71, "Model Data", "unexpected keyword argument"),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[Model Data]\n[End Model Data]\n",
+            107,
+            "Model Data",
+            "duplicate [Model Data]",
+        ),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[End Model Data]\n",
+            107,
+            "End Model Data",
+            "duplicate [End Model Data]",
+        ),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[Resistance Matrix] Full_matrix\n",
+            107,
+            "Resistance Matrix",
+            "expected [Resistance Matrix] before [End Model Data]",
+        ),
+        (
+            "[End Model Data]\n",
+            "[End Model Data]\n[Row] A\n1n\n",
+            107,
+            "Row",
+            "expected a matrix keyword before [Row]",
+        ),
+        (
+            "[Resistance Matrix] Banded_matrix",
+            "[Resistance Matrix] Diagonal_matrix",
+            73,
+            "Resistance Matrix",
+            "expected Full_matrix, Banded_matrix or Sparse_matrix",
+        ),
+        ("[Resistance Matrix] Banded_matrix", "[Resistance Matrix]", 73, "Resistance Matrix", "expected Full_matrix, Banded_matrix or Sparse_matrix"),
+        ("[Resistance Matrix] Banded_matrix", "[Resistance Matrix] Full_matrix Banded_matrix", 73, "Resistance Matrix", "expected Full_matrix, Banded_matrix or Sparse_matrix"),
+        (
+            "[Resistance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n",
+            "[Resistance Matrix] Banded_matrix\n5m\n[Bandwidth] 0\n[Row] A\n",
+            74,
+            "Resistance Matrix",
+            "unexpected data row",
+        ),
+        ("[Bandwidth] 0\n", "", 73, "Resistance Matrix", "expected [Bandwidth] for Banded_matrix"),
+        ("[Bandwidth] 0", "[Bandwidth] -1", 74, "Bandwidth", "expected a non-negative integer"),
+        ("[Bandwidth] 0", "[Bandwidth] 1.5", 74, "Bandwidth", "expected a non-negative integer"),
+        ("[Bandwidth] 0", "[Bandwidth] 4", 74, "Bandwidth", "bandwidth must be less than the 4 pins"),
+        ("[Bandwidth] 0\n", "[Bandwidth] 0\nextra\n", 75, "Bandwidth", "unexpected data row"),
+        ("[Bandwidth] 0\n", "[Bandwidth] 0\n[Bandwidth] 0\n", 75, "Bandwidth", "duplicate [Bandwidth]"),
+        (
+            "[Bandwidth] 0\n[Row] A\n10m\n",
+            "[Row] A\n10m\n[Bandwidth] 0\n",
+            76,
+            "Bandwidth",
+            "[Bandwidth] after [Row]",
+        ),
+        (
+            "[Inductance Matrix] Full_matrix\n",
+            "[Inductance Matrix] Full_matrix\n[Bandwidth] 1\n",
+            85,
+            "Bandwidth",
+            "[Bandwidth] needs Banded_matrix",
+        ),
+        ("[Row] A\n10m\n", "[Row] Q\n10m\n", 75, "Row", "\"Q\" is not in [Pin Numbers]"),
+        ("[Row] A\n10m\n", "[Row]\n10m\n", 75, "Row", "\"\" is not in [Pin Numbers]"),
+        ("[Row] A\n10m\n", "[Row] A B\n10m\n", 75, "Row", "\"A B\" is not in [Pin Numbers]"),
+        (
+            "[Row] A\n10m\n[Row] B\n15m\n",
+            "[Row] B\n10m\n[Row] A\n15m\n",
+            75,
+            "Row",
+            "expected [Row] for A",
+        ),
+        (
+            "[Row] A\n10m\n",
+            "[Row] A\n10m\n[Row] A\n10m\n",
+            77,
+            "Row",
+            "expected [Row] for B",
+        ),
+        (
+            "[Row] D\n10m\n",
+            "",
+            82,
+            "Inductance Matrix",
+            "expected 4 [Row]s in the [Resistance Matrix] on line 73, found 3",
+        ),
+        ("[Row] A\n10m\n", "[Row] A\n10m 1m\n", 75, "Row", "expected 1 entries, found 2"),
+        (
+            "[Row] A\n1.0n 0.2n 0.1n 0.05n\n",
+            "[Row] A\n1.0n 0.2n\n",
+            85,
+            "Row",
+            "expected 4 entries, found 2",
+        ),
+        ("1.0n 0.2n 0.1n 0.05n", "1.0n 0.2n x 0.05n", 86, "Row", "expected a finite number"),
+        ("A 2.0p\nB -0.2p\n", "A 2.0p B -0.2p\n", 96, "Row", "expected a pin name and a value"),
+        ("[Row] B\nB 2.1p\nC -0.2p\n", "[Row] B\nA -0.2p\nB 2.1p\n", 99, "Row", "entry below the diagonal"),
+        ("[Row] A\nA 2.0p\nB -0.2p\n", "[Row] A\nB -0.2p\n", 95, "Row", "expected the diagonal entry"),
+        ("[Row] A\nA 2.0p\nB -0.2p\n", "[Row] A\nA 2.0p\nA 2.0p\n", 97, "Row", "entry repeated in this row"),
+        ("B -0.2p\n", "Q -0.2p\n", 97, "Row", "pin is not in [Pin Numbers]"),
+        (
+            "[Capacitance Matrix] Sparse_matrix",
+            "[Inductance Matrix] Full_matrix",
+            94,
+            "Inductance Matrix",
+            "duplicate [Inductance Matrix]",
+        ),
+        (
+            "[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n",
+            "",
+            61,
+            "Define Package Model",
+            "expected [Inductance Matrix]",
+        ),
+        ("[End Model Data]\n", "", 61, "Define Package Model", "expected [End Model Data]"),
+        ("[End Model Data]\n", "[End Model Data]\nextra\n", 107, "End Model Data", "unexpected data row"),
+        ("[End Package Model]\n", "", 107, "End", "expected [End Package Model] before this keyword"),
+        ("[End Package Model]\n", "[End Package Model] x\n", 107, "End Package Model", "unexpected keyword argument"),
+        ("[End Package Model]\n", "[End Package Model]\nextra\n", 108, "End Package Model", "unexpected data row"),
+        ("[Define Package Model] example_pkg\n", "[Define Package Model] example_pkg\nextra\n", 62, "Define Package Model", "unexpected data row"),
+        (
+            "[End]\n",
+            "[Define Package Model] example_pkg\n[Number Of Sections] 1\n[End Package Model]\n[End]\n",
+            108,
+            "Define Package Model",
+            "duplicate [Define Package Model] name",
+        ),
+    ] {
+        assert_error(PACKAGE.replace(from, to).as_bytes(), line, keyword, reason);
+    }
+    // Names of 41 characters; 40 is the limit (§7).
+    for (header, name, line, keyword) in [
+        ("[OEM]", "Acme Package Co.", 63, "OEM"),
+        ("[Package Model]", "example_pkg", 12, "Package Model"),
+        (
+            "[Define Package Model]",
+            "example_pkg",
+            61,
+            "Define Package Model",
+        ),
+    ] {
+        let from = format!("{header} {name}");
+        let long = format!("{header} {}", "P".repeat(41));
+        assert_error(
+            PACKAGE.replace(&from, &long).as_bytes(),
+            line,
+            keyword,
+            "name exceeds 40 characters",
+        );
+        let limit = format!("{header} {}", "P".repeat(40));
+        let text = PACKAGE.replace(&from, &limit);
+        let file = parse(text.as_bytes()).unwrap();
+        assert!(
+            file.diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Warning),
+            "{header}: {:?}",
+            file.diagnostics
+        );
+    }
+    // The component's keyword follows the rules of its own. Its edits
+    // reach past the keyword line, which also ends [Define Package Model].
+    for (from, to, line, keyword, reason) in [
+        (
+            "[Package Model] example_pkg\n[Pin]",
+            "[Package Model] example_pkg\nextra\n[Pin]",
+            13,
+            "Package Model",
+            "unexpected data row",
+        ),
+        (
+            "[Package Model] example_pkg\n[Pin]",
+            "[Package Model]\n[Pin]",
+            12,
+            "Package Model",
+            "missing keyword argument",
+        ),
+        (
+            "[Package Model] example_pkg\n[Pin]",
+            "[Package Model] example_pkg\n[Package Model] other\n[Pin]",
+            13,
+            "Package Model",
+            "duplicate [Package Model]",
+        ),
+    ] {
+        assert_error(PACKAGE.replace(from, to).as_bytes(), line, keyword, reason);
+    }
+    assert_error(
+        b"[IBIS Ver] 7.2\n[Package Model] x\n[End]\n",
+        2,
+        "Package Model",
+        "preceding [Component]",
+    );
+    // Neither [Model Data] nor [Number Of Sections].
+    let text = PACKAGE.replace(
+        "[Model Data]\n| A diagonal resistance matrix: a Banded_matrix of bandwidth 0.\n[Resistance Matrix] Banded_matrix\n[Bandwidth] 0\n[Row] A\n10m\n[Row] B\n15m\n[Row] C\n15m\n[Row] D\n10m\n| A Full inductance matrix: each row gives the diagonal and the upper half.\n[Inductance Matrix] Full_matrix\n[Row] A\n1.0n 0.2n 0.1n 0.05n\n[Row] B\n1.1n 0.2n 0.1n\n[Row] C\n1.2n 0.2n\n[Row] D\n1.3n\n| A Sparse capacitance matrix of Maxwell capacitances: one entry per line.\n[Capacitance Matrix] Sparse_matrix\n[Row] A\nA 2.0p\nB -0.2p\n[Row] B\nB 2.1p\nC -0.2p\n[Row] C\nC 2.2p\nD -0.2p\n[Row] D\nD 2.3p\n[End Model Data]\n",
+        "",
+    );
+    assert_ne!(text, PACKAGE);
+    assert_error(
+        text.as_bytes(),
+        61,
+        "Define Package Model",
+        "expected [Model Data] or [Number Of Sections]",
+    );
+    // The file without [End]: the block is cut short at its end.
+    let text = PACKAGE.replace("[End Package Model]\n[End]\n", "");
+    let err = parse(text.as_bytes()).unwrap_err();
+    let errors: Vec<_> = err
+        .partial
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.line, d.keyword, d.message.as_str()))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (61, "Define Package Model", "expected [End Package Model]"),
+            (106, "End", "missing [End]")
+        ]
+    );
+    assert_eq!(err.partial.package_models.len(), 1);
+    assert!(err.partial.package_models[0].data.is_some());
+}
+
+#[test]
+fn the_keywords_of_a_block_need_an_open_block() {
+    for keyword in [
+        "[Number Of Sections] 1",
+        "[Number Of Pins] 1",
+        "[Pin Numbers]",
+        "[Model Data]",
+        "[End Model Data]",
+        "[Resistance Matrix] Full_matrix",
+        "[Inductance Matrix] Full_matrix",
+        "[Capacitance Matrix] Full_matrix",
+        "[Bandwidth] 1",
+        "[Row] 1",
+        "[End Package Model]",
+    ] {
+        assert_error(
+            format!("[IBIS Ver] 7.2\n{keyword}\n[End]\n").as_bytes(),
+            2,
+            &keyword[1..keyword.find(']').unwrap()],
+            "expected a preceding [Define Package Model]",
+        );
+    }
+    // [OEM] and [Description] belong to other blocks the reader retains.
+    for keyword in ["[OEM] x", "[Description] x"] {
+        let text = format!("[IBIS Ver] 7.2\n{keyword}\n[End]\n");
+        let file = parse(text.as_bytes()).unwrap();
+        assert_eq!(file.package_models.len(), 0);
+        assert_eq!(
+            file.unknown[0].keyword,
+            &keyword[1..keyword.find(']').unwrap()]
+        );
+    }
+}
+
+#[test]
+fn a_block_cut_by_a_keyword_keeps_its_models_and_the_next_ones() {
+    // A second definition left open ends at the [Component] after it; the
+    // component is read as usual and the first model is complete.
+    let block = "[Define Package Model] second\n[Manufacturer] Late\n[OEM] OEM\n\
+                 [Description] x\n[Number Of Pins] 1\n[Number Of Sections] 1\n[Pin Numbers]\n\
+                 A\n[End Package Model]\n[Define Package Model] third\n[Manufacturer] Late\n";
+    let text = PACKAGE.replace(
+        "[End Package Model]\n",
+        &format!("[End Package Model]\n{block}"),
+    );
+    let err = parse(text.as_bytes()).unwrap_err();
+    let file = &err.partial;
+    assert_eq!(
+        file.package_models
+            .iter()
+            .map(|m| m.name)
+            .collect::<Vec<_>>(),
+        ["example_pkg", "second", "third"]
+    );
+    assert_eq!(file.package_models[2].line, 117);
+    let errors: Vec<_> = file
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.line, d.keyword, d.message.as_str()))
+        .collect();
+    assert_eq!(errors[0], (117, "Define Package Model", "expected [OEM]"));
+    assert_eq!(
+        errors[1],
+        (117, "Define Package Model", "expected [Description]")
+    );
+    assert_eq!(
+        errors[2],
+        (117, "Define Package Model", "expected [Number Of Pins]")
+    );
+    assert_eq!(
+        errors[3],
+        (117, "Define Package Model", "expected [Pin Numbers]")
+    );
+    assert_eq!(
+        errors[4],
+        (
+            117,
+            "Define Package Model",
+            "expected [Model Data] or [Number Of Sections]"
+        )
+    );
+    assert_eq!(
+        errors[5],
+        (
+            119,
+            "End",
+            "expected [End Package Model] before this keyword"
+        )
+    );
+}
+
+#[test]
+fn submodel_table_endpoints_and_structures_are_checked() {
+    let fixture = include_str!("fixtures/submodel.ibs");
+    let pulse = "[GND Pulse Table]\n0 0 NA 0\n1n 1 NA 1\n2n 0 NA 0\n";
+    let file = |table: &str| {
+        format!("[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type Dynamic_clamp\n{table}[End]\n")
+    };
+    // A whole min or max column may be NA; an endpoint of a stated one, or
+    // of the typ column, may not.
+    let spec = "[Submodel Spec]\nV_trigger_f 1 NA NA\n";
+    assert!(parse(file(&format!("{spec}{pulse}")).as_bytes()).is_ok());
+    let text = file(&pulse.replace("1n 1 NA 1\n2n 0 NA 0", "1n 1 1 1\n2n 0 NA 0"));
+    assert_error(
+        text.as_bytes(),
+        5,
+        "GND Pulse Table",
+        "min value of an endpoint",
+    );
+    let text = file("[GND Clamp]\n-3.3 NA 0 0\n0 0 0 0\n");
+    assert_error(text.as_bytes(), 5, "GND Clamp", "typ value of an endpoint");
+    // A fall back has one output table, not both.
+    let text = fixture.replace(
+        "Submodel_type Fall_back\n",
+        "Submodel_type Fall_back\n[Pullup]\n0 0 NA NA\n1 -1m NA NA\n",
+    );
+    let parsed = parse(text.as_bytes()).unwrap();
+    assert!(parsed
+        .violations
+        .iter()
+        .any(|v| v.kind == ViolationKind::NotPermitted && v.owner == Some("Fall_back_1")));
+}
+
+#[test]
+fn duplicate_structural_submodel_keywords_report_the_second_line() {
+    for kind in ["Bus_hold", "Fall_back"] {
+        for keyword in ["Pullup", "Pulldown", "Ramp"] {
+            let text = format!(
+                "[IBIS Ver] 7.2\n[Submodel] S\nSubmodel_type {kind}\n\
+                [{keyword}]\n| first table\n[{keyword}]\n| second table\n[End]\n"
+            );
+            assert_error(text.as_bytes(), 6, keyword, "duplicate");
+        }
+    }
+}
+
+#[test]
+fn a_matrix_after_end_model_data_is_rejected_and_not_kept() {
+    // [End Model Data] moved up to just before the capacitance matrix.
+    let text = PACKAGE.replace("[End Model Data]\n", "").replace(
+        "[Capacitance Matrix]",
+        "[End Model Data]\n[Capacitance Matrix]",
+    );
+    let line = 1 + text
+        .lines()
+        .position(|l| l.starts_with("[Capacitance Matrix]"))
+        .unwrap();
+    assert_error(
+        text.as_bytes(),
+        line,
+        "Capacitance Matrix",
+        "before [End Model Data]",
+    );
+    // The capacitance matrix is required, so none of the model's are kept.
+    let err = parse(text.as_bytes()).unwrap_err();
+    assert!(err.partial.package_models[0].data.is_none());
 }

@@ -79,6 +79,10 @@
 //! On a tie the earliest run is reported. With no open phase the width is
 //! zero and [`Width::open`] is `None`.
 //!
+//! # Masks
+//!
+//! [`mask`] checks either eye against a keep-out polygon and voltage rails.
+//!
 //! # Bounds
 //!
 //! A pulse report reads at most [`MAX_PHASES`] phases and [`MAX_CURSORS`] cursors
@@ -86,6 +90,7 @@
 //! [`Error::CursorLimit`], never a truncated result, so a pattern has at
 //! most `MAX_CURSORS` bits. The same input gives the same report.
 
+pub mod mask;
 mod measured;
 pub mod statistical;
 
@@ -181,6 +186,9 @@ pub enum Error {
     CursorLimit,
     SampleLimit,
     BitLimit,
+    /// The outer envelope of a pulse needs more than [`mask::MAX_WORK`]
+    /// cursor reads.
+    WorkLimit,
 }
 
 impl fmt::Display for Error {
@@ -190,6 +198,7 @@ impl fmt::Display for Error {
             Self::PhaseLimit => write!(f, "more than {MAX_PHASES} sampling phases"),
             Self::SampleLimit => write!(f, "more than {MAX_SAMPLES} waveform samples"),
             Self::BitLimit => write!(f, "more than {MAX_BITS} pattern bits"),
+            Self::WorkLimit => write!(f, "more than {} cursor reads", mask::MAX_WORK),
             Self::CursorLimit => {
                 write!(f, "a sampling phase reads more than {MAX_CURSORS} cursors")
             }
@@ -413,6 +422,78 @@ impl Request<'_> {
         })
     }
 
+    /// The inner and outer envelopes of every pattern over one UI centred
+    /// `center_s` after the main-cursor sample, for a [`mask`] check. Phases
+    /// are at offsets `center_s + j * step_s` for the `j` of
+    /// [`Self::analyse`], so with `center_s` zero the inner envelope is that
+    /// of the report. `center_s` is at most half a UI either way.
+    pub fn envelopes(&self, center_s: f64) -> Result<mask::Envelopes, Error> {
+        self.envelopes_with(&[], center_s)
+    }
+
+    pub(crate) fn envelopes_with(
+        &self,
+        feedback: &[f64],
+        center_s: f64,
+    ) -> Result<mask::Envelopes, Error> {
+        let pulse = self.pulse()?;
+        mask::check_center(center_s, self.ui_s)?;
+        let grid = phase_grid(self.ui_s, self.step_s)?;
+        let step = pulse.step_s;
+        let origin = |j| pulse.time_at(j) + center_s;
+
+        let mut inner = Vec::with_capacity(grid.len());
+        for j in grid.sample_offsets() {
+            let offset = j as f64 * step + center_s;
+            let phase = self.phase(&pulse, origin(j), offset, feedback, |_| {})?;
+            inner.push(MeasuredPhase::from(&phase));
+        }
+
+        // The outer envelope bends where some cursor crosses a sample. Fold
+        // every such offset into one UI, in sample units from the centre.
+        let ui = self.ui_s / step;
+        let half = ui / 2.0;
+        let shift = pulse.main as f64 + center_s / step;
+        let mut breaks: Vec<f64> = (0..self.samples.len())
+            .map(|i| {
+                let r = i as f64 - shift;
+                mask::snap(r - (r / ui).round() * ui)
+            })
+            .chain(
+                grid.sample_offsets()
+                    .map(|j| j as f64)
+                    .filter(|j| j.abs() < half),
+            )
+            .chain([-half, half])
+            .collect();
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup_by(|a, b| (*a - *b).abs() <= mask::SNAP);
+        let cursors = pulse.t_max / self.ui_s + 3.0;
+        if breaks.len() as f64 * cursors > mask::MAX_WORK as f64 {
+            return Err(Error::WorkLimit);
+        }
+
+        let swing = self.high_v - self.low_v;
+        let mut outer = mask::Outer::new(grid.sample_offsets(), step, center_s);
+        for u in breaks {
+            let (mut negative, mut positive) = (0.0, 0.0);
+            pulse.cursors(origin(0) + u * step, self.ui_s, |k, p| {
+                let p = reduce(feedback, k, p);
+                negative += p.min(0.0);
+                positive += p.max(0.0);
+            })?;
+            outer.fold(
+                u,
+                self.low_v + swing * negative,
+                self.low_v + swing * positive,
+            );
+        }
+        Ok(mask::Envelopes {
+            inner,
+            outer: outer.finish()?,
+        })
+    }
+
     /// The post-cursors `p_1..=p_count` of the main-cursor sample, before
     /// any feedback. One past the record reads zero.
     pub(crate) fn post_cursors(&self, count: usize) -> Result<Vec<f64>, Error> {
@@ -457,7 +538,7 @@ impl Request<'_> {
     }
 }
 
-/// Cursor `k` less its decision-feedback tap, if it has one.
+/// Cursor `k` of value `p` after decision feedback.
 fn reduce(feedback: &[f64], k: i64, p: f64) -> f64 {
     if k >= 1 && (k as usize) <= feedback.len() {
         p - feedback[k as usize - 1]

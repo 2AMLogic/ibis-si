@@ -10,8 +10,46 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #93**: feat(link): drive and measure differential IBIS buffer pairs
+- **PR #89**: feat(eye): add the USB-IF full-speed transmit eye mask
+- **PR #88**: feat(parse): read and validate IBIS differential pin pairs in inspect
+- **PR #90**: feat(link): simulate passive rational-admittance S-parameter channels
+- **PR #87**: feat(link): simulate lossless coupled differential pairs
+- **PR #80**: feat(eye): check eyes against masks, with USB 2.0 high-speed templates
+- **Issue #82** (closed): Add IBIS [Diff Pin] differential buffer-pair checking, coupled differential link simulation, and USB 2.0 full-speed masks
+- **Issue #86** (closed): Drive and measure differential IBIS buffer pairs
+- **Issue #85** (closed): Add the USB-IF full-speed transmit eye mask
+- **Issue #83** (closed): Parse and validate IBIS differential pin pairs in inspect
+- **Issue #81** (closed): Simulate passive rational-admittance S-parameter channels in ibis-si::link
+- **Issue #84** (closed): Simulate lossless coupled differential lines and cross-conductor termination
+- **Issue #77** (closed): Add eye-diagram mask checking with USB 2.0 high-speed templates
+
 ### 2026-12-28
 
+- **PR #78**: feat(parse): enforce IBIS 7.2 required keywords and model references
+- **PR #75**: fix(link): simulate long dielectric lines as sections in series
+- **PR #72**: feat(link): simulate lossy transmission lines
+- **PR #68**: feat(equalize): apply transmit and receive equalization to a pulse response and search settings
+- **PR #69**: feat: drive an edge from [Ramp] when a model has no waveform
+- **PR #63**: feat: measure the receiver eye of a simulated bit pattern
+- **PR #59**: test: share one ngspice harness between buffer and ngspice tests
+- **PR #57**: refactor: centralize IBIS section name validation
+- **PR #55**: refactor(parse): recognize waveform fixture parameters with one lookup
+- **PR #53**: feat(link): load a link with IBIS receivers behind their packages
+- **PR #54**: refactor(parse): share the case-insensitive NA check between triples and optional numbers
+- **Issue #76** (closed): Enforce IBIS 7.2 required keywords and pin/selector cross-references in the checker and ibischk suite
+- **Issue #74** (closed): Lossy lines: long or finely stepped dielectric lines are refused as UnreliableFit
+- **Issue #44** (closed): Simulate lossy transmission lines
+- **Issue #48** (closed): Apply transmit and receive equalization to a pulse response and search for the best settings
+- **Issue #62** (closed): Drive a link from [Ramp] when an IBIS model has no waveform tables
+- **Issue #61** (closed): Measure the eye of a simulated bit pattern and compare it with peak distortion
+- **Issue #58** (closed): Share one ngspice test harness between tests/buffer.rs and tests/ngspice.rs
+- **Issue #56** (closed): Share required-name validation across four IBIS section headers
+- **Issue #49** (closed): Recognize and store waveform fixture parameters with one lookup
+- **Issue #45** (closed): Let an IBIS receiver load a link
+- **Issue #51** (closed): Share the case-insensitive NA check across IBIS numeric and ramp columns
 - **PR #50**: feat(link): drive a link with a bit pattern of both edges
 - **PR #42**: feat(link): drive a link node with a buffer's switching coefficients
 - **Issue #43** (closed): Drive a link with a bit pattern, not only one edge

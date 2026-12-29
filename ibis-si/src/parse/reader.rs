@@ -1,13 +1,18 @@
 //! IBIS 7.2 §§3.3–4 (keyword hierarchy and header), 5 (component,
 //! package, pin and selector), 6.1 and 9 (model statement, corners and
-//! tables).
+//! tables). The keywords of a `[Define Package Model]` go to
+//! [`super::package`].
 
 use super::lexer::{number, optional, optional_number};
+use super::package;
+use super::require::{self, Stated, C_COMP, PACKAGE, RESERVED_MODELS, SUBMODEL_TABLES};
 use super::{
-    Component, Corners, Diagnostic, FixtureSection, IbisFile, IvRow, IvSection, Located,
-    ModelSection, ModelSelector, Package, Pin, RampSection, Row, Section, Selection, Severity,
-    WaveformRow, WaveformSection,
+    AddedSubmodelRow, Component, Corner, Corners, Diagnostic, DiffPin, FixtureSection, IbisFile,
+    IvRow, IvSection, Located, ModelSection, ModelSelector, Package, PackageModel, Pin,
+    PulseSection, RampSection, Row, Section, Selection, Severity, SpecSection, SubmodelMode,
+    SubmodelSection, WaveformRow, WaveformSection,
 };
+use std::collections::{HashMap, HashSet};
 
 type Diagnostics<'a> = Vec<Diagnostic<'a>>;
 
@@ -25,13 +30,40 @@ const VERSIONS: [&str; 18] = [
 ];
 
 /// §4 limits the `[Date]` argument, and §§5 and 6.1 the component,
-/// manufacturer, model and selector names, to this many characters.
-const NAME_LENGTH: usize = 40;
-/// §5 `[Pin]`: "5 characters max".
-const PIN_NAME_LENGTH: usize = 5;
+/// manufacturer, model and selector names, to this many characters; §7 the
+/// package model, `[Manufacturer]` and `[OEM]` names of a definition.
+pub(super) const NAME_LENGTH: usize = 40;
+/// §5 `[Pin]`: "5 characters max"; §7 says the same of `[Pin Numbers]`.
+pub(super) const PIN_NAME_LENGTH: usize = 5;
+/// §5 `[Diff Pin]`: the column headers on the keyword line. The last two are
+/// listed together or not at all.
+const DIFF_COLUMNS: [&str; 5] = ["inv_pin", "vdiff", "tdelay_typ", "tdelay_min", "tdelay_max"];
+/// §5 `[Diff Pin]`: "9 characters max" for `vdiff` and the delays.
+const DIFF_NUMBER_LENGTH: usize = 9;
+/// §5 `[Diff Pin]`: the threshold in volts that `NA` in `vdiff` stands for.
+const DIFF_THRESHOLD: f64 = 0.2;
 
 /// §5: the allowed values of `Si_location` and `Timing_location`.
 const LOCATIONS: [&str; 2] = ["Die", "Pin"];
+/// §6.2 `[Submodel]`: "must not contain more than 20 characters".
+const SUBMODEL_NAME_LENGTH: usize = 20;
+/// §6.2 `[Submodel]`: the values of `Submodel_type`.
+const SUBMODEL_TYPES: [&str; 3] = ["Dynamic_clamp", "Bus_hold", "Fall_back"];
+/// §6.1 `[Add Submodel]`: "not defined for Series or Series_switch model types".
+const NO_SUBMODEL: [&str; 2] = ["Series", "Series_switch"];
+/// §6.1 `[Add Submodel]`: the model types that never drive, so a `Driving`
+/// submodel would conflict with them.
+const NEVER_DRIVES: [&str; 4] = ["Input", "Input_ECL", "Input_diff", "Terminator"];
+/// §6.1 `[Add Submodel]`: "an Open or Output type", which has no
+/// non-driving state for a `Non-Driving` submodel.
+const ALWAYS_DRIVES: [&str; 6] = [
+    "Output",
+    "Output_diff",
+    "Output_ECL",
+    "Open_drain",
+    "Open_sink",
+    "Open_source",
+];
 /// §6.1: the values of `Model_type`, `Polarity` and `Enable`.
 const MODEL_TYPES: [&str; 21] = [
     "Input",
@@ -62,10 +94,12 @@ const ENABLES: [&str; 2] = ["Active-High", "Active-Low"];
 /// §6.1: the rows of an I-V table, and of a V-T table.
 const IV_ROWS: std::ops::RangeInclusive<usize> = 2..=100;
 const WAVEFORM_ROWS: std::ops::RangeInclusive<usize> = 2..=1000;
+/// §6.2: the rows of a `[GND Pulse Table]` or `[POWER Pulse Table]`.
+const PULSE_ROWS: std::ops::RangeInclusive<usize> = 2..=100;
 /// §6.1: the waveforms of one edge in a `[Model]`.
 const WAVEFORMS: usize = 100;
 
-fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
+pub(super) fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
     if slot.is_some() {
         return Err("duplicate declaration");
     }
@@ -74,7 +108,11 @@ fn assign<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
 }
 
 /// A name longer than `max` characters is rejected with `reason` (§§4–6.1).
-fn within_limit(text: &str, max: usize, reason: &'static str) -> Result<(), &'static str> {
+pub(super) fn within_limit(
+    text: &str,
+    max: usize,
+    reason: &'static str,
+) -> Result<(), &'static str> {
     if text.chars().count() > max {
         Err(reason)
     } else {
@@ -102,7 +140,23 @@ enum Owner {
     Component(usize),
     Model(usize),
     /// The tables of a `[Submodel]` belong to it, not to the `[Model]` before.
-    Submodel,
+    Submodel(usize),
+    /// A top-level declaration kept as text, outside any component or model.
+    Retained,
+    /// A retained `[Interconnect Model Set]`, which holds a `[Manufacturer]`
+    /// of its own.
+    Definition,
+}
+
+/// Closes a `[Define Package Model]` block that a keyword outside it cut
+/// short at `end`, its line and keyword.
+fn cut<'a>(
+    open: package::Definition<'a>,
+    end: (usize, &'a str),
+    models: &mut Vec<PackageModel<'a>>,
+    diagnostics: &mut Diagnostics<'a>,
+) {
+    models.push(package::finish(open, Some(end), diagnostics));
 }
 
 /// The diagnostic of a section the reader keeps as text.
@@ -117,6 +171,13 @@ fn retained<'a>(section: &Section<'a>) -> Diagnostic<'a> {
 
 pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     let mut owner = Owner::File;
+    // The `[Define Package Model]` block being read, if any.
+    let mut definition: Option<package::Definition> = None;
+    // What each entry of `file.components`, `file.models` and `file.submodels`
+    // states.
+    let mut components: Vec<Stated> = Vec::new();
+    let mut models: Vec<Stated> = Vec::new();
+    let mut submodels: Vec<Stated> = Vec::new();
     let diagnostics = &mut file.diagnostics;
     let mut sections = sections
         .into_iter()
@@ -132,7 +193,20 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
     for (name, section) in sections {
         let argument = section.argument;
         let line = section.line;
-        let error = |message| Diagnostic::error(line, section.keyword, message);
+        let keyword = section.keyword;
+        let error = |message| Diagnostic::error(line, keyword, message);
+        if package::read(
+            &mut definition,
+            &mut file.package_models,
+            &name,
+            &section,
+            diagnostics,
+        ) {
+            continue;
+        }
+        // Set by the arm for a keyword the reader does not know, which is
+        // retained and, as anywhere else, ends no block.
+        let mut unknown = false;
         match name.as_str() {
             "ibis ver" | "file name" | "file rev" => {
                 section.require_argument(diagnostics);
@@ -184,13 +258,28 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 });
                 owner = Owner::Component(file.components.len());
                 file.components.push(component);
+                components.push(Stated::new());
             }
-            "manufacturer" | "package" | "pin" => {
+            "manufacturer" if matches!(owner, Owner::Definition) => {
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "manufacturer" | "package" | "pin" | "diff pin" => {
                 let Owner::Component(index) = owner else {
                     diagnostics.push(error("expected a preceding [Component]"));
                     continue;
                 };
                 let component = &mut file.components[index];
+                let stated = &mut components[index];
+                let first = stated.insert(match name.as_str() {
+                    "manufacturer" => "[Manufacturer]",
+                    "package" => "[Package]",
+                    "diff pin" => "[Diff Pin]",
+                    _ => "[Pin]",
+                });
+                if name == "package" {
+                    stated.extend(PACKAGE.into_iter().filter(|p| given(&section, p)));
+                }
                 let result = match name.as_str() {
                     "manufacturer" => {
                         section.require_name(diagnostics);
@@ -198,6 +287,11 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                         assign(&mut component.manufacturer, argument)
                     }
                     "package" => assign(&mut component.package, section.package(diagnostics)),
+                    "diff pin" if first => {
+                        component.diff_pins = diff_pins(&section, &component.pins, diagnostics);
+                        Ok(())
+                    }
+                    "diff pin" => Err("duplicate [Diff Pin]"),
                     _ if component.pins.is_empty() => {
                         component.pins = pins(&section, diagnostics);
                         Ok(())
@@ -208,16 +302,32 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     diagnostics.push(error(reason));
                 }
             }
-            // Package models replace the [Package] and [Pin] parasitics
-            // (section 7.2). They are kept as text, but the component notes
-            // that it names one.
-            "package model"
-            | "alternate package models"
-            | "pin mapping"
-            | "interconnect model group" => {
+            // Section 7.2 ranks the model above [Package] and [Pin]; the
+            // component notes its name for `IbisFile::package` to resolve.
+            "package model" => {
+                let Owner::Component(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Component]"));
+                    continue;
+                };
+                section.require_name(diagnostics);
+                section.reject_rows(diagnostics);
+                let named = Located {
+                    line,
+                    value: argument,
+                };
+                let component = &mut file.components[index];
+                if assign(&mut component.package_model, named).is_err() {
+                    diagnostics.push(error("duplicate [Package Model]"));
+                }
+            }
+            // Both hand the package to a model the reader does not read
+            // (§7.2); the component notes the first.
+            "pin mapping" | "interconnect model group" => {
                 if let Owner::Component(index) = owner {
-                    let component = &mut file.components[index];
-                    component.package_model.get_or_insert(line);
+                    file.components[index].interconnect.get_or_insert(Located {
+                        line,
+                        value: section.keyword,
+                    });
                 }
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
@@ -234,8 +344,43 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                     ..ModelSection::default()
                 };
                 section.parameters(diagnostics, |p| model.set(p));
+                let mut stated = Stated::new();
+                if given(&section, "Model_type") {
+                    stated.insert("Model_type");
+                }
+                if C_COMP.iter().any(|name| given(&section, name)) {
+                    stated.insert("C_comp");
+                }
+                models.push(stated);
                 owner = Owner::Model(file.models.len());
                 file.models.push(model);
+            }
+            "add submodel" => {
+                let Owner::Model(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Model]"));
+                    continue;
+                };
+                if !models[index].insert("[Add Submodel]") {
+                    diagnostics.push(error("duplicate [Add Submodel]"));
+                    continue;
+                }
+                section.require_rows(diagnostics);
+                section.reject_argument(diagnostics);
+                let kind = file.models[index].model_type;
+                if kind.is_some_and(|kind| NO_SUBMODEL.contains(&kind)) {
+                    diagnostics.push(error(
+                        "[Add Submodel] is not defined for a Series or Series_switch model",
+                    ));
+                    continue;
+                }
+                for row in &section.rows {
+                    match added_submodel(row, kind) {
+                        Ok(added) => file.models[index].submodels.push(added),
+                        Err(reason) => {
+                            diagnostics.push(Diagnostic::error(row.line, section.keyword, reason));
+                        }
+                    }
+                }
             }
             "voltage range"
             | "temperature range"
@@ -263,13 +408,51 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
             }
             "pullup" | "pulldown" | "gnd clamp" | "power clamp" | "ramp" | "rising waveform"
             | "falling waveform" => {
-                let Owner::Model(index) = owner else {
-                    if matches!(owner, Owner::Submodel) {
-                        diagnostics.push(retained(&section));
-                        file.unknown.push(section);
-                    } else {
-                        diagnostics.push(error("expected a preceding [Model]"));
+                if let Owner::Submodel(index) = owner {
+                    // A dynamic clamp's clamp tables are read; the tables a
+                    // bus hold or a fall back submodel holds are kept as text.
+                    match name.as_str() {
+                        "gnd clamp" | "power clamp" => {
+                            let keyword = section.keyword;
+                            submodels[index]
+                                .insert(SUBMODEL_TABLES[usize::from(name == "power clamp")]);
+                            let submodel = &mut file.submodels[index];
+                            let slot = match name.as_str() {
+                                "gnd clamp" => &mut submodel.gnd_clamp,
+                                _ => &mut submodel.power_clamp,
+                            };
+                            if slot.is_some() {
+                                let message = format!("duplicate [{keyword}]");
+                                diagnostics.push(Diagnostic::error(line, keyword, message));
+                            } else {
+                                let table = iv_table(&section, diagnostics);
+                                let rows = table.rows.iter().map(|r| (r.line, r.current));
+                                endpoints(keyword, rows, diagnostics);
+                                *slot = Some(table);
+                            }
+                        }
+                        _ => {
+                            // The structure a bus hold or a fall back must
+                            // have is checked from the keywords present.
+                            let unique = match name.as_str() {
+                                "pullup" => Some("[Pullup]"),
+                                "pulldown" => Some("[Pulldown]"),
+                                "ramp" => Some("[Ramp]"),
+                                _ => None,
+                            };
+                            if unique.is_some_and(|item| !submodels[index].insert(item)) {
+                                let keyword = section.keyword;
+                                let message = format!("duplicate [{keyword}]");
+                                diagnostics.push(Diagnostic::error(line, keyword, message));
+                            }
+                            diagnostics.push(retained(&section));
+                            file.unknown.push(section);
+                        }
                     }
+                    continue;
+                }
+                let Owner::Model(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Model]"));
                     continue;
                 };
                 let keyword = section.keyword;
@@ -289,6 +472,9 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                         *slot = Some(iv_table(&section, diagnostics));
                     }
                     continue;
+                }
+                if name == "ramp" {
+                    models[index].insert("[Ramp]");
                 }
                 match name.as_str() {
                     "ramp" if model.ramp.is_some() => {
@@ -313,17 +499,201 @@ pub(super) fn read<'a>(sections: Vec<Section<'a>>, file: &mut IbisFile<'a>) {
                 }
             }
             "submodel" => {
-                owner = Owner::Submodel;
+                section.require_name_within(
+                    diagnostics,
+                    SUBMODEL_NAME_LENGTH,
+                    "submodel name exceeds 20 characters",
+                );
+                let mut submodel = SubmodelSection {
+                    line,
+                    name: argument,
+                    ..SubmodelSection::default()
+                };
+                section.parameters(diagnostics, |p| match p.name {
+                    "Submodel_type" => {
+                        let value = choice(
+                            single(p.plain()?)?,
+                            &SUBMODEL_TYPES,
+                            "unknown Submodel_type value",
+                        )?;
+                        assign(&mut submodel.submodel_type, value)
+                    }
+                    _ => Err("unknown submodel parameter"),
+                });
+                if !argument.is_empty() && file.submodels.iter().any(|s| s.name == argument) {
+                    diagnostics.push(error("duplicate [Submodel] name"));
+                }
+                let mut stated = Stated::new();
+                if given(&section, "Submodel_type") {
+                    stated.insert("Submodel_type");
+                }
+                submodels.push(stated);
+                owner = Owner::Submodel(file.submodels.len());
+                file.submodels.push(submodel);
+            }
+            "submodel spec" | "gnd pulse table" | "power pulse table" => {
+                let Owner::Submodel(index) = owner else {
+                    diagnostics.push(error("expected a preceding [Submodel]"));
+                    continue;
+                };
+                let keyword = section.keyword;
+                let submodel = &mut file.submodels[index];
+                if name == "submodel spec" {
+                    if submodel.spec.is_some() {
+                        diagnostics.push(error("duplicate [Submodel Spec]"));
+                        continue;
+                    }
+                    section.reject_argument(diagnostics);
+                    // A trigger row that is present but malformed has its own
+                    // diagnostic, and still counts as stated for a pulse table.
+                    for row in &section.rows {
+                        match section.parameter(row).name {
+                            "V_trigger_r" => {
+                                submodels[index].insert("V_trigger_r");
+                            }
+                            "V_trigger_f" => {
+                                submodels[index].insert("V_trigger_f");
+                            }
+                            "Off_delay" => {
+                                submodels[index].insert("Off_delay");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let bus_hold = |kind: Option<&str>| kind.is_none_or(|kind| kind == "Bus_hold");
+                    let mut spec = SpecSection {
+                        line,
+                        ..SpecSection::default()
+                    };
+                    section.parameters(diagnostics, |p| {
+                        let value = Located {
+                            line: p.line,
+                            value: triple(p.plain()?, number)?,
+                        };
+                        match p.name {
+                            "V_trigger_r" => assign(&mut spec.v_trigger_r, value),
+                            "V_trigger_f" => assign(&mut spec.v_trigger_f, value),
+                            "Off_delay" if bus_hold(submodel.submodel_type) => {
+                                assign(&mut spec.off_delay, value)
+                            }
+                            "Off_delay" => Err("Off_delay is only for a Bus_hold submodel"),
+                            _ => Err("unknown submodel spec parameter"),
+                        }
+                    });
+                    submodel.spec = Some(spec);
+                    continue;
+                }
+                let slot = match name.as_str() {
+                    "gnd pulse table" => &mut submodel.gnd_pulse,
+                    _ => &mut submodel.power_pulse,
+                };
+                submodels[index]
+                    .insert(SUBMODEL_TABLES[2 + usize::from(name == "power pulse table")]);
+                if slot.is_some() {
+                    let message = format!("duplicate [{keyword}]");
+                    diagnostics.push(Diagnostic::error(line, keyword, message));
+                } else {
+                    *slot = Some(pulse_table(&section, diagnostics));
+                }
+            }
+            "test data" | "test load" | "external circuit" => {
+                owner = Owner::Retained;
+                diagnostics.push(retained(&section));
+                file.unknown.push(section);
+            }
+            "define package model" => {
+                section.require_name(diagnostics);
+                section.reject_rows(diagnostics);
+                if let Some(open) = definition.take() {
+                    diagnostics.push(error("expected [End Package Model] before this keyword"));
+                    cut(open, (line, keyword), &mut file.package_models, diagnostics);
+                }
+                if file
+                    .package_models
+                    .iter()
+                    .any(|model| model.name == argument)
+                {
+                    diagnostics.push(error("duplicate [Define Package Model] name"));
+                }
+                definition = Some(package::Definition::new(&section));
+                owner = Owner::File;
+                continue;
+            }
+            "interconnect model set" => {
+                owner = Owner::Definition;
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
             "end" => section.reject_argument(diagnostics),
             _ => {
+                unknown = true;
                 diagnostics.push(retained(&section));
                 file.unknown.push(section);
             }
         }
+        // Any other keyword outside the block ends it before its
+        // [End Package Model].
+        if !unknown {
+            if let Some(open) = definition.take() {
+                diagnostics.push(error("expected [End Package Model] before this keyword"));
+                cut(open, (line, keyword), &mut file.package_models, diagnostics);
+            }
+        }
     }
+    if let Some(open) = definition.take() {
+        diagnostics.push(Diagnostic::error(
+            open.line(),
+            "Define Package Model",
+            "expected [End Package Model]",
+        ));
+        file.package_models
+            .push(package::finish(open, None, diagnostics));
+    }
+    // A model the file does not define may sit in an external .pkg file,
+    // which is not read; a component naming one keeps its [Package] values.
+    for component in &file.components {
+        if let Some(named) = &component.package_model {
+            if !file
+                .package_models
+                .iter()
+                .any(|model| model.name == named.value)
+            {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    line: named.line,
+                    keyword: "Package Model",
+                    message: format!(
+                        "package model {:?} is not defined in this file; external .pkg files are not read",
+                        named.value
+                    ),
+                });
+            }
+        }
+    }
+    // §6.2: a pulse table is started by its trigger, which the [Submodel
+    // Spec] states before or after it.
+    for (submodel, stated) in file.submodels.iter().zip(&submodels) {
+        for (pulse, trigger, keyword, needed) in [
+            (
+                &submodel.gnd_pulse,
+                stated.contains("V_trigger_f"),
+                "GND Pulse Table",
+                "V_trigger_f",
+            ),
+            (
+                &submodel.power_pulse,
+                stated.contains("V_trigger_r"),
+                "POWER Pulse Table",
+                "V_trigger_r",
+            ),
+        ] {
+            if pulse.is_some() && !trigger {
+                let message = format!("[{keyword}] needs {needed} in the [Submodel Spec]");
+                diagnostics.push(Diagnostic::error(submodel.line, "Submodel", message));
+            }
+        }
+    }
+    file.violations = require::violations(file, &components, &models, &submodels);
 }
 
 impl<'a> Section<'a> {
@@ -378,7 +748,7 @@ impl<'a> Section<'a> {
         }
     }
 
-    fn require_argument(&self, diagnostics: &mut Diagnostics<'a>) {
+    pub(super) fn require_argument(&self, diagnostics: &mut Diagnostics<'a>) {
         if self.argument.is_empty() {
             diagnostics.push(Diagnostic::error(
                 self.line,
@@ -389,14 +759,22 @@ impl<'a> Section<'a> {
     }
 
     fn require_name(&self, diagnostics: &mut Diagnostics<'a>) {
+        self.require_name_within(diagnostics, NAME_LENGTH, "name exceeds 40 characters");
+    }
+
+    fn require_name_within(
+        &self,
+        diagnostics: &mut Diagnostics<'a>,
+        max: usize,
+        reason: &'static str,
+    ) {
         self.require_argument(diagnostics);
-        if let Err(reason) = within_limit(self.argument, NAME_LENGTH, "name exceeds 40 characters")
-        {
+        if let Err(reason) = within_limit(self.argument, max, reason) {
             diagnostics.push(Diagnostic::error(self.line, self.keyword, reason));
         }
     }
 
-    fn reject_argument(&self, diagnostics: &mut Diagnostics<'a>) {
+    pub(super) fn reject_argument(&self, diagnostics: &mut Diagnostics<'a>) {
         if !self.argument.is_empty() {
             diagnostics.push(Diagnostic::error(
                 self.line,
@@ -406,7 +784,7 @@ impl<'a> Section<'a> {
         }
     }
 
-    fn reject_rows(&self, diagnostics: &mut Diagnostics<'a>) {
+    pub(super) fn reject_rows(&self, diagnostics: &mut Diagnostics<'a>) {
         for row in &self.rows {
             diagnostics.push(Diagnostic::error(
                 row.line,
@@ -807,6 +1185,98 @@ fn optional_value(value: Option<Located<Option<f64>>>) -> Option<Located<f64>> {
     })
 }
 
+/// A `[GND Pulse Table]` or `[POWER Pulse Table]` (§6.2): rows of
+/// `time V(typ) V(min) V(max)`, 2 to 100 of them, with increasing times and
+/// the first offset of each column equal to the last, as the pulse returns
+/// its clamp to where it was. A malformed row is reported and not kept.
+fn pulse_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> PulseSection {
+    section.reject_argument(diagnostics);
+    let keyword = section.keyword;
+    if *PULSE_ROWS.start() > section.rows.len() {
+        let message = format!("expected at least {} rows", PULSE_ROWS.start());
+        diagnostics.push(Diagnostic::error(section.line, keyword, message));
+    }
+    let mut points = Vec::new();
+    let mut data_rows = 0;
+    for row in &section.rows {
+        data_rows += 1;
+        if data_rows > *PULSE_ROWS.end() {
+            if data_rows == *PULSE_ROWS.end() + 1 {
+                let message = format!("table exceeds {} rows", PULSE_ROWS.end());
+                diagnostics.push(Diagnostic::error(row.line, keyword, message));
+            }
+            continue;
+        }
+        match table_row(row.text, "expected a time and typ, min and max offsets") {
+            Ok((time, voltage)) => {
+                if points
+                    .last()
+                    .is_some_and(|last: &WaveformRow| time <= last.time)
+                {
+                    diagnostics.push(Diagnostic::error(
+                        row.line,
+                        keyword,
+                        "time values must increase",
+                    ));
+                    continue;
+                }
+                points.push(WaveformRow {
+                    line: row.line,
+                    time,
+                    voltage,
+                });
+            }
+            Err(reason) => diagnostics.push(Diagnostic::error(row.line, keyword, reason)),
+        }
+    }
+    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+        for (column, a, b) in [
+            ("typ", first.voltage.typ, last.voltage.typ),
+            ("min", first.voltage.min, last.voltage.min),
+            ("max", first.voltage.max, last.voltage.max),
+        ] {
+            if a != b {
+                let message = format!("the first and last {column} offsets differ");
+                diagnostics.push(Diagnostic::error(section.line, keyword, message));
+            }
+        }
+    }
+    let rows = points.iter().map(|point| (point.line, point.voltage));
+    endpoints(keyword, rows, diagnostics);
+    PulseSection {
+        line: section.line,
+        points,
+    }
+}
+
+/// The endpoints of a submodel's clamp or pulse table: the first and last
+/// rows state a typ value, and a min or max value unless the whole column is
+/// `NA` (§6.2). The checker, which reports them for a `[Model]`, does not
+/// read a submodel's tables.
+fn endpoints<'a>(
+    keyword: &'a str,
+    rows: impl Iterator<Item = (usize, Corners)>,
+    diagnostics: &mut Diagnostics<'a>,
+) {
+    let rows: Vec<_> = rows.collect();
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return;
+    };
+    for (column, corner) in [
+        ("typ", Corner::Typ),
+        ("min", Corner::Min),
+        ("max", Corner::Max),
+    ] {
+        let stated = corner == Corner::Typ || rows.iter().any(|r| r.1.get(corner).is_some());
+        for (line, values) in [first, last] {
+            if stated && values.get(corner).is_none() {
+                let message = format!("the {column} value of an endpoint is NA");
+                diagnostics.push(Diagnostic::error(line, keyword, message));
+            }
+        }
+    }
+}
+
 impl<'a> ModelSection<'a> {
     fn set(&mut self, p: Parameter<'a>) -> Result<(), &'static str> {
         match p.name {
@@ -917,4 +1387,132 @@ fn pins<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Vec<Pin
         pins.push(pin);
     }
     pins
+}
+
+/// A `[Diff Pin]` (§5): rows of `pin inv_pin vdiff tdelay_typ`, optionally
+/// followed by `tdelay_min tdelay_max`, naming pins of the preceding `[Pin]`.
+/// A pin belongs to at most one pair and may not use a reserved model. A row
+/// that breaks a rule is reported and not kept.
+fn diff_pins<'a>(
+    section: &Section<'a>,
+    pins: &[Pin<'a>],
+    diagnostics: &mut Diagnostics<'a>,
+) -> Vec<DiffPin<'a>> {
+    section.require_rows(diagnostics);
+    let columns: Vec<_> = section.argument.split_ascii_whitespace().collect();
+    if columns != DIFF_COLUMNS && columns != DIFF_COLUMNS[..3] {
+        diagnostics.push(Diagnostic::error(
+            section.line,
+            section.keyword,
+            "expected inv_pin vdiff tdelay_typ and optional tdelay_min tdelay_max headers",
+        ));
+        return Vec::new();
+    }
+    let models: HashMap<_, _> = pins.iter().map(|pin| (pin.name, pin.model)).collect();
+    let mut paired = HashSet::new();
+    let mut pairs = Vec::new();
+    for row in &section.rows {
+        match diff_pin(row, columns.len(), &models) {
+            Ok(pair) if paired.contains(pair.pin) || paired.contains(pair.inv_pin) => {
+                diagnostics.push(Diagnostic::error(
+                    row.line,
+                    section.keyword,
+                    "pin already belongs to a differential pair",
+                ));
+            }
+            Ok(pair) => {
+                paired.extend([pair.pin, pair.inv_pin]);
+                pairs.push(pair);
+            }
+            Err(reason) => {
+                diagnostics.push(Diagnostic::error(row.line, section.keyword, reason));
+            }
+        }
+    }
+    pairs
+}
+
+/// One row of a `[Diff Pin]` with `headers` column names on its keyword line.
+/// `models` maps each declared pin to its model name.
+fn diff_pin<'a>(
+    row: &Row<'a>,
+    headers: usize,
+    models: &HashMap<&str, &str>,
+) -> Result<DiffPin<'a>, &'static str> {
+    let fields: Vec<_> = row.text.split_ascii_whitespace().collect();
+    let (pin, inv_pin, vdiff, typ, min, max) = match fields[..] {
+        [pin, inv_pin, vdiff, typ] => (pin, inv_pin, vdiff, typ, "NA", "NA"),
+        [pin, inv_pin, vdiff, typ, min, max] if headers == DIFF_COLUMNS.len() => {
+            (pin, inv_pin, vdiff, typ, min, max)
+        }
+        [_, _, _, _, _, _] => return Err("six columns need tdelay_min and tdelay_max headers"),
+        _ => return Err("expected four or six columns"),
+    };
+    for name in [pin, inv_pin] {
+        within_limit(name, PIN_NAME_LENGTH, "pin name exceeds 5 characters")?;
+        let model = models.get(name).ok_or("pin is not declared in [Pin]")?;
+        if RESERVED_MODELS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(model))
+        {
+            return Err("pin has a reserved model name");
+        }
+    }
+    if pin == inv_pin {
+        return Err("a pin cannot pair with itself");
+    }
+    let value = |token| {
+        within_limit(token, DIFF_NUMBER_LENGTH, "number exceeds 9 characters")?;
+        optional_number(token)
+    };
+    let typ = value(typ)?.unwrap_or(0.0);
+    Ok(DiffPin {
+        line: row.line,
+        pin,
+        inv_pin,
+        vdiff: value(vdiff)?.map_or(DIFF_THRESHOLD, f64::abs),
+        tdelay_typ: typ,
+        tdelay_min: value(min)?.unwrap_or(0.0),
+        tdelay_max: value(max)?.unwrap_or(typ),
+    })
+}
+
+/// One row of an `[Add Submodel]` (§6.1): a submodel name and its mode under
+/// a top-level model of type `kind`, which the mode cannot conflict with.
+fn added_submodel<'a>(
+    row: &Row<'a>,
+    kind: Option<&str>,
+) -> Result<AddedSubmodelRow<'a>, &'static str> {
+    let mut fields = row.text.split_ascii_whitespace();
+    let (Some(name), Some(mode), None) = (fields.next(), fields.next(), fields.next()) else {
+        return Err("expected a submodel name and mode");
+    };
+    Ok(AddedSubmodelRow {
+        line: row.line,
+        name,
+        mode: submodel_mode(mode, kind)?,
+    })
+}
+
+/// §6.1 `[Add Submodel]`: the mode `text` of a submodel under a model of
+/// type `kind`. A model that never drives takes no `Driving` submodel, an
+/// Open or Output type no `Non-Driving` one; without a `Model_type` the
+/// conflict cannot be decided.
+fn submodel_mode(text: &str, kind: Option<&str>) -> Result<SubmodelMode, &'static str> {
+    let mode = match text {
+        "Driving" => SubmodelMode::Driving,
+        "Non-Driving" => SubmodelMode::NonDriving,
+        "All" => SubmodelMode::All,
+        _ => return Err("expected Driving, Non-Driving or All"),
+    };
+    let conflict = match (mode, kind) {
+        (SubmodelMode::Driving, Some(kind)) if NEVER_DRIVES.contains(&kind) => {
+            "Driving mode conflicts with an Input or Terminator model type"
+        }
+        (SubmodelMode::NonDriving, Some(kind)) if ALWAYS_DRIVES.contains(&kind) => {
+            "Non-Driving mode conflicts with an Output or Open model type"
+        }
+        _ => return Ok(mode),
+    };
+    Err(conflict)
 }

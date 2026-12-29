@@ -1,5 +1,5 @@
-//! JSON inspection of the file structure defined by IBIS 7.2 §§3–6.1, with
-//! the checker's findings and skips.
+//! JSON inspection of the file structure defined by IBIS 7.2 §§3–7, with
+//! its unmet requirements and the checker's findings and skips.
 
 use ibis_si::parse::{parse, Check, IbisFile};
 use serde::Serialize;
@@ -14,8 +14,8 @@ struct Inspection<'a> {
     check: Check,
 }
 
-/// `ok` is false when the reader reports an error or the checker a finding.
-/// A skipped check does not fail the file. The checker runs on the models
+/// `ok` is false when the reader reports an error or a violation, or the
+/// checker a finding. A skipped check does not fail the file. The checker runs on the models
 /// the reader produced, whether or not it reports an error.
 fn inspect(input: &[u8], mut output: impl Write) -> io::Result<ExitCode> {
     let (read, file) = match parse(input) {
@@ -23,7 +23,7 @@ fn inspect(input: &[u8], mut output: impl Write) -> io::Result<ExitCode> {
         Err(error) => (false, *error.partial),
     };
     let check = file.check();
-    let ok = read && check.findings.total == 0;
+    let ok = read && file.violations.is_empty() && check.findings.total == 0;
     serde_json::to_writer(&mut output, &Inspection { ok, file, check })?;
     writeln!(output)?;
     output.flush()?;

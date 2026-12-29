@@ -1,5 +1,5 @@
 use super::{
-    time_fraction, Coefficients, Currents, Error, Load, Method, Outside, Tables, CONDITION_EPS,
+    interval_fraction, Coefficients, Currents, Error, Load, Method, Outside, Tables, CONDITION_EPS,
     MAX_SAMPLES,
 };
 use crate::check::Edge;
@@ -27,7 +27,7 @@ impl Sampled {
             return self.volts[last];
         }
         let i = self.times.partition_point(|t| *t <= time) - 1;
-        let fraction = time_fraction(time, self.times[i], self.times[i + 1]);
+        let fraction = interval_fraction(time, self.times[i], self.times[i + 1]);
         let (a, b) = (self.volts[i], self.volts[i + 1]);
         (a * (1.0 - fraction) + b * fraction).clamp(a.min(b), a.max(b))
     }
@@ -152,7 +152,7 @@ fn solve(system: System, currents: &[Currents], rhs: &[f64]) -> Option<(f64, f64
     // 1 / eps can supply the measured current.
     let scaled = |current: f64, measured: f64| {
         (current.abs() > eps * measured.abs())
-            .then(|| measured / current)
+            .then_some(measured / current)
             .filter(|k| k.is_finite())
     };
     let c = &currents[0];
@@ -231,7 +231,7 @@ fn interpolate(
             k += 1;
         }
         for i in gap..k {
-            let fraction = time_fraction(times[i], times[gap - 1], times[k]);
+            let fraction = interval_fraction(times[i], times[gap - 1], times[k]);
             pullup[i] = pullup[gap - 1] + (pullup[k] - pullup[gap - 1]) * fraction;
             pulldown[i] = pulldown[gap - 1] + (pulldown[k] - pulldown[gap - 1]) * fraction;
             count += 1;

@@ -287,18 +287,47 @@ impl Request<'_> {
 
     /// The worst-case eye of the equalized pulse with decision feedback.
     pub fn analyse(&self) -> Result<Report, Error> {
-        let record = self.equalize()?;
-        self.feedback.check()?;
-        let pulse = eye::Request {
+        let (record, feedback_taps) = self.settle()?;
+        let eye = self
+            .pulse(&record)
+            .analyse_with(&feedback_taps)
+            .map_err(Error::Eye)?;
+        Ok(Report {
+            eye,
+            origin_s: record.origin_s,
+            samples: record.samples.len(),
+            feedback_taps,
+        })
+    }
+
+    /// The equalized eye's envelopes for an [`eye::mask`] check, as
+    /// [`eye::Request::envelopes`] with the feedback taps of
+    /// [`Self::analyse`]. Decision feedback is applied at every phase.
+    pub fn envelopes(&self, center_s: f64) -> Result<eye::mask::Envelopes, Error> {
+        let (record, feedback_taps) = self.settle()?;
+        self.pulse(&record)
+            .envelopes_with(&feedback_taps, center_s)
+            .map_err(Error::Eye)
+    }
+
+    fn pulse<'r>(&self, record: &'r Record) -> eye::Request<'r> {
+        eye::Request {
             samples: &record.samples,
             step_s: self.step_s,
             ui_s: self.ui_s,
             low_v: self.low_v,
             high_v: self.high_v,
             threshold_v: self.threshold_v,
-        };
+        }
+    }
+
+    /// The equalized record and its feedback taps.
+    fn settle(&self) -> Result<(Record, Vec<f64>), Error> {
+        let record = self.equalize()?;
+        self.feedback.check()?;
         let limit = self.feedback.tap_limit;
-        let feedback_taps: Vec<f64> = pulse
+        let feedback_taps: Vec<f64> = self
+            .pulse(&record)
             .post_cursors(self.feedback.post_cursors)
             .map_err(Error::Eye)?
             .into_iter()
@@ -311,13 +340,7 @@ impl Request<'_> {
                 }
             })
             .collect();
-        let eye = pulse.analyse_with(&feedback_taps).map_err(Error::Eye)?;
-        Ok(Report {
-            eye,
-            origin_s: record.origin_s,
-            samples: record.samples.len(),
-            feedback_taps,
-        })
+        Ok((record, feedback_taps))
     }
 
     fn check(&self) -> Result<(), Error> {

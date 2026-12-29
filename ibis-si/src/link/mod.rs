@@ -1,4 +1,6 @@
-//! Fixed-step transients for a chain of lossless lines with at most one stub.
+//! Fixed-step transients for a chain of transmission lines, ideal or
+//! lossy, with at most one stub, and N-port rational-admittance channels, or
+//! for one coupled differential pair.
 //!
 //! The JSON fields use SI units. All elements at a node connect in parallel
 //! to ground. Omit loads for an open end, or set `r_ohm` to zero for a short.
@@ -34,6 +36,258 @@
 //! analysis of lossless transmission lines”, Proc. IEEE (1967), and H. W.
 //! Dommel, “Digital computer solution of electromagnetic transients in single-
 //! and multiphase networks”, IEEE Trans. Power Apparatus and Systems (1969).
+//!
+//! # Coupled pairs
+//!
+//! A [`Pair`] is a lossless, symmetric pair of coupled conductors, positive
+//! and negative, over ground. Voltages are node voltages to ground in volts,
+//! with `Vdiff = Vp − Vn` and `Vcm = (Vp + Vn)/2`. Two modes travel without
+//! mixing, each with its own impedance and delay. The odd mode, `+v` and
+//! `−v` on the conductors, sees `z_odd_ohm` from each conductor to ground
+//! and takes `delay_odd_s`; the differential impedance is `2·z_odd_ohm`.
+//! The even mode, `v` on both, sees `z_even_ohm` from each conductor and
+//! takes `delay_even_s`; the common-mode impedance is `z_even_ohm/2`.
+//! Coupled lines on a board have `z_odd_ohm < z_even_ohm`, but any two
+//! positive values are accepted, and equal ones are two uncoupled lines.
+//!
+//! `r_cross_ohm` is one resistor between the two `to` conductors. It draws
+//! no current in the even mode. With `Rg` from each of those conductors to
+//! ground, the odd-mode load is `Rg ∥ (r_cross_ohm/2)` and the even-mode
+//! load `Rg`, each reflecting `(R − Z)/(R + Z)` against its own mode.
+//!
+//! The one supported topology is a single pair and its four distinct nodes,
+//! with `lines` empty. Each node takes the same sources and shunt loads as
+//! on any link. Cascades, stubs, several pairs and [`Channel`]s are refused
+//! with [`Error::Invalid`]. Without buffers, or where no die draws current
+//! at 0 V, a run without a driver starts at rest. Fractional delays are
+//! handled per mode as for a single line.
+//!
+//! ```
+//! use ibis_si::link::simulate_json;
+//!
+//! // Opposite 1 V steps through 40 ohms into an 80 ohm differential pair,
+//! // terminated by 80 ohms across the far conductors.
+//! let link = r#"{
+//!   "step_s": 1e-10, "samples": 30,
+//!   "nodes": [
+//!     {"name":"txp", "source":{"volts":1.0, "r_ohm":40}},
+//!     {"name":"txn", "source":{"volts":-1.0, "r_ohm":40}},
+//!     {"name":"rxp"},
+//!     {"name":"rxn"}
+//!   ],
+//!   "lines": [],
+//!   "pair": {"from":["txp","txn"], "to":["rxp","rxn"],
+//!     "z_even_ohm":60, "z_odd_ohm":40,
+//!     "delay_even_s":1.2e-9, "delay_odd_s":1e-9, "r_cross_ohm":80}
+//! }"#;
+//! let wave: serde_json::Value = serde_json::from_slice(&simulate_json(link)?).unwrap();
+//! let at = |node: &str, k: usize| wave["volts"][node][k].as_f64().unwrap();
+//! // The difference arrives after the odd-mode delay, matched.
+//! assert_eq!(at("rxp", 9), 0.0);
+//! assert!((at("rxp", 10) - 0.5).abs() < 1e-12);
+//! assert!((at("rxn", 10) + 0.5).abs() < 1e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # IBIS buffers on a pair
+//!
+//! [`Netlist::drive_pair`] puts complementary buffers on the two `from`
+//! nodes and a [`DiffReceiver`] on the two `to` nodes. Index 0 of each
+//! pair-wise array is the non-inverting pin, `[Diff Pin]`'s first, on the
+//! positive conductor; index 1 is `inv_pin`, on the negative one (IBIS 7.2
+//! §5). Each pin has its own [`Package`], from
+//! [`crate::parse::IbisFile::diff_pin_packages`], and each node its own
+//! loads.
+//!
+//! The inverting buffer launches the opposite edge, or the complemented
+//! bits. `tdelay` in the corner of the driver's coefficients
+//! ([`crate::parse::DiffPin::tdelay`]) is the non-inverting launch relative
+//! to the inverting one. Time is never negative: the earlier leg launches
+//! at the stimulus's own time, [`DiffStimulus::Edge`]'s `start_s` or 0 for
+//! a pattern's bit 0, and the other `|tdelay|` later. So a positive delay
+//! moves the non-inverting leg and a negative one the inverting leg.
+//! Coefficients are read at interval midpoints, so a delay shows to within
+//! one step.
+//!
+//! An end with a buffer solves both its dies together against the pair. With
+//! a die on each conductor, tables whose joint solution cannot be shown
+//! unique give [`Error::AmbiguousSolution`], as for dies joined by a
+//! [`Channel`]. The run starts at the DC operating point, where each
+//! conductor is a short from end to end.
+//!
+//! The [`DiffReport`] reads the two receiver dies: `Vp − Vn` and
+//! `(Vp + Vn)/2` at their extremes, and the crossings of `+|vdiff|` and
+//! `−|vdiff|`, interpolated as a receiver's. [`Waveform::differential`] and
+//! [`Waveform::common_mode`] give the traces themselves. A die with no
+//! series package element is its pin.
+//!
+//! # Lossy lines
+//!
+//! A [`Line`] is ideal, by `z_ohm` and `delay_s`, or lossy, by [`Rlgc`]:
+//! its series resistance and inductance and its shunt conductance and
+//! capacitance per metre, and its length, with an optional skin effect
+//! and dielectric loss tangent. The skin effect adds
+//! `r_ohm_per_m·(1 + j)·√(f/f_hz)` to the series impedance per metre, so
+//! that its resistance grows as `√f` and the internal inductance that
+//! keeps it causal falls as `1/√f`; a resistance alone would not be
+//! causal. The loss tangent is nearly constant from 1 kHz to 1 THz, and is
+//! the stated one at the centre of that band, about 31.6 MHz, with
+//! the logarithmically falling permittivity that the Kramers–Kronig
+//! relations give it, by the model of Djordjevic et al., IEEE Trans.
+//! Electromagnetic Compatibility 43(4), 2001. The module documentation of
+//! the line's frequency-domain model has the equations. The capacitance
+//! `c_f_per_m` is the high-frequency one, and the wavefront takes
+//! `length_m·√(l_h_per_m·c_f_per_m)` to arrive, at least one step;
+//! `l_h_per_m` is positive, so a line without inductance, an RC line,
+//! is approximated by a small one. Shunt conductance needs series
+//! resistance.
+//!
+//! ```
+//! use ibis_si::link::simulate_json;
+//!
+//! let link = r#"{
+//!   "step_s": 1e-11, "samples": 2000,
+//!   "nodes": [
+//!     {"name":"tx", "source":{"volts":1.0, "r_ohm":50}},
+//!     {"name":"rx", "r_ohm":50}
+//!   ],
+//!   "lines": [{"from":"tx", "to":"rx", "rlgc":{
+//!     "length_m":0.1, "r_ohm_per_m":100, "l_h_per_m":2.5e-7, "c_f_per_m":1e-10}}]
+//! }"#;
+//! let wave: serde_json::Value = serde_json::from_slice(&simulate_json(link)?).unwrap();
+//! // Both ends settle by Ohm's law, 1 V through 50 ohms, the line's 10 ohms and 50 ohms.
+//! assert!((wave["volts"]["rx"][1999].as_f64().unwrap() - 5.0 / 11.0).abs() < 1e-7);
+//! // With skin effect and a loss tangent the approach to that state is slower, as 1/√t.
+//! // The report names the band of the fit and its error, relative to each function's peak.
+//! let fit = &wave["lines"][0];
+//! assert!((fit["f_lo_hz"].as_f64().unwrap() / 5e6 - 1.0).abs() < 1e-9);
+//! assert!(fit["error"].as_f64().unwrap() < 1e-3);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A lossy line is simulated in the travelling-wave form of Marti, IEEE
+//! Trans. Power Apparatus and Systems 101(1), 1982: each end's current
+//! is its voltage through the characteristic admittance less the other
+//! end's launched wave through the propagation function, both functions
+//! of frequency. The transit delay is taken out of the propagation
+//! function and handled as an ideal line's, and each function is fitted
+//! by a rational function of real poles, whose convolutions run by the
+//! recursion of Semlyen and Dabuleanu, IEEE Trans. Power Apparatus and
+//! Systems 94(2), 1975, exact for a signal held linear between samples.
+//! The fit is made over the frequencies the run resolves, from a tenth
+//! of its reciprocal to its Nyquist frequency, and holds each function's
+//! value at DC and its limit at infinite frequency exactly, so that the
+//! line settles where its DC two-port says and its wavefront has the
+//! right amplitude. The report gives the band and the larger of the two
+//! functions' largest errors over it, each relative to that function's
+//! peak. A line whose fit exceeds `fit_tolerance`, 1e-3 unless stated,
+//! is refused with the error, and produces no waveform; so is one whose
+//! fit needs residues more than [`RESIDUE_LIMIT`] times its function,
+//! which no tolerance covers: such residues cancel on the frequency axis
+//! but not under a step, and the convolution rings.
+//! A dielectric's delay beyond the wavefront's brings a long or finely
+//! stepped line to that limit. Such a line's propagation function is
+//! fitted for an equal section of it and applied once per section, up to
+//! 32; [`Error::UnreliableFit`] remains for a line this cannot follow.
+//!
+//! Before the run, the solver bounds the energy gain of the discrete
+//! two-port, including the convolution weights and fractional delay.
+//! The sum and difference of its port waves must each return at most
+//! the energy supplied, for every excitation from rest over the run.
+//! At a biased operating point this applies to deviations from DC.
+//! A line run in sections is bounded over a longer run, which covers
+//! every shorter one.
+//! If the bound exceeds one, the solver retries with fitting samples
+//! two decades beyond each edge of the band, keeping the same in-band
+//! tolerance. If it cannot certify a fit, [`Error::Passivity`] names the
+//! line and no waveform is returned. The bound is conservative.
+//!
+//! At DC an ideal line is a short and a lossy one is a resistive
+//! two-port, so a driven link with a lossy line does not share one pin
+//! voltage. Its operating point is solved over all pins at once from the
+//! lines' DC two-ports and the buffers' tables, by a piecewise-linear
+//! search; one operating point is found, and a link with several is not
+//! told apart, unlike a link of ideal lines.
+//!
+//! # Rational-admittance channels
+//!
+//! A [`Channel`] is a passive macromodel
+//! `Y(s) = D + s·E + Σ R/(s − p)` of up to [`MAX_CHANNEL_PORTS`] ports and
+//! [`MAX_CHANNEL_POLES`] poles, each port between a named node and ground:
+//! the form an S-parameter channel takes once another tool has fitted it,
+//! with the terms and units of `sparam`'s `RationalAdmittance`. This module
+//! reads no Touchstone data and fits nothing. In JSON they are the
+//! `channels` array; from Rust, [`Netlist::with_channels`]:
+//!
+//! ```
+//! use ibis_si::link::{simulate_json, Channel, Netlist, Node, Pole, Source};
+//!
+//! // A series 10 ohm, 10 nH element between the two ports:
+//! // Y(s) = (1/L)/(s + R/L) · [[1, −1], [−1, 1]].
+//! let json = r#"{
+//!   "step_s": 1e-11, "samples": 2000,
+//!   "nodes": [{"name":"tx", "source":{"volts":1.0, "r_ohm":50}}, {"name":"rx", "r_ohm":50}],
+//!   "channels": [{"ports":["tx","rx"], "d":[[0,0],[0,0]], "e":[[0,0],[0,0]],
+//!     "poles":[{"re_rad_s":-1e9, "residue_re":[[1e8,-1e8],[-1e8,1e8]]}]}]
+//! }"#;
+//! let wave: serde_json::Value = serde_json::from_slice(&simulate_json(json)?).unwrap();
+//! assert!((wave["volts"]["rx"][1999].as_f64().unwrap() - 50.0 / 110.0).abs() < 1e-7);
+//!
+//! let matrix = |v: f64| vec![vec![v, -v], vec![-v, v]];
+//! let channel = Channel {
+//!     ports: vec!["tx".into(), "rx".into()],
+//!     d: matrix(0.0),
+//!     e: matrix(0.0),
+//!     poles: vec![Pole { re_rad_s: -1e9, residue_re: matrix(1e8), ..Pole::default() }],
+//! };
+//! let net = Netlist {
+//!     step_s: 1e-11,
+//!     samples: 2000,
+//!     nodes: vec![
+//!         Node { name: "tx".into(), source: Some(Source { volts: 1.0, r_ohm: 50.0, start: 0, stop: None }), ..Node::default() },
+//!         Node { name: "rx".into(), r_ohm: Some(50.0), ..Node::default() },
+//!     ],
+//!     lines: vec![],
+//!     pair: None,
+//! };
+//! let same = net.with_channels(std::slice::from_ref(&channel)).simulate()?;
+//! assert_eq!(same.volts["rx"][1999], wave["volts"]["rx"][1999].as_f64().unwrap());
+//! # Ok::<(), ibis_si::link::Error>(())
+//! ```
+//!
+//! **Topology.** Lines and channels together form a tree over the nodes: a
+//! line joins its two, an N-port channel joins its N, and nothing is joined
+//! twice, so the lines and `Σ(N − 1)` number one less than the nodes. A
+//! line across two ports of a channel, two channels sharing two nodes, and
+//! a repeated port are refused. A one-port channel is a load. The stub
+//! limit counts lines only. At most [`MAX_CHANNELS`] channels are allowed.
+//!
+//! **Checks.** Before the run each channel's shapes, symmetry, finiteness,
+//! stable poles, conjugate pairs, semidefinite `E` and the passivity of
+//! `Re Y(jω)` over `[0, ∞]` are verified; a model that fails, or that the
+//! certificate cannot prove, gives a typed error and no waveform. The
+//! certificate allows `Re Y ⪰ −τ` with `τ` 1e-9 of the model's size,
+//! `‖D‖ + Σ‖R/p‖`. A passive model can be refused when `Re Y` is singular
+//! at every frequency in a direction that turns with frequency.
+//!
+//! **Stepping and solve.** Channel states and `E` advance by the same
+//! implicit midpoint rule as capacitors, which keeps a passive model
+//! passive at any step. Channels couple their nodes within a step, so the
+//! nodes joined by channels are solved together: the linear network is
+//! reduced to the dies on it, and the piecewise-linear equations of those
+//! dies are solved as for one node, or, for several, by Katzenelson's
+//! method. With several dies whose tables are not monotonic, a sample whose
+//! uniqueness cannot be shown is [`Error::AmbiguousSolution`]. A group of
+//! nodes with no conductance to ground at all, such as two open ends joined
+//! by a series element, has no solution and is refused.
+//!
+//! **DC.** A channel is `Y(0) = D − Σ R/p`, which may be singular. The
+//! operating point is then found as with lossy lines, over all pins, and
+//! one is found; a link with several is not told apart. A link nothing
+//! excites rests at 0 V; so does a pin with no DC path to anything, as
+//! behind a series capacitor to an open end. A DC system otherwise singular
+//! is [`Error::NoOperatingPoint`]. With channels, each group of pins joined
+//! by ideal lines allows one short, ideal source or inductor.
 //!
 //! # IBIS driver
 //!
@@ -77,7 +331,8 @@
 //!         Node { name: "tx".into(), ..Node::default() },
 //!         Node { name: "rx".into(), ..Node::default() },
 //!     ],
-//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
+//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(5e-9), rlgc: None }],
+//!     pair: None,
 //! };
 //! let wave = netlist.drive(Driver { node: "tx", model: &model, coefficients: &coefficients, start_s: 1e-9, package: None })?;
 //! // Both ends start at the low state's DC level, 0 V into an open line, and the receiver doubles the first wave 5 ns later.
@@ -114,6 +369,29 @@
 //! node has a solution at any voltage, and an overdriven line can drive
 //! it there.
 //!
+//! A `Dynamic_clamp` submodel (IBIS 7.2 §6.2) that the model's
+//! `[Add Submodel]` rows use in the non-driving state adds its clamp tables
+//! to the receiver's. Each stands where §6.2's static mode puts it until
+//! the die voltage crosses its trigger, `V_trigger_r` on a rising edge for
+//! a `[POWER Pulse Table]` and `V_trigger_f` on a falling one for a `[GND
+//! Pulse Table]`; from that crossing the pulse table's offset moves the
+//! clamp along the voltage axis, linearly between its points, and the clamp
+//! is `I_clamp(v − offset)`, as the ground offset is added to and the power
+//! offset subtracted from voltages that measure down from the reference.
+//! Reaching a threshold counts as a crossing. The solver interpolates from
+//! the previous die voltage, starting at the DC operating point at time
+//! zero with the clamps unshifted. It starts pulses in time order, solving
+//! the midpoint voltages again after each crossing so an earlier clamp can
+//! change which thresholds coupled dies reach. Each pulse fires at most
+//! once per sample and restarts on a new crossing in a later sample.
+//!
+//! The receiver returns [`Error::Submodel`] for an applicable `Bus_hold`,
+//! `Fall_back`, or `Dynamic_clamp` missing all its clamp and pulse tables.
+//! A driver returns the same error for any applicable submodel. Its
+//! coefficients come from its V-T data, which §6.1 takes with every
+//! submodel removed. An applicable addition whose definition or type is
+//! missing gives [`Error::UnresolvedSubmodel`]. Both errors name the submodel.
+//!
 //! A [`Package`] goes between a node, which is the pin, and the die where
 //! the buffer sits. The lines and the node's own elements connect at the
 //! pin. The specification gives the lumped package as the die-to-pin
@@ -128,7 +406,10 @@
 //! the die pad against the fixture (§6.1), and the fixture's own
 //! `R_dut`, `L_dut` and `C_dut` are refused by [`crate::buffer::derive`],
 //! so the package is no part of the derivation. Which values go into a
-//! [`Package`] is [`crate::parse::Component::package`]'s to say.
+//! [`Package`] is [`crate::parse::IbisFile::package`]'s to say: the pin's
+//! `[Pin]` values and the component's `[Package]`, or the diagonals of a
+//! `[Package Model]`'s matrices when the component names one and the model
+//! lists the pin (§7.2), the coupling between pins being left out.
 //!
 //! With a package each interval solves the die against the pin: the
 //! tables and die capacitance at the die, the series resistance and
@@ -174,7 +455,8 @@
 //!         Node { name: "tx".into(), source: Some(Source { volts: 3.3, r_ohm: 25.0, start: 0, stop: None }), ..Node::default() },
 //!         Node { name: "rx".into(), ..Node::default() },
 //!     ],
-//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 1e-9 }],
+//!     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(1e-9), rlgc: None }],
+//!     pair: None,
 //! };
 //! let receiver = Receiver { node: "rx", model: &model, corner: Corner::Typ, package: None, vinl: Some(0.8), vinh: Some(2.0) };
 //! // The clamp draws no current at 0 V, so the run starts from rest.
@@ -276,7 +558,8 @@
 //! # let netlist = Netlist {
 //! #     step_s: 5e-10, samples: 16,
 //! #     nodes: vec![Node { name: "tx".into(), ..Node::default() }, Node { name: "rx".into(), ..Node::default() }],
-//! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: 50.0, delay_s: 5e-9 }],
+//! #     lines: vec![Line { from: "tx".into(), to: "rx".into(), z_ohm: Some(50.0), delay_s: Some(5e-9), rlgc: None }],
+//! #     pair: None,
 //! # };
 //! let rising = derive(&model, Corner::Typ, Edge::Rising)?;
 //! let falling = derive(&model, Corner::Typ, Edge::Falling)?;
@@ -307,15 +590,22 @@
 //! [`Coefficients::start_s`]: crate::buffer::Coefficients::start_s
 //! [`Coefficients::end_s`]: crate::buffer::Coefficients::end_s
 
+mod channel;
+mod fit;
+mod lossy;
+mod passivity;
 mod solver;
 
+pub use channel::{Channel, Pole, MAX_CHANNELS, MAX_CHANNEL_POLES, MAX_CHANNEL_PORTS};
 use solver::Placed;
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::Coefficients;
-use crate::model::{Corner, Model};
+use crate::check::Edge;
+use crate::model::{Corner, Model, SubmodelType};
+use crate::parse::DiffPin;
 
 /// Maximum number of voltage values in one report, across all pins and
 /// the dies behind packages.
@@ -329,7 +619,7 @@ pub const MAX_CROSSINGS: usize = 4096;
 pub const MAX_BITS: usize = 1_000_000;
 
 /// A connected chain or tee with 2 to 64 distinct nodes, or with a
-/// [`Driver`], 1 to 64.
+/// [`Driver`], 1 to 64; or one coupled [`Pair`] between four nodes.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Netlist {
@@ -338,6 +628,34 @@ pub struct Netlist {
     pub samples: usize,
     pub nodes: Vec<Node>,
     pub lines: Vec<Line>,
+    /// A coupled differential pair. It is then the whole link: `nodes` are
+    /// its four conductor ends and `lines` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Pair>,
+}
+
+/// A lossless symmetric coupled segment between two conductors' ends. See
+/// the module documentation for the convention and the supported topology.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pair {
+    /// The nodes of the positive and negative conductors at one end.
+    pub from: [String; 2],
+    /// The nodes of the same conductors, in the same order, at the other end.
+    pub to: [String; 2],
+    /// Positive even-mode impedance in ohms, of each conductor to ground
+    /// when both carry the same signal.
+    pub z_even_ohm: f64,
+    /// Positive odd-mode impedance in ohms, of each conductor to ground
+    /// when they carry opposite signals.
+    pub z_odd_ohm: f64,
+    /// One-way transit time of the even mode in seconds, at least one step.
+    pub delay_even_s: f64,
+    /// One-way transit time of the odd mode in seconds, at least one step.
+    pub delay_odd_s: f64,
+    /// Positive resistance in ohms between the two `to` conductors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_cross_ohm: Option<f64>,
 }
 
 /// A connection point with optional parallel loads and a Thévenin driver.
@@ -422,7 +740,9 @@ impl Package {
 
 /// An IBIS buffer in its non-driving state at one node: the model's clamp
 /// tables and die capacitance in one corner, behind a package when it has
-/// one. See the module documentation for the report.
+/// one, and the dynamic clamps of the submodels the model uses in this
+/// state. A `Bus_hold` or `Fall_back` used in this state is refused. See
+/// the module documentation for the report.
 #[derive(Clone, Copy, Debug)]
 pub struct Receiver<'a> {
     /// The loaded node, by name.
@@ -457,17 +777,194 @@ pub struct PatternDriver<'a> {
     pub ui_s: f64,
 }
 
-/// Bidirectional line between two named nodes.
+/// Complementary IBIS buffers on the `from` nodes of a netlist's [`Pair`].
+/// See the module documentation for the pin order and the launch delay.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffDriver<'a> {
+    /// The transmitting component's pin pair, whose `tdelay` is read.
+    pub diff_pin: DiffPin<'a>,
+    /// The model of both pins.
+    pub model: &'a Model,
+    /// The rising edge, in the corner the tables are read in.
+    pub rising: &'a Coefficients,
+    /// The falling edge, in the same corner.
+    pub falling: &'a Coefficients,
+    /// The packages of the non-inverting and inverting pins.
+    pub packages: [Option<Package>; 2],
+    pub stimulus: DiffStimulus<'a>,
+}
+
+/// What the non-inverting pin of a [`DiffDriver`] sends; the inverting pin
+/// sends its complement.
+#[derive(Clone, Copy, Debug)]
+pub enum DiffStimulus<'a> {
+    /// One edge, the earlier leg's trace beginning at `start_s`, which is
+    /// finite and not negative.
+    Edge { edge: Edge, start_s: f64 },
+    /// A bit pattern, as [`PatternDriver`]'s.
+    Pattern { bits: &'a [bool], ui_s: f64 },
+}
+
+/// The two receiving buffers of a differential input.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffReceiver<'a> {
+    /// The receiving component's pin pair, whose `vdiff` is read.
+    pub diff_pin: DiffPin<'a>,
+    /// The non-inverting and inverting buffers, at the pair's `to` nodes in
+    /// that order.
+    pub pins: [Receiver<'a>; 2],
+}
+
+/// The result of [`Netlist::drive_pair`].
+#[derive(Debug, Serialize)]
+pub struct DiffWaveform {
+    /// Both conductors at pin and die, and each receiver's own report.
+    pub waveform: Waveform,
+    pub report: DiffReport,
+}
+
+/// What the receiver saw between and in common on its two dies.
+#[derive(Debug, Serialize)]
+pub struct DiffReport {
+    /// The extremes of `Vp − Vn`.
+    pub differential: Excursion,
+    /// The extremes of `(Vp + Vn)/2`.
+    pub common_mode: Excursion,
+    /// The crossings of `+|vdiff|` by `Vp − Vn`.
+    pub positive: Crossings,
+    /// The crossings of `−|vdiff|` by `Vp − Vn`.
+    pub negative: Crossings,
+}
+
+/// The least and greatest voltage of a trace.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Excursion {
+    pub min_v: f64,
+    pub max_v: f64,
+}
+
+impl Excursion {
+    fn of(trace: &[f64]) -> Self {
+        let (min_v, max_v) = trace
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        Self { min_v, max_v }
+    }
+}
+
+impl Waveform {
+    /// The voltage at the die of `node`: its own trace behind a series
+    /// package element, else the pin's.
+    pub fn die_trace(&self, node: &str) -> Option<&[f64]> {
+        self.die_volts
+            .get(node)
+            .or_else(|| self.volts.get(node))
+            .map(Vec::as_slice)
+    }
+
+    /// `Vp − Vn` between the dies of `positive` and `negative`.
+    pub fn differential(&self, positive: &str, negative: &str) -> Option<Vec<f64>> {
+        let traces = self.die_trace(positive)?.iter();
+        Some(
+            traces
+                .zip(self.die_trace(negative)?)
+                .map(|(p, n)| p - n)
+                .collect(),
+        )
+    }
+
+    /// `(Vp + Vn)/2` of the dies of `positive` and `negative`.
+    pub fn common_mode(&self, positive: &str, negative: &str) -> Option<Vec<f64>> {
+        let traces = self.die_trace(positive)?.iter();
+        Some(
+            traces
+                .zip(self.die_trace(negative)?)
+                .map(|(p, n)| 0.5 * p + 0.5 * n)
+                .collect(),
+        )
+    }
+}
+
+/// Bidirectional line between two named nodes: an ideal line by its
+/// characteristic impedance and delay, or a lossy one by its per-length
+/// parameters. A line gives one or the other, not both.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Line {
     pub from: String,
     pub to: String,
-    /// Positive characteristic impedance in ohms.
-    pub z_ohm: f64,
-    /// One-way transit time, at least one step.
-    pub delay_s: f64,
+    /// Positive characteristic impedance in ohms of an ideal line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_ohm: Option<f64>,
+    /// One-way transit time of an ideal line, at least one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_s: Option<f64>,
+    /// The per-length parameters and length of a lossy line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlgc: Option<Rlgc>,
 }
+
+/// A lossy line by its per-length parameters, in SI units, and its
+/// length. Its transit delay is `length_m·√(l_h_per_m·c_f_per_m)`, at
+/// least one step, and its characteristic impedance at high frequency is
+/// `√(l_h_per_m/c_f_per_m)`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rlgc {
+    /// Length in metres: finite and positive.
+    pub length_m: f64,
+    /// Series resistance per metre in ohms at DC: finite and nonnegative.
+    /// Zero when absent.
+    #[serde(default)]
+    pub r_ohm_per_m: f64,
+    /// Series inductance per metre in henries: finite and positive.
+    pub l_h_per_m: f64,
+    /// Shunt conductance per metre in siemens: finite and nonnegative,
+    /// and nonzero only with `r_ohm_per_m`. Zero when absent.
+    #[serde(default)]
+    pub g_s_per_m: f64,
+    /// Shunt capacitance per metre in farads: finite and positive.
+    pub c_f_per_m: f64,
+    /// The skin effect. Absent for a resistance that stays at its DC value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<Skin>,
+    /// The dielectric's loss tangent at 31.6 MHz, the centre of the
+    /// model's band from 1 kHz to 1 THz: positive and below 0.15. It
+    /// drifts upwards with frequency; a requested 0.02 is 0.0209 at
+    /// 1 GHz and 0.0214 at 10 GHz, and the drift grows with the tangent.
+    /// Absent for a lossless dielectric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_tangent: Option<f64>,
+    /// The largest fit error accepted, relative to each fitted function's
+    /// peak magnitude over the band: finite and positive. The default is
+    /// [`DEFAULT_FIT_TOLERANCE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_tolerance: Option<f64>,
+}
+
+/// The skin effect. The series impedance per metre gains
+/// `r_ohm_per_m·(1 + j)·√(f/f_hz)`, so the resistance grows with the
+/// square root of frequency and the internal inductance as its inverse.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skin {
+    /// The added resistance per metre in ohms at `f_hz`: finite and positive.
+    pub r_ohm_per_m: f64,
+    /// The reference frequency in hertz: finite and positive.
+    pub f_hz: f64,
+}
+
+/// The largest fit error a lossy line accepts when it states none.
+pub const DEFAULT_FIT_TOLERANCE: f64 = 1e-3;
+
+/// The largest sum of residues a fit may have, relative to its
+/// function's peak, before its line is refused as unreliable whatever
+/// the tolerance. Residues that large cancel on the frequency axis but not
+/// under a step, whose piecewise-linear shape each pole weighs by its own
+/// time constant: the convolution then rings.
+pub const RESIDUE_LIMIT: f64 = 1e2;
 
 /// One uniformly sampled voltage trace per node in lexical name order,
 /// at the pin, with the die voltage behind each package and the report of
@@ -483,6 +980,26 @@ pub struct Waveform {
     /// What each receiver's die saw, by node name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub receivers: BTreeMap<String, ReceiverReport>,
+    /// The fit of each lossy line, in netlist order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<LineFit>,
+}
+
+/// The fits of one lossy line, reported with the waveform.
+#[derive(Clone, Debug, Serialize)]
+pub struct LineFit {
+    /// The line's ends, by node name.
+    pub from: String,
+    pub to: String,
+    /// The lowest and highest frequencies in hertz used to measure fit
+    /// error. The solver can also use fitting samples outside this band.
+    pub f_lo_hz: f64,
+    pub f_hi_hz: f64,
+    /// The larger of the two functions' largest errors over that band,
+    /// each relative to that function's largest magnitude there.
+    pub error: f64,
+    /// The number of poles in each fitted function, zero for a lossless RLGC line.
+    pub poles: usize,
 }
 
 /// What a receiver's die voltage did over the run.
@@ -551,12 +1068,7 @@ impl Crossing {
         if !(rising || falling) {
             return None;
         }
-        // Opposite-sign finite voltages can have an unrepresentable difference.
-        let fraction = if (after - before).is_finite() {
-            (threshold_v - before) / (after - before)
-        } else {
-            (threshold_v / 2.0 - before / 2.0) / (after / 2.0 - before / 2.0)
-        };
+        let fraction = crate::buffer::interval_fraction(threshold_v, before, after);
         Some((fraction, rising))
     }
 }
@@ -621,6 +1133,59 @@ pub enum Error {
         time_s: f64,
         reason: &'static str,
     },
+    /// The fit of a lossy line misses its tolerance: the line's index in
+    /// the netlist, which of its two functions, the error and the tolerance.
+    Fit {
+        line: usize,
+        function: &'static str,
+        error: f64,
+        tolerance: f64,
+    },
+    /// A lossy line's fit needs residues too large to convolve
+    /// reliably: the line's index in the netlist, which of its two
+    /// functions, and the residues' size relative to the function.
+    UnreliableFit {
+        line: usize,
+        function: &'static str,
+        residues: f64,
+    },
+    /// The discrete two-port could not be certified passive for the run.
+    /// `gain` bounds the outgoing/incident wave norm of a scattering mode.
+    Passivity {
+        line: usize,
+        gain: f64,
+    },
+    /// A channel's model or ports are invalid: its index among the
+    /// channels and what is wrong.
+    Channel {
+        channel: usize,
+        reason: &'static str,
+    },
+    /// The Hermitian part of a channel's `Y(jω)` is indefinite, here at
+    /// `f_hz`, which may be infinite.
+    ChannelNotPassive {
+        channel: usize,
+        f_hz: f64,
+    },
+    /// A channel could not be proven passive near `f_hz`.
+    ChannelUncertified {
+        channel: usize,
+        f_hz: f64,
+    },
+    /// A buffer's model has a submodel (IBIS 7.2 §6.2) that applies to the
+    /// state the buffer is in here and is not simulated: the submodel's
+    /// name and `Submodel_type`, and whether the buffer drives.
+    Submodel {
+        name: String,
+        kind: SubmodelType,
+        driving: bool,
+    },
+    /// A buffer's model has an `[Add Submodel]` row that applies to the
+    /// state the buffer is in here and names no usable `[Submodel]`.
+    UnresolvedSubmodel {
+        name: String,
+        driving: bool,
+    },
     /// An intermediate value is not finite while setting up the link.
     NonFinite,
 }
@@ -647,6 +1212,46 @@ impl fmt::Display for Error {
             Self::NumericalFailure { sample, time_s, reason } => {
                 write!(f, "{reason} at sample {sample}, time {time_s} s")
             }
+            Self::Fit {
+                line,
+                function,
+                error,
+                tolerance,
+            } => write!(
+                f,
+                "the fit of line {line}'s {function} misses its tolerance: error {error:.3e} against {tolerance:.3e} over the run's frequency band"
+            ),
+            Self::UnreliableFit {
+                line,
+                function,
+                residues,
+            } => write!(
+                f,
+                "the fit of line {line}'s {function} needs residues {residues:.1e} times its own size, too large to convolve reliably: shorten the line, or raise step_s"
+            ),
+            Self::Passivity { line, gain } => write!(
+                f,
+                "cannot certify passivity of line {line} over the run: discrete wave gain bound {gain} exceeds one"
+            ),
+            Self::Channel { channel, reason } => write!(f, "channel {channel}: {reason}"),
+            Self::ChannelNotPassive { channel, f_hz } => write!(
+                f,
+                "channel {channel} is not passive: the Hermitian part of Y is indefinite at {f_hz:.6e} Hz"
+            ),
+            Self::ChannelUncertified { channel, f_hz } => write!(
+                f,
+                "cannot certify passivity of channel {channel} near {f_hz:.6e} Hz"
+            ),
+            Self::Submodel { name, kind, driving } => write!(
+                f,
+                "the submodel {name} ({kind:?}) applies to this {} buffer and is not simulated",
+                if *driving { "driving" } else { "non-driving" }
+            ),
+            Self::UnresolvedSubmodel { name, driving } => write!(
+                f,
+                "the submodel {name} applies to this {} buffer and has no usable [Submodel]",
+                if *driving { "driving" } else { "non-driving" }
+            ),
             Self::NonFinite => f.write_str("an intermediate value is not finite"),
         }
     }
@@ -659,11 +1264,96 @@ pub fn simulate_json(input: &str) -> Result<Vec<u8>, Error> {
     if input.len() > 64 * 1024 {
         return Err(Error::Invalid("netlist exceeds 64 KiB"));
     }
-    let net: Netlist = serde_json::from_str(input).map_err(Error::Json)?;
-    serde_json::to_vec(&net.simulate()?).map_err(Error::Json)
+    let input: Input = serde_json::from_str(input).map_err(Error::Json)?;
+    let net = Netlist {
+        step_s: input.step_s,
+        samples: input.samples,
+        nodes: input.nodes,
+        lines: input.lines,
+        pair: input.pair,
+    };
+    let wave = net.with_channels(&input.channels).simulate()?;
+    serde_json::to_vec(&wave).map_err(Error::Json)
+}
+
+/// The JSON form of a [`Netlist`] with its channels.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    step_s: f64,
+    samples: usize,
+    nodes: Vec<Node>,
+    #[serde(default)]
+    lines: Vec<Line>,
+    #[serde(default)]
+    channels: Vec<Channel>,
+    #[serde(default)]
+    pair: Option<Pair>,
+}
+
+/// A [`Netlist`] with [`Channel`]s between its nodes, from
+/// [`Netlist::with_channels`]. Each method is the one of [`Netlist`] with
+/// the same name.
+#[derive(Clone, Copy, Debug)]
+pub struct WithChannels<'a> {
+    net: &'a Netlist,
+    channels: &'a [Channel],
+}
+
+impl WithChannels<'_> {
+    /// See [`Netlist::simulate`].
+    pub fn simulate(&self) -> Result<Waveform, Error> {
+        self.simulate_with(None, &[])
+    }
+
+    /// See [`Netlist::drive`].
+    pub fn drive(&self, driver: Driver<'_>) -> Result<Waveform, Error> {
+        self.simulate_with(Some(&driver), &[])
+    }
+
+    /// See [`Netlist::simulate_with`].
+    pub fn simulate_with(
+        &self,
+        driver: Option<&Driver<'_>>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.net.run(
+            self.channels,
+            driver.map(Placed::edge).transpose()?.into_iter().collect(),
+            receivers,
+        )
+    }
+
+    /// See [`Netlist::drive_pattern`].
+    pub fn drive_pattern(&self, driver: PatternDriver<'_>) -> Result<Waveform, Error> {
+        self.drive_pattern_with(driver, None, &[])
+    }
+
+    /// See [`Netlist::drive_pattern_with`].
+    pub fn drive_pattern_with(
+        &self,
+        driver: PatternDriver<'_>,
+        package: Option<Package>,
+        receivers: &[Receiver<'_>],
+    ) -> Result<Waveform, Error> {
+        self.net.run(
+            self.channels,
+            vec![Placed::pattern(&driver, package)?],
+            receivers,
+        )
+    }
 }
 
 impl Netlist {
+    /// The link with `channels` between its nodes. Lines and channels
+    /// together must form a tree: see the module documentation.
+    pub fn with_channels<'a>(&'a self, channels: &'a [Channel]) -> WithChannels<'a> {
+        WithChannels {
+            net: self,
+            channels,
+        }
+    }
+
     /// Validate the link and simulate all requested intervals. Returns
     /// [`Error::SampleLimit`] before allocating histories for an oversized run.
     pub fn simulate(&self) -> Result<Waveform, Error> {
@@ -687,7 +1377,7 @@ impl Netlist {
         driver: Option<&Driver<'_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        self.run(driver.map(Placed::edge).transpose()?, receivers)
+        self.with_channels(&[]).simulate_with(driver, receivers)
     }
 
     /// Drive the link from its first bit's DC state, switching at each
@@ -705,17 +1395,132 @@ impl Netlist {
         package: Option<Package>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        self.run(Some(Placed::pattern(&driver, package)?), receivers)
+        self.with_channels(&[])
+            .drive_pattern_with(driver, package, receivers)
+    }
+
+    /// Drive the netlist's [`Pair`] with complementary buffers at its
+    /// `from` nodes and receive it at its `to` nodes. See the module
+    /// documentation for the pin order, the delay and the report.
+    pub fn drive_pair(
+        &self,
+        driver: DiffDriver<'_>,
+        receiver: DiffReceiver<'_>,
+    ) -> Result<DiffWaveform, Error> {
+        let pair = self
+            .pair
+            .as_ref()
+            .ok_or(Error::Invalid("a differential driver needs a coupled pair"))?;
+        let [p, n] = &pair.to;
+        if receiver.pins[0].node != p || receiver.pins[1].node != n {
+            return Err(Error::Invalid(
+                "a differential receiver sits at the pair's `to` nodes, non-inverting first",
+            ));
+        }
+        let threshold = receiver.diff_pin.vdiff.abs();
+        if !threshold.is_finite() {
+            return Err(Error::Invalid("vdiff must be finite"));
+        }
+        let DiffDriver {
+            diff_pin,
+            model,
+            rising,
+            falling,
+            packages,
+            stimulus,
+        } = driver;
+        if rising.corner != falling.corner
+            || rising.edge != Edge::Rising
+            || falling.edge != Edge::Falling
+        {
+            return Err(Error::Invalid(
+                "a differential driver takes the rising and falling coefficients of one corner",
+            ));
+        }
+        let delay = diff_pin.tdelay(rising.corner);
+        if !delay.is_finite() {
+            return Err(Error::Invalid("tdelay must be finite"));
+        }
+        // The earlier leg launches at the stimulus's own time.
+        let late = [delay.max(0.0), (-delay).max(0.0)];
+        let [non_inverting, inverting] = &pair.from;
+        let mut complement: Vec<bool> = Vec::new();
+        let drivers = match stimulus {
+            DiffStimulus::Edge { edge, start_s } => {
+                if !(start_s.is_finite() && start_s >= 0.0) {
+                    return Err(Error::Invalid(
+                        "driver start_s must be finite and nonnegative",
+                    ));
+                }
+                let edges = match edge {
+                    Edge::Rising => [rising, falling],
+                    Edge::Falling => [falling, rising],
+                };
+                [non_inverting, inverting]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, node)| {
+                        Placed::edge(&Driver {
+                            node,
+                            model,
+                            coefficients: edges[i],
+                            start_s: start_s + late[i],
+                            package: packages[i],
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            DiffStimulus::Pattern { bits, ui_s } => {
+                if bits.len() > MAX_BITS {
+                    return Err(Error::BitLimit);
+                }
+                complement.extend(bits.iter().map(|&bit| !bit));
+                [(non_inverting, bits), (inverting, &complement[..])]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (node, bits))| {
+                        let leg = PatternDriver {
+                            node,
+                            model,
+                            rising,
+                            falling,
+                            bits,
+                            ui_s,
+                        };
+                        Ok(Placed::pattern(&leg, packages[i])?.delayed(late[i]))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?
+            }
+        };
+        let waveform = self.run(&[], drivers, &receiver.pins)?;
+        let (Some(differential), Some(common_mode)) =
+            (waveform.differential(p, n), waveform.common_mode(p, n))
+        else {
+            return Err(Error::Invalid("a receiver lost its trace"));
+        };
+        // Finite voltages can have an unrepresentable difference.
+        if differential.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        let report = DiffReport {
+            differential: Excursion::of(&differential),
+            common_mode: Excursion::of(&common_mode),
+            positive: Crossings::of(&differential, self.step_s, threshold),
+            negative: Crossings::of(&differential, self.step_s, -threshold),
+        };
+        Ok(DiffWaveform { waveform, report })
     }
 
     fn run(
         &self,
-        driver: Option<Placed<'_, '_>>,
+        channels: &[Channel],
+        drivers: Vec<Placed<'_, '_>>,
         receivers: &[Receiver<'_>],
     ) -> Result<Waveform, Error> {
-        let mut link = solver::Link::new(self, driver, receivers)?;
+        let mut link = solver::Link::new(self, channels, drivers, receivers)?;
         let traces = link.trace(self.samples)?;
         let receivers = link.reports(self, &traces)?;
+        let lines = link.fits(self);
         let names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         Ok(Waveform {
             step_s: self.step_s,
@@ -732,6 +1537,7 @@ impl Netlist {
                 .filter_map(|(index, trace)| Some((names[index].to_owned(), trace?)))
                 .collect(),
             receivers,
+            lines,
         })
     }
 }
