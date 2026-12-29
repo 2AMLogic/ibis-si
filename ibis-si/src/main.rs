@@ -1,4 +1,4 @@
-//! JSON inspection of the file structure defined by IBIS 7.2 §§3–6.1, with
+//! JSON inspection of the file structure defined by IBIS 7.2 §§3–7, with
 //! its unmet requirements and the checker's findings and skips.
 
 use ibis_si::parse::{parse, Check, IbisFile};

@@ -1,6 +1,7 @@
 //! Structural reader for the IBIS Open Forum's [IBIS 7.2](https://ibis.org/ver7.2/ver7_2.pdf),
 //! §§3.2–4 (syntax, hierarchy and header), 5 (components and selectors),
-//! and 6.1 (model attributes, voltage references and tables).
+//! 6.1 (model attributes, voltage references and tables) and 7 (package
+//! models).
 //!
 //! [`parse`] borrows names and text from the input. It checks the file
 //! envelope and the syntax of supported sections:
@@ -34,9 +35,20 @@
 //!   gives `dV/dt_r` and `dV/dt_f` as typ, min and max positive
 //!   `voltage/time` rates, and may give `R_load = ohms`.
 //! - Each table keyword is read once under its `[Model]`. A `[Submodel]`
+//!   and the tables that follow it are kept as text and belong to no model.
 //!   (§6.2) is read with its `Submodel_type`, `[Submodel Spec]`, clamp
 //!   tables and pulse tables, and the `[Add Submodel]` rows of a `[Model]`
 //!   name one. Its other tables are kept as text.
+//! - A `[Define Package Model]` (§7) gives its pins under `[Pin Numbers]`
+//!   and its resistance, inductance and capacitance matrices under
+//!   `[Model Data]`, each read from `Full_matrix`, `Banded_matrix`
+//!   (circling back or not) or `Sparse_matrix` data and completed by
+//!   symmetry. A definition that lacks a required keyword, or a matrix
+//!   whose rows do not fit its format or its pins, is an error on its
+//!   line. A model that describes its stubs in sections under
+//!   `[Number Of Sections]` is kept, with a warning and no matrices. A
+//!   keyword the reader does not know ends no definition, as it ends no
+//!   component.
 //!
 //! [`IbisFile::violations`] lists what the file lacks of the items §§4 to 6.1
 //! require, and the `[Pin]`, `[Model Selector]` and `[Add Submodel]` entries
@@ -50,14 +62,20 @@
 //! including unavailable corners. [`ModelSection::model`] is the
 //! [`crate::model::Model`] the checker reads; [`IbisFile::check`] runs the
 //! checker on every model and adds the line of each finding and skip.
-//! [`Component::package`] resolves a pin's package for [`crate::link`]
-//! from `[Package]` and the `[Pin]` overrides; a component that names a
-//! package model notes it in [`Component::package_model`] and is refused.
+//! [`IbisFile::package`] resolves a pin's package for [`crate::link`] in
+//! the order of precedence of §7.2: the diagonals of the matrices of the
+//! component's `[Package Model]` for a pin the model lists, else the
+//! pin's `[Pin]` values and the component's `[Package]`. The result says
+//! which gave the values, and that the coupling between pins is left out.
+//! A component with `[Pin Mapping]` or `[Interconnect Model Group]` is
+//! refused, as is a `[Package Model]` the file does not define, or defines
+//! in a form that is not read.
 //!
 //! All lists are complete in memory. JSON serialization previews the first
 //! [`MAX_ITEMS`] entries of each list and includes its total and limit.
 
 mod lexer;
+mod package;
 mod reader;
 mod require;
 
@@ -140,6 +158,9 @@ pub struct IbisFile<'a> {
     pub submodels: Vec<SubmodelSection<'a>>,
     #[serde(serialize_with = "preview")]
     pub models: Vec<ModelSection<'a>>,
+    /// The `[Define Package Model]` blocks (§7) in file order.
+    #[serde(serialize_with = "preview")]
+    pub package_models: Vec<PackageModel<'a>>,
     #[serde(serialize_with = "preview")]
     pub unknown: Vec<Section<'a>>,
     #[serde(serialize_with = "preview")]
@@ -502,12 +523,16 @@ pub struct Component<'a> {
     pub timing_location: Option<&'a str>,
     pub manufacturer: Option<&'a str>,
     pub package: Option<Package>,
-    /// The line of a keyword that replaces the `[Package]` values with a
-    /// package model the reader does not read: `[Package Model]`,
-    /// `[Alternate Package Models]`, `[Pin Mapping]` or `[Interconnect
-    /// Model Group]`. Section 7.2 ranks each above `[Package]` and `[Pin]`.
+    /// The `[Package Model]` keyword: its line and the name of the package
+    /// model it gives (§5). Section 7.2 ranks the model above `[Package]`
+    /// and `[Pin]`; [`IbisFile::package`] resolves the name.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub package_model: Option<usize>,
+    pub package_model: Option<Located<&'a str>>,
+    /// The `[Pin Mapping]` or `[Interconnect Model Group]` keyword with its
+    /// line, when the component has one. Both hand the package to a model
+    /// the reader does not read, which §7.2 ranks above every other form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interconnect: Option<Located<&'a str>>,
     #[serde(serialize_with = "preview")]
     pub pins: Vec<Pin<'a>>,
     /// The `[Diff Pin]` pairs in file order, empty without the keyword.
@@ -515,47 +540,111 @@ pub struct Component<'a> {
     pub diff_pins: Vec<DiffPin<'a>>,
 }
 
-impl Component<'_> {
-    /// The package between `pin` and its die in `corner`, for
-    /// [`crate::link`]: the pin's own `R_pin`, `L_pin` or `C_pin` where it
-    /// states one, else the same parameter of the component's `[Package]`
-    /// in the column of the corner, typ with [`Corner::Typ`], min with
-    /// [`Corner::Min`] and max with [`Corner::Max`] (IBIS 7.2 §5: the
-    /// `[Pin]` values override the defaults, and `NA` in columns 4 to 6
-    /// keeps them; the `[Package]` columns are typ, min and max). A
-    /// parameter neither states is zero: the specification gives no
-    /// default for it. `NA` in the corner's column is not read as zero,
-    /// and typ is not substituted. A component with a package model
-    /// keyword is refused, since that model's data would override these
-    /// values (§7.2).
+/// The package between a pin and its die for [`crate::link`], and where its
+/// values come from.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PinPackage<'a> {
+    /// The values, in SI units.
+    pub values: crate::link::Package,
+    /// The package description that gave them.
+    pub origin: PackageOrigin<'a>,
+}
+
+/// The package description that gave a [`PinPackage`] its values (IBIS 7.2
+/// §7.2, which ranks the forms in this order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageOrigin<'a> {
+    /// The pin's own `R_pin`, `L_pin` or `C_pin` where it states one, else
+    /// the component's `[Package]`.
+    Lumped,
+    /// The diagonals of the matrices of the package model `name` (§7): the
+    /// pin is listed in its `[Pin Numbers]`. The coupling between pins
+    /// that the matrices state off the diagonal is left out; `coupled`
+    /// says whether they state any.
+    Model { name: &'a str, coupled: bool },
+}
+
+impl<'a> IbisFile<'a> {
+    /// The package between `pin` of `component` and its die in `corner`,
+    /// for [`crate::link`]. The first of these that applies gives every
+    /// value (IBIS 7.2 §7.2):
+    ///
+    /// - The component's `[Package Model]`, when the file defines it with
+    ///   `[Model Data]` (§7), gives a pin it lists the diagonals of its
+    ///   matrices in every corner alike: `L_ii` in series, `C_ii` from the
+    ///   pin to ground and `R_ii` in series, zero without a
+    ///   `[Resistance Matrix]`. The coupling between pins is left out, and
+    ///   the result's [`PinPackage::origin`] says so. A pin the model does
+    ///   not list takes its values as without a package model.
+    /// - The pin's own `R_pin`, `L_pin` or `C_pin` where it states one,
+    ///   else the same parameter of the component's `[Package]` in the
+    ///   column of the corner, typ with [`Corner::Typ`], min with
+    ///   [`Corner::Min`] and max with [`Corner::Max`] (§5: the `[Pin]`
+    ///   values override the defaults, and `NA` in columns 4 to 6 keeps
+    ///   them; the `[Package]` columns are typ, min and max). A parameter
+    ///   neither states is zero: the specification gives no default for
+    ///   it. `NA` in the corner's column is not read as zero, and typ is
+    ///   not substituted.
+    ///
+    /// A value that is negative or not finite is [`PackageError::Invalid`].
+    /// A component with `[Pin Mapping]` or `[Interconnect Model Group]` is
+    /// refused, since the model it names is not read and ranks above the
+    /// rest; so is a `[Package Model]` the file does not define, or that
+    /// describes its stubs in sections under `[Number Of Sections]`.
     pub fn package(
         &self,
+        component: &Component<'a>,
         pin: &Pin<'_>,
         corner: Corner,
-    ) -> Result<crate::link::Package, PackageError> {
-        if self.package_model.is_some() {
-            return Err(PackageError::ModelNamed);
+    ) -> Result<PinPackage<'a>, PackageError<'a>> {
+        if let Some(keyword) = &component.interconnect {
+            return Err(PackageError::Interconnect {
+                line: keyword.line,
+                keyword: keyword.value,
+            });
         }
-        let unstated = Package::default();
-        let package = self.package.as_ref().unwrap_or(&unstated);
-        let resolve =
-            |pin: Option<f64>, package: Option<Corners>, name: &'static str| match (pin, package) {
-                (Some(value), _) => Ok(value),
-                (None, None) => Ok(0.0),
-                (None, Some(corners)) => corners.get(corner).ok_or(PackageError::Missing {
-                    parameter: name,
-                    corner,
-                }),
-            };
-        let r_ohm = resolve(pin.r_pin, package.r_pkg, "R_pkg")?;
-        let l_h = resolve(pin.l_pin, package.l_pkg, "L_pkg")?;
-        let c_f = resolve(pin.c_pin, package.c_pkg, "C_pkg")?;
-        let package = crate::link::Package { r_ohm, l_h, c_f };
-        if [r_ohm, l_h, c_f]
+        let lumped =
+            || lumped(component, pin, corner).map(|values| (values, PackageOrigin::Lumped));
+        let (values, origin) = match &component.package_model {
+            None => lumped()?,
+            Some(named) => {
+                let model = self
+                    .package_models
+                    .iter()
+                    .find(|model| model.name == named.value)
+                    .ok_or(PackageError::UndefinedModel {
+                        line: named.line,
+                        name: named.value,
+                    })?;
+                let unsupported = || PackageError::UnsupportedModel {
+                    line: model
+                        .sections
+                        .as_ref()
+                        .map_or(model.line, |sections| sections.line),
+                    name: model.name,
+                };
+                let data = model.data.as_ref().ok_or_else(unsupported)?;
+                match model.pin(pin.name) {
+                    None => lumped()?,
+                    Some(index) => {
+                        let [r_ohm, l_h, c_f] = data.diagonal(index).ok_or_else(unsupported)?;
+                        (
+                            crate::link::Package { r_ohm, l_h, c_f },
+                            PackageOrigin::Model {
+                                name: model.name,
+                                coupled: data.coupled,
+                            },
+                        )
+                    }
+                }
+            }
+        };
+        if [values.r_ohm, values.l_h, values.c_f]
             .into_iter()
             .all(|x| x.is_finite() && x >= 0.0)
         {
-            Ok(package)
+            Ok(PinPackage { values, origin })
         } else {
             Err(PackageError::Invalid)
         }
@@ -565,15 +654,45 @@ impl Component<'_> {
     /// non-inverting pin first.
     pub fn diff_pin_packages(
         &self,
+        component: &Component<'a>,
         pair: &DiffPin<'_>,
         corner: Corner,
-    ) -> Result<[crate::link::Package; 2], PackageError> {
+    ) -> Result<[PinPackage<'a>; 2], PackageError<'a>> {
         let package = |name: &str| {
-            let pin = self.pins.iter().find(|pin| pin.name == name);
-            self.package(pin.ok_or(PackageError::UnknownPin)?, corner)
+            let pin = component
+                .pins
+                .iter()
+                .find(|pin| pin.name == name)
+                .ok_or(PackageError::UnknownPin)?;
+            self.package(component, pin, corner)
         };
         Ok([package(pair.pin)?, package(pair.inv_pin)?])
     }
+}
+
+/// The package from the pin's own values and the component's `[Package]`
+/// (§5), the two forms §7.2 ranks below a package model. The error borrows
+/// nothing; its lifetime is the caller's to choose.
+fn lumped<'e>(
+    component: &Component<'_>,
+    pin: &Pin<'_>,
+    corner: Corner,
+) -> Result<crate::link::Package, PackageError<'e>> {
+    let unstated = Package::default();
+    let package = component.package.as_ref().unwrap_or(&unstated);
+    let resolve =
+        |pin: Option<f64>, package: Option<Corners>, name: &'static str| match (pin, package) {
+            (Some(value), _) => Ok(value),
+            (None, None) => Ok(0.0),
+            (None, Some(corners)) => corners.get(corner).ok_or(PackageError::Missing {
+                parameter: name,
+                corner,
+            }),
+        };
+    let r_ohm = resolve(pin.r_pin, package.r_pkg, "R_pkg")?;
+    let l_h = resolve(pin.l_pin, package.l_pkg, "L_pkg")?;
+    let c_f = resolve(pin.c_pin, package.c_pkg, "C_pkg")?;
+    Ok(crate::link::Package { r_ohm, l_h, c_f })
 }
 
 impl DiffPin<'_> {
@@ -591,10 +710,19 @@ impl DiffPin<'_> {
 /// Why a pin's package cannot be read for the link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PackageError {
-    /// The component has a keyword that names a package model, which the
-    /// reader does not read and which would override `[Package]` and `[Pin]`.
-    ModelNamed,
+pub enum PackageError<'a> {
+    /// The component has `[keyword]` on `line`: `[Pin Mapping]` or
+    /// `[Interconnect Model Group]`, which the reader does not read and
+    /// which §7.2 ranks above `[Package]`, `[Pin]` and `[Package Model]`.
+    Interconnect { line: usize, keyword: &'a str },
+    /// The `[Package Model]` on `line` names `name`, which no
+    /// `[Define Package Model]` of the file defines. External `.pkg` files
+    /// are not read.
+    UndefinedModel { line: usize, name: &'a str },
+    /// The package model `name` describes its stubs in sections under
+    /// `[Number Of Sections]` on `line`, or lacks its matrices, so the
+    /// reader has no entries to take its values from.
+    UnsupportedModel { line: usize, name: &'a str },
     /// `[Package]` states the parameter, but its column in the corner is `NA`.
     Missing {
         parameter: &'static str,
@@ -606,11 +734,20 @@ pub enum PackageError {
     UnknownPin,
 }
 
-impl fmt::Display for PackageError {
+impl fmt::Display for PackageError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ModelNamed => f.write_str(
-                "the component names a package model, which overrides [Package] and [Pin] and is not read",
+            Self::Interconnect { line, keyword } => write!(
+                f,
+                "the component has [{keyword}] on line {line}, which overrides [Package], [Pin] and [Package Model] and is not read"
+            ),
+            Self::UndefinedModel { line, name } => write!(
+                f,
+                "the [Package Model] on line {line} names {name:?}, which no [Define Package Model] of the file defines; external .pkg files are not read"
+            ),
+            Self::UnsupportedModel { line, name } => write!(
+                f,
+                "the package model {name:?} describes its stubs in sections or lacks its matrices (line {line}), which is not read"
             ),
             Self::Missing { parameter, corner } => {
                 write!(f, "{parameter} is NA in the {corner:?} corner")
@@ -621,7 +758,127 @@ impl fmt::Display for PackageError {
     }
 }
 
-impl std::error::Error for PackageError {}
+impl std::error::Error for PackageError<'_> {}
+
+/// A `[Define Package Model]` (§7): the pins it models and its data.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct PackageModel<'a> {
+    pub line: usize,
+    pub name: &'a str,
+    pub manufacturer: Option<&'a str>,
+    pub oem: Option<&'a str>,
+    pub description: Option<&'a str>,
+    /// The pins under `[Pin Numbers]`, the first the lowest. The row and
+    /// the column `i` (from zero) of each matrix belong to the pin at `i`.
+    #[serde(serialize_with = "preview")]
+    pub pins: Vec<Located<&'a str>>,
+    /// The matrices under `[Model Data]`, once both required ones are read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<PackageMatrices>,
+    /// The `[Number Of Sections]` keyword and its argument: the stubs are
+    /// then described in sections under `[Pin Numbers]`, which this reader
+    /// does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Located<usize>>,
+}
+
+impl PackageModel<'_> {
+    /// The index of the pin named `name` in `[Pin Numbers]`, from zero.
+    pub fn pin(&self, name: &str) -> Option<usize> {
+        self.pins.iter().position(|pin| pin.value == name)
+    }
+}
+
+/// The resistance, inductance and capacitance matrices of a `[Model Data]`
+/// (§7): symmetric, with a row and a column for each pin of the model's
+/// `[Pin Numbers]`, in ohms, henries and farads. The capacitances are
+/// Maxwell capacitances, their off-diagonal entries negative.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PackageMatrices {
+    /// `[Resistance Matrix]`, all zero when the file has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resistance: Option<Matrix>,
+    pub inductance: Matrix,
+    pub capacitance: Matrix,
+    /// Whether any matrix has an entry off the diagonal that is not zero:
+    /// the model couples pins, and [`IbisFile::package`] leaves that
+    /// coupling out, taking the diagonals alone.
+    pub coupled: bool,
+}
+
+impl PackageMatrices {
+    /// The diagonals for the pin at `index`: series resistance in ohms,
+    /// zero without a `[Resistance Matrix]`, series inductance in henries
+    /// and capacitance to ground in farads. `None` when a matrix lacks the
+    /// row.
+    pub fn diagonal(&self, index: usize) -> Option<[f64; 3]> {
+        Some([
+            self.resistance
+                .as_ref()
+                .map_or(Some(0.0), |matrix| matrix.diagonal(index))?,
+            self.inductance.diagonal(index)?,
+            self.capacitance.diagonal(index)?,
+        ])
+    }
+}
+
+/// One matrix of a `[Model Data]`, complete: the format its keyword named,
+/// and each row with every entry, those the file gave and their mirrors.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Matrix {
+    /// The line of the matrix keyword.
+    pub line: usize,
+    pub format: MatrixFormat,
+    #[serde(serialize_with = "preview")]
+    pub rows: Vec<MatrixRow>,
+}
+
+impl Matrix {
+    /// The entry for the pins at `row` and `column`, both from zero.
+    pub fn entry(&self, row: usize, column: usize) -> Option<f64> {
+        self.rows.get(row)?.entries.get(column).copied()
+    }
+
+    /// The entry on the diagonal for the pin at `index`.
+    pub fn diagonal(&self, index: usize) -> Option<f64> {
+        self.entry(index, index)
+    }
+
+    /// Whether an entry off the diagonal is not zero.
+    pub fn coupled(&self) -> bool {
+        self.rows.iter().enumerate().any(|(row, entries)| {
+            entries
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(column, value)| row != column && *value != 0.0)
+        })
+    }
+}
+
+/// A `[Row]` of a matrix.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct MatrixRow {
+    /// The line of the `[Row]` keyword.
+    pub line: usize,
+    /// Every entry of the row, the one on the diagonal first.
+    #[serde(serialize_with = "preview")]
+    pub entries: Vec<f64>,
+}
+
+/// The format a matrix keyword names (§7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatrixFormat {
+    Full,
+    /// `Banded_matrix` of `[Bandwidth]` `bandwidth`. The rows either end
+    /// at the last pin, or circle back to the first pins (`wrap`).
+    Banded {
+        bandwidth: usize,
+        wrap: bool,
+    },
+    Sparse,
+}
 
 /// Default pin parasitics in ohms, henries and farads.
 #[derive(Debug, Default, PartialEq, Serialize)]

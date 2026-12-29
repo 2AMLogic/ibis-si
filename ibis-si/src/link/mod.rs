@@ -96,7 +96,7 @@
 //! pair-wise array is the non-inverting pin, `[Diff Pin]`'s first, on the
 //! positive conductor; index 1 is `inv_pin`, on the negative one (IBIS 7.2
 //! §5). Each pin has its own [`Package`], from
-//! [`crate::parse::Component::diff_pin_packages`], and each node its own
+//! [`crate::parse::IbisFile::diff_pin_packages`], and each node its own
 //! loads.
 //!
 //! The inverting buffer launches the opposite edge, or the complemented
@@ -406,7 +406,10 @@
 //! the die pad against the fixture (§6.1), and the fixture's own
 //! `R_dut`, `L_dut` and `C_dut` are refused by [`crate::buffer::derive`],
 //! so the package is no part of the derivation. Which values go into a
-//! [`Package`] is [`crate::parse::Component::package`]'s to say.
+//! [`Package`] is [`crate::parse::IbisFile::package`]'s to say: the pin's
+//! `[Pin]` values and the component's `[Package]`, or the diagonals of a
+//! `[Package Model]`'s matrices when the component names one and the model
+//! lists the pin (§7.2), the coupling between pins being left out.
 //!
 //! With a package each interval solves the die against the pin: the
 //! tables and die capacitance at the die, the series resistance and

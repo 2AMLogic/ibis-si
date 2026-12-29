@@ -2438,7 +2438,11 @@ fn clamped_receiver_pattern_eye_compared_with_its_isolated_pulse() {
         node: "rx",
         model: &input,
         corner,
-        package: Some(component.package(&component.pins[0], corner).unwrap()),
+        package: Some(
+            file.package(component, &component.pins[0], corner)
+                .unwrap()
+                .values,
+        ),
         vinl: file.models[0].vinl,
         vinh: file.models[0].vinh,
     };
