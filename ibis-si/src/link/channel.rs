@@ -583,10 +583,11 @@ impl Stepper {
     }
 
     /// The current into each port at the interval's midpoint is
-    /// `g·v + history()`.
-    pub(super) fn history(&self) -> Vec<f64> {
+    /// `g·v + history`. Writes the history into `out`, one entry per port.
+    pub(super) fn history(&self, out: &mut [f64]) {
         let n = self.u.len();
-        let mut out = vec![0.0; n];
+        debug_assert_eq!(out.len(), n);
+        out.fill(0.0);
         for state in &self.states {
             for (j, &x) in state.x.iter().enumerate() {
                 let held = x * state.hold;
@@ -598,7 +599,6 @@ impl Stepper {
         for (out, row) in out.iter_mut().zip(&self.cap) {
             *out -= row.iter().zip(&self.u).map(|(c, u)| c * u).sum::<f64>();
         }
-        out
     }
 
     /// Advance the states with the port voltages at the midpoint. False if

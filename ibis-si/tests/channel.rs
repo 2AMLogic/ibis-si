@@ -243,6 +243,33 @@ fn channels_mix_with_lines_and_with_each_other() {
 }
 
 #[test]
+fn channels_of_different_widths_share_a_node() {
+    // Eight ports and then one, both at "tx", against the same elements in
+    // one channel.
+    let names = ["tx", "a", "b", "c", "d", "e", "f", "g"];
+    let wide: Vec<Branch> = (1..8)
+        .map(|k| (0, Some(k), Rl(10.0, 1e-9 * k as f64)))
+        .collect();
+    let shunt: Branch = (0, None, C(2e-12));
+    let mut nodes = vec![driven("tx", 1.0, 25.0, 0, Some(100))];
+    nodes.extend(names[1..].iter().map(|n| load(n, 90.0)));
+    let net = net(1e-11, 400, nodes);
+
+    let merged: Vec<Branch> = wide.iter().copied().chain([shunt]).collect();
+    let expected = run(&net, &channel(&names, &merged)).unwrap();
+    let split = [channel(&names, &wide), channel(&names[..1], &[shunt])];
+    let reversed = [split[1].clone(), split[0].clone()];
+    for channels in [split, reversed] {
+        let wave = net.with_channels(&channels).simulate().unwrap();
+        for name in names {
+            for (a, b) in wave.volts[name].iter().zip(&expected.volts[name]) {
+                assert!((a - b).abs() < 1e-12, "{name}: {a} vs {b}");
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_models_and_topologies_are_typed_errors() {
     let good = channel(
         &PAIR,

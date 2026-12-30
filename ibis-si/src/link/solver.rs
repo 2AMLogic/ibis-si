@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::channel::{positive_definite, Channel, Stepper, MAX_CHANNELS};
+use super::channel::{positive_definite, Channel, Stepper, MAX_CHANNELS, MAX_CHANNEL_PORTS};
 use super::fit::Term;
 use super::lossy;
 use super::{
@@ -240,7 +240,7 @@ impl<'a> Link<'a> {
                 channel: index,
                 reason,
             };
-            if channel.ports.len() > super::MAX_CHANNEL_PORTS {
+            if channel.ports.len() > MAX_CHANNEL_PORTS {
                 return Err(bad("a channel has 1 to 8 ports"));
             }
             let mut ports = Vec::with_capacity(channel.ports.len());
@@ -1423,9 +1423,13 @@ impl Cluster {
                 b[i] -= g * nodes[other].v;
             }
         }
+        // One channel's history currents, then its port voltages.
+        let mut scratch = [0.0; MAX_CHANNEL_PORTS];
         for &c in &self.channels {
             let channel = &channels[c];
-            for (&node, history) in channel.ports.iter().zip(channel.history()) {
+            let currents = &mut scratch[..channel.ports.len()];
+            channel.history(currents);
+            for (&node, &history) in channel.ports.iter().zip(&*currents) {
                 if let Some(i) = self.free.iter().position(|&f| f == node) {
                     b[i] -= history;
                 }
@@ -1510,8 +1514,11 @@ impl Cluster {
         }
         for &c in &self.channels {
             let channel = &mut channels[c];
-            let volts: Vec<f64> = channel.ports.iter().map(|&j| nodes[j].v).collect();
-            if !channel.advance(&volts) {
+            let volts = &mut scratch[..channel.ports.len()];
+            for (volt, &j) in volts.iter_mut().zip(&channel.ports) {
+                *volt = nodes[j].v;
+            }
+            if !channel.advance(volts) {
                 return Err(StepFailure::Numerical("channel state overflow"));
             }
         }
