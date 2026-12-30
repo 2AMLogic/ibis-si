@@ -86,25 +86,21 @@ impl Combined {
             None => (f64::NEG_INFINITY, f64::INFINITY),
         };
         let tables = || device.iter().chain(clamps);
-        let mut grid: Vec<f64> = tables()
+        let mut points: Vec<_> = tables()
             .flat_map(|c| c.0.iter().map(|p| p.0))
             .filter(|v| *v >= low - VOLTAGE_EPS && *v <= high + VOLTAGE_EPS)
+            .map(|v| (v, 0.0))
             .collect();
-        grid.sort_by(f64::total_cmp);
-        grid.dedup_by(|later, kept| *later - *kept <= VOLTAGE_EPS);
-        let points = grid
-            .into_iter()
-            .map(|v| {
-                let mut current = 0.0;
-                for curve in tables() {
-                    current += curve.at(v)?;
-                }
-                if !current.is_finite() {
-                    return Err(FindingKind::NonFinite);
-                }
-                Ok((v, current))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        points.dedup_by(|later, kept| later.0 - kept.0 <= VOLTAGE_EPS);
+        for (v, current) in &mut points {
+            for curve in tables() {
+                *current += curve.at(*v)?;
+            }
+            if !current.is_finite() {
+                return Err(FindingKind::NonFinite);
+            }
+        }
         Ok(Self {
             points,
             released: device.is_none(),
