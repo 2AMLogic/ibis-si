@@ -192,7 +192,7 @@ impl<'a> Link<'a> {
             if node.name.trim().is_empty() || node.name.len() > 64 {
                 return Err(Invalid("node names must be nonblank and at most 64 bytes"));
             }
-            if names.insert(&node.name, index).is_some() {
+            if names.insert(node.name.as_str(), index).is_some() {
                 return Err(Invalid("duplicate node name"));
             }
             nodes.push(Junction::new(node, dt)?);
@@ -210,9 +210,11 @@ impl<'a> Link<'a> {
         let mut lines = Vec::with_capacity(net.lines.len());
         for line in &net.lines {
             let &a = names
-                .get(&line.from)
+                .get(line.from.as_str())
                 .ok_or(Invalid("unknown 'from' node"))?;
-            let &b = names.get(&line.to).ok_or(Invalid("unknown 'to' node"))?;
+            let &b = names
+                .get(line.to.as_str())
+                .ok_or(Invalid("unknown 'to' node"))?;
             let (left, right) = (component[a], component[b]);
             if left == right {
                 return Err(Invalid("cycle in transmission lines"));
@@ -243,7 +245,7 @@ impl<'a> Link<'a> {
             }
             let mut ports = Vec::with_capacity(channel.ports.len());
             for name in &channel.ports {
-                let &node = names.get(name).ok_or(bad("unknown port node"))?;
+                let &node = names.get(name.as_str()).ok_or(bad("unknown port node"))?;
                 if ports.contains(&node) {
                     return Err(bad("repeated port node"));
                 }
@@ -277,7 +279,7 @@ impl<'a> Link<'a> {
         };
         let driven = drivers
             .into_iter()
-            .map(|d| link.attach(net, d))
+            .map(|d| link.attach(&names, d))
             .collect::<Result<Vec<_>, _>>()?;
         for receiver in receivers {
             if ![receiver.vinl, receiver.vinh]
@@ -289,7 +291,7 @@ impl<'a> Link<'a> {
             }
             let (low, high) = rails(receiver.model, receiver.corner)?;
             let index = link.attach(
-                net,
+                &names,
                 Placed {
                     node: receiver.node,
                     model: receiver.model,
@@ -324,7 +326,11 @@ impl<'a> Link<'a> {
     /// element the die is the pin too, and its capacitance joins the same
     /// companion; behind one, the die has its own voltage and the branch
     /// to the pin is solved with it.
-    fn attach(&mut self, net: &Netlist, buffer: Placed<'a, '_>) -> Result<usize, Error> {
+    fn attach(
+        &mut self,
+        names: &std::collections::BTreeMap<&str, usize>,
+        buffer: Placed<'a, '_>,
+    ) -> Result<usize, Error> {
         let Placed {
             node: name,
             model,
@@ -341,11 +347,7 @@ impl<'a> Link<'a> {
                 "a driver cannot be at a short or an ideal source",
             ),
         };
-        let index = net
-            .nodes
-            .iter()
-            .position(|n| n.name == name)
-            .ok_or(Invalid(unknown))?;
+        let &index = names.get(name).ok_or(Invalid(unknown))?;
         let node = &mut self.nodes[index];
         if node.short || (node.source.is_some() && node.g_source == 0.0) {
             return Err(Invalid(pinned));
@@ -2243,7 +2245,7 @@ struct Coupled {
 impl Coupled {
     fn new(
         pair: &Pair,
-        names: &BTreeMap<&String, usize>,
+        names: &BTreeMap<&str, usize>,
         nodes: &mut [Junction],
         dt: f64,
         samples: usize,
@@ -2251,7 +2253,9 @@ impl Coupled {
         let mut ends = [[0; 2]; 2];
         for (end, conductors) in ends.iter_mut().zip([&pair.from, &pair.to]) {
             for (index, name) in end.iter_mut().zip(conductors) {
-                *index = *names.get(name).ok_or(Invalid("unknown pair node"))?;
+                *index = *names
+                    .get(name.as_str())
+                    .ok_or(Invalid("unknown pair node"))?;
             }
         }
         let mut used = ends.concat();
