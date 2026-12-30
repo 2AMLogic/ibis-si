@@ -19,8 +19,11 @@ use ibis_si::model::{
 use ibis_si::pattern::{Polynomial, Prbs};
 
 mod common;
+#[path = "common/net.rs"]
+mod net;
 
 use common::{measured, ngspice};
+use net::{gap, node};
 
 const R_UP: f64 = 40.0;
 const R_DOWN: f64 = 25.0;
@@ -1083,13 +1086,6 @@ fn replay_refuses_what_it_cannot_solve() {
 // coefficients and tables for its sample `k + 1`, whose midpoint voltage is
 // the mean of its two endpoints.
 
-fn node(name: &str) -> Node {
-    Node {
-        name: name.into(),
-        ..Node::default()
-    }
-}
-
 /// A link of `tx` and `rx` on one 50 ohm line of `delay_s`.
 fn link_net(step: f64, samples: usize, delay_s: f64, rx: Node) -> Netlist {
     Netlist {
@@ -1125,14 +1121,6 @@ fn driven(
 /// The voltage at each step's midpoint, which is what the link reports.
 fn midpoints(volts: &[f64]) -> Vec<f64> {
     volts.windows(2).map(|w| w[0].midpoint(w[1])).collect()
-}
-
-/// The largest distance between two traces.
-fn gap(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f64::max)
 }
 
 /// The push-pull buffer's DC level when its start state drives a load of

@@ -10,7 +10,7 @@ use ibis_si::equalize::{Ctle, Dfe, Ffe};
 use ibis_si::eye::WaveformRequest;
 use ibis_si::link::{
     simulate_json, Channel, Driver, Error, Line, Netlist, Node, Package, Pair, PatternDriver, Pole,
-    Receiver, Source, Waveform, MAX_SAMPLES,
+    Source, Waveform, MAX_SAMPLES,
 };
 use ibis_si::model::{
     Corner, Corners, Fixture, IvPoint, Model, Waveform as VtWaveform, WaveformPoint,
@@ -18,8 +18,11 @@ use ibis_si::model::{
 use ibis_si::pattern::{Polynomial, Prbs};
 
 mod common;
+#[path = "common/net.rs"]
+mod net;
 
 use common::{measured, ngspice};
+use net::{node, receiver};
 
 /// One two-terminal element, between ports or from a port to ground. Each
 /// is a term of the pole-residue model and, for `ngspice`, the same
@@ -120,13 +123,6 @@ fn spice(ports: &[&str], branches: &[Branch]) -> String {
         .unwrap();
     }
     deck
-}
-
-fn node(name: &str) -> Node {
-    Node {
-        name: name.into(),
-        ..Node::default()
-    }
 }
 
 fn load(name: &str, r_ohm: f64) -> Node {
@@ -601,17 +597,6 @@ fn driver_model() -> Model {
         rising: vec![edge([(0.0, 0.0), (5e-10, 1.0), (1e-9, high)])],
         falling: vec![edge([(0.0, high), (5e-10, 0.8), (1e-9, 0.0)])],
         ..Model::default()
-    }
-}
-
-fn receiver<'a>(node: &'a str, model: &'a Model, package: Option<Package>) -> Receiver<'a> {
-    Receiver {
-        node,
-        model,
-        corner: Corner::Typ,
-        package,
-        vinl: None,
-        vinh: None,
     }
 }
 

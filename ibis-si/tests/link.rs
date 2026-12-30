@@ -13,12 +13,10 @@ use ibis_si::parse::{
     Severity,
 };
 
-fn node(name: &str) -> Node {
-    Node {
-        name: name.into(),
-        ..Node::default()
-    }
-}
+#[path = "common/net.rs"]
+mod net;
+
+use net::{bare, gap, node, receiver, table};
 
 fn line(from: &str, to: &str, z_ohm: f64, delay_s: f64) -> Line {
     Line {
@@ -373,28 +371,6 @@ fn malformed_or_nonphysical_input_returns_errors() {
 
 // A buffer in its non-driving state at a node, with its package.
 
-/// A table of `(pad voltage, current)` rows with one current in every
-/// corner.
-fn table(points: &[(f64, f64)]) -> Vec<IvPoint> {
-    points
-        .iter()
-        .map(|&(v, i)| IvPoint {
-            voltage: v,
-            current: Corners::uniform(i),
-        })
-        .collect()
-}
-
-/// A receiver that holds nothing: no clamps, no die capacitance, with the
-/// given rails.
-fn bare(voltage_range: f64) -> Model {
-    Model {
-        voltage_range: Some(Corners::uniform(voltage_range)),
-        c_comp: Some(Corners::uniform(0.0)),
-        ..Model::default()
-    }
-}
-
 /// A receiver whose ground clamp is a resistor of `r_ohm` to ground over
 /// the rails, with `c_f` at the die and a power clamp that conducts
 /// nothing.
@@ -412,25 +388,6 @@ fn resistive(r_ohm: f64, c_f: f64) -> Model {
         ])),
         ..Model::default()
     }
-}
-
-fn receiver<'a>(node: &'a str, model: &'a Model, package: Option<Package>) -> Receiver<'a> {
-    Receiver {
-        node,
-        model,
-        corner: Corner::Typ,
-        package,
-        vinl: None,
-        vinh: None,
-    }
-}
-
-/// The largest distance between two traces.
-fn gap(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f64::max)
 }
 
 #[test]
