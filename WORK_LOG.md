@@ -14,12 +14,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 - **Issue #91** (closed): Eliminate per-step heap allocation for channel port vectors
 - **PR #106**: perf(link): eliminate per-step heap allocation for channel port vectors
+- **Issue #79** (closed): Reuse the transmit buffer in the receive equalizer
 - **PR #102**: perf(equalize): reuse the transmit buffer in the receive equalizer
 - **Issue #92** (closed): Share the link test fixtures across four test targets
 - **PR #105**: Share link test fixtures across four integration targets
+- **Issue #71** (closed): Reuse validated topology during link initialization
 - **PR #104**: refactor(link): attach buffers through the node name index
+- **Issue #70** (closed): Build the checker’s combined I–V curve in one buffer
 - **PR #101**: perf(check): build combined I–V curves in one buffer
+- **Issue #65** (closed): Record link die voltages using the traces already allocated
 - **PR #100**: Record link die voltages from solved nodes
+- **Issue #64** (closed): Stream the voltage root scan without a temporary vector
 - **PR #99**: refactor(buffer): stream the voltage root scan without a temporary vector
 
 ### 2026-12-29
