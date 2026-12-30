@@ -10,8 +10,29 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-30
+
+- **Issue #91** (closed): Eliminate per-step heap allocation for channel port vectors
+- **PR #106**: perf(link): eliminate per-step heap allocation for channel port vectors
+- **Issue #79** (closed): Reuse the transmit buffer in the receive equalizer
+- **PR #102**: perf(equalize): reuse the transmit buffer in the receive equalizer
+- **Issue #92** (closed): Share the link test fixtures across four test targets
+- **PR #105**: Share link test fixtures across four integration targets
+- **Issue #71** (closed): Reuse validated topology during link initialization
+- **PR #104**: refactor(link): attach buffers through the node name index
+- **Issue #70** (closed): Build the checker’s combined I–V curve in one buffer
+- **PR #101**: perf(check): build combined I–V curves in one buffer
+- **Issue #65** (closed): Record link die voltages using the traces already allocated
+- **PR #100**: Record link die voltages from solved nodes
+- **Issue #64** (closed): Stream the voltage root scan without a temporary vector
+- **PR #99**: refactor(buffer): stream the voltage root scan without a temporary vector
+
 ### 2026-12-29
 
+- **Issue #94** (closed): Read IBIS package models and use them for the pin parasitics
+- **PR #98**: feat(parse): read IBIS package models and use their diagonals for pin parasitics
+- **Issue #95** (closed): Read [Submodel] and simulate dynamic clamps and bus hold
+- **PR #97**: feat(link): read [Submodel] and simulate dynamic clamps on receivers
 - **PR #93**: feat(link): drive and measure differential IBIS buffer pairs
 - **PR #89**: feat(eye): add the USB-IF full-speed transmit eye mask
 - **PR #88**: feat(parse): read and validate IBIS differential pin pairs in inspect
