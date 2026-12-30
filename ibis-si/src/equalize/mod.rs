@@ -277,7 +277,7 @@ impl Request<'_> {
             return Err(Error::PeakSwing);
         }
         let (forward, first) = transmit(self.samples, self.step_s, self.ui_s, self.transmit)?;
-        let samples = Receive::new(self.receive, self.step_s)?.apply(&forward)?;
+        let samples = Receive::new(self.receive, self.step_s)?.apply(forward)?;
         Ok(Record {
             samples,
             step_s: self.step_s,
@@ -505,16 +505,18 @@ impl Receive {
         })
     }
 
-    /// The response to `input`, zero outside its record, on to the end of
-    /// the ring.
-    fn apply(mut self, input: &[f64]) -> Result<Vec<f64>, Error> {
-        let length = input.len() as f64 + self.ring as f64;
+    /// The response to `samples`, zero outside its record, on to the end of
+    /// the ring, written over the input.
+    fn apply(mut self, mut samples: Vec<f64>) -> Result<Vec<f64>, Error> {
+        let length = samples.len() as f64 + self.ring as f64;
         if length > MAX_SAMPLES as f64 {
             return Err(Error::SampleLimit);
         }
-        let mut out = Vec::with_capacity(length as usize);
-        for (i, &u) in input.iter().enumerate() {
-            let next = input.get(i + 1).copied();
+        samples.reserve_exact(self.ring);
+        for i in 0..samples.len() {
+            // `next` is still the input: only earlier samples are overwritten.
+            let u = samples[i];
+            let next = samples.get(i + 1).copied();
             let mut y = self.feedthrough * u;
             for b in &mut self.branches {
                 y += b.gain * b.state;
@@ -523,7 +525,7 @@ impl Receive {
                     None => b.decay * b.state,
                 };
             }
-            out.push(y);
+            samples[i] = y;
         }
         for _ in 0..self.ring {
             let mut y = 0.0;
@@ -531,9 +533,42 @@ impl Receive {
                 y += b.gain * b.state;
                 b.state *= b.decay;
             }
-            out.push(y);
+            samples.push(y);
         }
-        Ok(out)
+        Ok(samples)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gain_only_receive_filter_reuses_the_input_buffer() {
+        let ctle = Ctle {
+            dc_gain: 0.5,
+            zeros: vec![],
+            poles: vec![],
+        };
+        let input = vec![1.0, -2.0, 4.0];
+        let buffer = input.as_ptr();
+        let out = Receive::new(&ctle, 1e-12).unwrap().apply(input).unwrap();
+        assert_eq!(out, [0.5, -1.0, 2.0]);
+        assert_eq!(out.as_ptr(), buffer);
+    }
+
+    #[test]
+    fn sample_cap_counts_the_input_and_the_tail() {
+        let ctle = Ctle {
+            dc_gain: 1.0,
+            zeros: vec![],
+            poles: vec![1e9],
+        };
+        let filter = || Receive::new(&ctle, 1e-10).unwrap();
+        let fits = MAX_SAMPLES - filter().ring;
+        let out = filter().apply(vec![0.0; fits]).unwrap();
+        assert_eq!(out.len(), MAX_SAMPLES);
+        assert_eq!(filter().apply(vec![0.0; fits + 1]), Err(Error::SampleLimit));
     }
 }
 
