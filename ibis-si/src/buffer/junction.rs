@@ -53,13 +53,12 @@ pub(crate) fn scan(
 ) -> Result<f64, Failure> {
     let (first, last) = range;
     let interior = grid.iter().copied().filter(|v| first < *v && *v < last);
-    let points: Vec<f64> = [first]
+    let mut points = [first]
         .into_iter()
         .chain(interior)
         .chain([last])
-        .filter(|v| v.is_finite())
-        .collect();
-    let (Some(&lowest), Some(&_highest)) = (points.first(), points.last()) else {
+        .filter(|v| v.is_finite());
+    let Some(lowest) = points.next() else {
         return if slope > 0.0 {
             let v = offset / slope;
             v.is_finite().then_some(v).ok_or(Failure::NonFinite)
@@ -69,28 +68,24 @@ pub(crate) fn scan(
             Err(Failure::NoSolution)
         };
     };
-    let (mut low_end, mut high_end) = ((lowest, 0.0_f64), (lowest, 0.0_f64));
-    let mut root = None;
-    let mut before: Option<(f64, f64)> = None;
+    let low_end = (lowest, residual(lowest)?);
+    let mut root = (low_end.1 == 0.0).then_some(low_end.0);
+    // The last point visited, which ends the scan as its high end.
+    let mut high_end = low_end;
     for v in points {
         let r = residual(v)?;
+        let (before_v, before_r) = high_end;
         if r == 0.0 {
             keep(&mut root, v)?;
-        } else if let Some((before_v, before_r)) = before {
-            if before_r != 0.0 && (before_r < 0.0) != (r < 0.0) {
-                // Scale before subtracting so opposite large residuals
-                // still give a well-defined fraction along the segment.
-                let scale = before_r.abs().max(r.abs());
-                let fraction = (before_r / scale) / (before_r / scale - r / scale);
-                let found = (before_v * (1.0 - fraction) + v * fraction).clamp(before_v, v);
-                keep(&mut root, found)?;
-            }
-        }
-        if before.is_none() {
-            low_end = (v, r);
+        } else if before_r != 0.0 && (before_r < 0.0) != (r < 0.0) {
+            // Scale before subtracting so opposite large residuals
+            // still give a well-defined fraction along the segment.
+            let scale = before_r.abs().max(r.abs());
+            let fraction = (before_r / scale) / (before_r / scale - r / scale);
+            let found = (before_v * (1.0 - fraction) + v * fraction).clamp(before_v, v);
+            keep(&mut root, found)?;
         }
         high_end = (v, r);
-        before = Some((v, r));
     }
     // Beyond an open end the tables are flat and the residual continues
     // with slope `slope` from the outermost point.
@@ -207,6 +202,45 @@ impl Tables {
             Ok((v, v_pin))
         } else {
             Err(Failure::NonFinite)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPEN: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+    #[test]
+    fn a_scan_with_no_point_solves_the_linear_part_alone() {
+        let unused = |_: f64| -> Result<f64, Failure> { panic!("there is no point to visit") };
+        assert_eq!(scan(&[], OPEN, 2.0, 3.0, unused), Ok(1.5));
+        assert_eq!(scan(&[], OPEN, 0.0, 0.0, unused), Err(Failure::Ambiguous));
+        assert_eq!(scan(&[], OPEN, 0.0, 1.0, unused), Err(Failure::NoSolution));
+    }
+
+    #[test]
+    fn a_single_point_extends_to_a_root_beyond_either_open_end() {
+        for root in [-3.0, 1.0, 3.0] {
+            let residual = |v: f64| Ok(v - root);
+            assert_eq!(scan(&[1.0], OPEN, 1.0, root, residual), Ok(root));
+        }
+    }
+
+    #[test]
+    fn a_root_on_a_point_is_returned_once_and_two_are_ambiguous() {
+        let grid = [0.0, 1.0, 2.0, 3.0];
+        for root in grid {
+            let residual = |v: f64| Ok(v - root);
+            assert_eq!(scan(&grid, (0.0, 3.0), 1.0, root, residual), Ok(root));
+        }
+        for (a, b) in [(0.0, 2.0), (1.0, 2.0), (1.0, 3.0)] {
+            let residual = |v: f64| Ok((v - a) * (v - b));
+            assert_eq!(
+                scan(&grid, (0.0, 3.0), 1.0, 0.0, residual),
+                Err(Failure::Ambiguous)
+            );
         }
     }
 }
