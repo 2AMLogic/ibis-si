@@ -632,10 +632,7 @@ impl<'a> Link<'a> {
         scan(&grid, range, g, 0.0, residual).map_err(failure)
     }
 
-    pub(super) fn step(
-        &mut self,
-        k: usize,
-    ) -> Result<impl Iterator<Item = (f64, Option<f64>)> + '_, Error> {
+    fn step(&mut self, k: usize) -> Result<(), Error> {
         let time_s = (k as f64 + 0.5) * self.dt;
         let failure = |failure| match failure {
             StepFailure::NoSolution => Error::NoSolution { sample: k, time_s },
@@ -667,12 +664,7 @@ impl<'a> Link<'a> {
                 line.send(&self.nodes).map_err(failure)?;
             }
         }
-        Ok(self.nodes.iter().map(|n| {
-            (
-                n.v,
-                n.die.as_ref().and_then(|d| d.series.as_ref().map(|_| d.v)),
-            )
-        }))
+        Ok(())
     }
 
     /// Run every interval: each pin's trace, each die's behind a series
@@ -699,24 +691,29 @@ impl<'a> Link<'a> {
         for &(index, _) in &self.receivers {
             traces.clamp_peaks[index] = Some(0.0);
         }
-        let mut step: Vec<(f64, Option<f64>)> = Vec::with_capacity(count);
         for k in 0..samples {
-            step.clear();
-            step.extend(self.step(k)?);
-            for (index, (v, v_die)) in step.drain(..).enumerate() {
-                traces.pins[index].push(v);
-                if let (Some(die), Some(v_die)) = (&mut traces.dies[index], v_die) {
-                    die.push(v_die);
-                }
+            self.step(k)?;
+            for (index, node) in self.nodes.iter().enumerate() {
+                traces.pins[index].push(node.v);
+                let v = if let Some(trace) = &mut traces.dies[index] {
+                    let die = node
+                        .die
+                        .as_ref()
+                        .ok_or(Invalid("a die trace lost its buffer"))?;
+                    trace.push(die.v);
+                    die.v
+                } else {
+                    node.v
+                };
                 // The clamp current is read while the dynamic clamps hold
                 // the offset this sample was solved with.
                 if let Some(peak) = &mut traces.clamp_peaks[index] {
-                    let current = self.nodes[index]
+                    let current = node
                         .die
                         .as_ref()
                         .ok_or(Invalid("a receiver lost its buffer"))?
                         .tables
-                        .at(v_die.unwrap_or(v))
+                        .at(v)
                         .map_err(|outside| match outside {
                             Outside::Table | Outside::NonFinite => Error::NonFinite,
                         })?
@@ -2985,12 +2982,12 @@ mod tests {
             let mut link = Link::new(&net, &[], Vec::new(), &[]).unwrap();
             let mut previous = initial;
             for k in 0..net.samples {
-                let (tx, _) = link.step(k).unwrap().next().unwrap();
+                link.step(k).unwrap();
                 if k < 4 {
                     continue;
                 }
                 // The zero-volt ideal source acts as a lossless short.
-                assert_eq!(tx, 0.0);
+                assert_eq!(link.nodes[0].v, 0.0);
                 let energy = stored_joules(&net, &link);
                 assert!(
                     energy <= previous + tol,
