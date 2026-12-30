@@ -9,18 +9,13 @@ use ibis_si::model::{
 };
 
 mod common;
+#[path = "common/net.rs"]
+mod net;
 
 use common::{measured, ngspice};
+use net::{bare, gap, node, table};
 
 const PI: f64 = std::f64::consts::PI;
-
-/// A node with nothing but a name.
-fn node(name: &str) -> Node {
-    Node {
-        name: name.into(),
-        ..Node::default()
-    }
-}
 
 /// An ideal line.
 fn ideal(from: &str, to: &str, z_ohm: f64, delay_s: f64) -> Line {
@@ -80,36 +75,10 @@ fn stepped(rs: f64, volts: f64, load: Node, line: Line, dt: f64, samples: usize)
     }
 }
 
-/// The largest distance between two traces.
-fn gap(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f64::max)
-}
-
 /// L per metre of a 50 ohm line with a delay of 5 ns per metre.
 const L_PER_M: f64 = 250e-9;
 /// C per metre of the same line.
 const C_PER_M: f64 = 100e-12;
-
-fn table(points: &[(f64, f64)]) -> Vec<IvPoint> {
-    points
-        .iter()
-        .map(|&(v, i)| IvPoint {
-            voltage: v,
-            current: Corners::uniform(i),
-        })
-        .collect()
-}
-
-fn bare(voltage_range: f64) -> Model {
-    Model {
-        voltage_range: Some(Corners::uniform(voltage_range)),
-        c_comp: Some(Corners::uniform(0.0)),
-        ..Model::default()
-    }
-}
 
 fn receiver<'a>(node: &'a str, model: &'a Model) -> Receiver<'a> {
     Receiver {
