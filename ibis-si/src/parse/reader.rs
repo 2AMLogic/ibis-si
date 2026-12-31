@@ -973,23 +973,24 @@ fn iv_table<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> IvS
 /// is reported at the keyword, a malformed one at its row.
 fn ramp<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Option<RampSection> {
     section.reject_argument(diagnostics);
-    let mut rates = [None, None];
+    let mut dv_dt_r = None;
+    let mut dv_dt_f = None;
     let mut r_load = None;
     section.parameters(diagnostics, |p| match p.name {
-        "dV/dt_r" => assign(
-            &mut rates[0],
-            Located {
-                line: p.line,
-                value: triple(p.plain()?, slew)?,
-            },
-        ),
-        "dV/dt_f" => assign(
-            &mut rates[1],
-            Located {
-                line: p.line,
-                value: triple(p.plain()?, slew)?,
-            },
-        ),
+        "dV/dt_r" | "dV/dt_f" => {
+            let rate = if p.name == "dV/dt_r" {
+                &mut dv_dt_r
+            } else {
+                &mut dv_dt_f
+            };
+            assign(
+                rate,
+                Located {
+                    line: p.line,
+                    value: triple(p.plain()?, slew)?,
+                },
+            )
+        }
         "R_load" => assign(
             &mut r_load,
             Located {
@@ -999,7 +1000,6 @@ fn ramp<'a>(section: &Section<'a>, diagnostics: &mut Diagnostics<'a>) -> Option<
         ),
         _ => Err("unknown ramp parameter"),
     });
-    let [dv_dt_r, dv_dt_f] = rates;
     if dv_dt_r.is_none() || dv_dt_f.is_none() {
         if !given(section, "dV/dt_r") || !given(section, "dV/dt_f") {
             let message = "expected dV/dt_r and dV/dt_f";
