@@ -81,7 +81,7 @@ mod require;
 
 use crate::check::{check_model, DrivenState, Edge, Finding, Skip, Subject, TableKind};
 use crate::model::{
-    AddedSubmodel, Corner, Corners, Fixture, IvPoint, Model, ModelType, PulseTable, Ramp, Submodel,
+    AddedSubmodel, Corner, Corners, Fixture, IvPoint, IvTable, Model, ModelType, Ramp, Submodel,
     SubmodelMode, SubmodelType, UnresolvedSubmodel, Waveform, WaveformPoint,
 };
 use serde::{Serialize, Serializer};
@@ -358,6 +358,17 @@ pub struct IvSection {
     pub rows: Vec<IvRow>,
 }
 
+fn iv_table(section: &IvSection) -> IvTable {
+    section
+        .rows
+        .iter()
+        .map(|row| IvPoint {
+            voltage: row.voltage,
+            current: row.current,
+        })
+        .collect()
+}
+
 /// A `[Ramp]`: the rates in volts per second, `NA` as `None`, and `R_load`
 /// in ohms.
 #[derive(Debug, PartialEq, Serialize)]
@@ -393,6 +404,15 @@ pub struct WaveformRow {
     pub line: usize,
     pub time: f64,
     pub voltage: Corners,
+}
+
+fn waveform_points(rows: &[WaveformRow]) -> Vec<WaveformPoint> {
+    rows.iter()
+        .map(|row| WaveformPoint {
+            time: row.time,
+            voltage: row.voltage,
+        })
+        .collect()
 }
 
 /// A `[Rising Waveform]` or `[Falling Waveform]`, points in file order.
@@ -469,30 +489,7 @@ impl SubmodelSection<'_> {
     /// The [`Submodel`] that [`crate::buffer`] reads, as the file states it;
     /// `None` without a `Submodel_type` the specification lists.
     pub fn submodel(&self) -> Option<Submodel> {
-        let table = |section: &Option<IvSection>| {
-            section.as_ref().map(|table| {
-                table
-                    .rows
-                    .iter()
-                    .map(|row| IvPoint {
-                        voltage: row.voltage,
-                        current: row.current,
-                    })
-                    .collect()
-            })
-        };
-        let pulse = |section: &Option<PulseSection>| {
-            section.as_ref().map(|table| {
-                table
-                    .points
-                    .iter()
-                    .map(|point| WaveformPoint {
-                        time: point.time,
-                        voltage: point.voltage,
-                    })
-                    .collect::<PulseTable>()
-            })
-        };
+        let pulse = |section: &PulseSection| waveform_points(&section.points);
         Submodel {
             name: self.name.to_owned(),
             kind: SubmodelType::of(self.submodel_type)?,
@@ -506,10 +503,10 @@ impl SubmodelSection<'_> {
                 .as_ref()
                 .and_then(|s| s.v_trigger_f)
                 .map(|v| v.value),
-            gnd_clamp: table(&self.gnd_clamp),
-            power_clamp: table(&self.power_clamp),
-            gnd_pulse: pulse(&self.gnd_pulse),
-            power_pulse: pulse(&self.power_pulse),
+            gnd_clamp: self.gnd_clamp.as_ref().map(iv_table),
+            power_clamp: self.power_clamp.as_ref().map(iv_table),
+            gnd_pulse: self.gnd_pulse.as_ref().map(pulse),
+            power_pulse: self.power_pulse.as_ref().map(pulse),
         }
         .into()
     }
@@ -982,22 +979,10 @@ pub struct ModelSection<'a> {
 impl<'a> ModelSection<'a> {
     /// The [`Model`] used by the checker and buffer solver, with attributes,
     /// tables, waveform fixtures and the `[Ramp]` as stated in the file,
-    /// and the `[Submodel]` of each `[Add Submodel]` row among `submodels`
-    /// that has a `Submodel_type`. A row that names none, or one without a
-    /// type, adds nothing; the file's violations and diagnostics say so.
+    /// and the first `[Submodel]` named by each `[Add Submodel]` row.
+    /// Rows with a missing section or an unrecognized or absent
+    /// `Submodel_type` are recorded in [`Model::unresolved_submodels`].
     pub fn model(&self, submodels: &[SubmodelSection<'a>]) -> Model {
-        let table = |section: &Option<IvSection>| {
-            section.as_ref().map(|table| {
-                table
-                    .rows
-                    .iter()
-                    .map(|row| IvPoint {
-                        voltage: row.voltage,
-                        current: row.current,
-                    })
-                    .collect()
-            })
-        };
         let waveform = |section: &WaveformSection| {
             let fixture = &section.fixture;
             let optional = |value: &Option<Located<f64>>| value.map(|v| v.value);
@@ -1013,16 +998,27 @@ impl<'a> ModelSection<'a> {
                     l_dut: optional(&fixture.l_dut),
                     c_dut: optional(&fixture.c_dut),
                 },
-                points: section
-                    .points
-                    .iter()
-                    .map(|point| WaveformPoint {
-                        time: point.time,
-                        voltage: point.voltage,
-                    })
-                    .collect(),
+                points: waveform_points(&section.points),
             }
         };
+        let mut resolved_submodels = Vec::new();
+        let mut unresolved_submodels = Vec::new();
+        for added in &self.submodels {
+            match submodels
+                .iter()
+                .find(|section| section.name == added.name)
+                .and_then(SubmodelSection::submodel)
+            {
+                Some(submodel) => resolved_submodels.push(AddedSubmodel {
+                    mode: added.mode,
+                    submodel,
+                }),
+                None => unresolved_submodels.push(UnresolvedSubmodel {
+                    name: added.name.to_owned(),
+                    mode: added.mode,
+                }),
+            }
+        }
         Model {
             name: self.name.to_owned(),
             model_type: ModelType::of(self.model_type),
@@ -1036,10 +1032,10 @@ impl<'a> ModelSection<'a> {
             pulldown_reference: self.pulldown_reference,
             power_clamp_reference: self.power_clamp_reference,
             gnd_clamp_reference: self.gnd_clamp_reference,
-            pulldown: table(&self.pulldown),
-            pullup: table(&self.pullup),
-            gnd_clamp: table(&self.gnd_clamp),
-            power_clamp: table(&self.power_clamp),
+            pulldown: self.pulldown.as_ref().map(iv_table),
+            pullup: self.pullup.as_ref().map(iv_table),
+            gnd_clamp: self.gnd_clamp.as_ref().map(iv_table),
+            power_clamp: self.power_clamp.as_ref().map(iv_table),
             ramp: self.ramp.as_ref().map(|ramp| Ramp {
                 dv_dt_r: ramp.dv_dt_r.value,
                 dv_dt_f: ramp.dv_dt_f.value,
@@ -1047,33 +1043,8 @@ impl<'a> ModelSection<'a> {
             }),
             rising: self.rising.iter().map(waveform).collect(),
             falling: self.falling.iter().map(waveform).collect(),
-            submodels: self
-                .submodels
-                .iter()
-                .filter_map(|added| {
-                    let section = submodels
-                        .iter()
-                        .find(|section| section.name == added.name)?;
-                    Some(AddedSubmodel {
-                        mode: added.mode,
-                        submodel: section.submodel()?,
-                    })
-                })
-                .collect(),
-            unresolved_submodels: self
-                .submodels
-                .iter()
-                .filter(|added| {
-                    !submodels
-                        .iter()
-                        .find(|section| section.name == added.name)
-                        .is_some_and(|section| section.submodel().is_some())
-                })
-                .map(|added| UnresolvedSubmodel {
-                    name: added.name.to_owned(),
-                    mode: added.mode,
-                })
-                .collect(),
+            submodels: resolved_submodels,
+            unresolved_submodels,
         }
     }
 
