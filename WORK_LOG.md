@@ -10,6 +10,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **Issue #107** (closed): Parse rising and falling [Ramp] rates in one match arm
+- **PR #109**: Share parsing for rising and falling ramp rates
+- **Issue #103** (closed): Resolve each [Add Submodel] row once when building a Model
+- **PR #110**: Resolve each [Add Submodel] row once when building a model
+
 ### 2026-12-30
 
 - **Issue #91** (closed): Eliminate per-step heap allocation for channel port vectors
