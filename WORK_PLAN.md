@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T13:59:32Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T19:29:28Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -67,9 +67,7 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#73**: Run the Linux x86 test suite once with both oracles *(hermit)*
-- **#103**: Resolve each [Add Submodel] row once when building a Model *(hermit)*
-- **#107**: Parse rising and falling [Ramp] rates in one match arm *(hermit)*
+- **#73**: Run the Linux x86 test suite once with both oracles *(hermit)* *(held)*
 
 ## Epics
 
@@ -88,6 +86,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 2 |
-| Architect / Hermit proposals | 3 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
