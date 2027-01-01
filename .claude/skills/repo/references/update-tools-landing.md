@@ -4,7 +4,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
 1. **Isolate the installer's footprint.** Snapshot `$LAND`'s working tree
    *before* running the installer so a pre-existing dirty tree is never folded
-   into the update commit. **Use a literal, spelled-out scratch path — never a
+   into the update commit (a direct update's rule; Loom's staged form needs no
+   snapshot — see below). **Use a literal, spelled-out scratch path — never a
    `$(mktemp)`-assigned shell variable — as the `>` redirect target.** In a
    Loom-managed repo the destructive-write guard denies a write whose target
    is an unexpanded shell variable outright, because it cannot statically
@@ -14,32 +15,61 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    own scratchpad directory when the agent has one; otherwise spell out a
    `/tmp/...` path directly:
 
-   In step 4, after confirmation and before applying each tool's update, run:
+   In step 4, after confirmation and before each direct update, check the
+   index and snapshot the existing paths. Keep all three scratch files in the
+   same session-private location when running multiple direct updates.
 
    ```bash
-   git -C "$LAND" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
+   if [ "$APPLY" = "$LAND" ]; then
+     git -C "$LAND" diff --cached --quiet HEAD -- || { echo "Review the existing index in $LAND first." >&2; exit 1; }
+     set -o pipefail
+     git -C "$LAND" status --porcelain=v1 --no-renames --untracked-files=all |
+       sed 's/^...//' | LC_ALL=C sort > /tmp/update-tools-pre.txt || exit 1
+   fi
    ```
 
-   After the updater runs, continue in step 5 with the saved pre-update list:
+   **Direct update** (`$APPLY = $LAND`). Stage new entries in the post-update
+   listing. Git reads its own quoted filenames, including deletions. Showing
+   individual untracked files also works with `status.showUntrackedFiles=no`.
 
    ```bash
-   git -C "$LAND" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-post.txt
-   # Paths the installer actually changed = post minus pre:
-   comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt
-   # Stage ONLY those paths — never `git add -A`:
-   git -C "$LAND" add -- $(cat /tmp/update-tools-changed.txt)
+   if [ "$APPLY" = "$LAND" ]; then
+     set -o pipefail
+     git -C "$LAND" status --porcelain=v1 --no-renames --untracked-files=all |
+       sed 's/^...//' | LC_ALL=C sort > /tmp/update-tools-post.txt || exit 1
+     LC_ALL=C comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt || exit 1
+     git -C "$LAND" --literal-pathspecs add --pathspec-from-file=/tmp/update-tools-changed.txt || exit 1
+   fi
    ```
 
-   Stage **only** those paths — the block's last line — never
-   `git add -A`. If `/tmp/update-tools-changed.txt` is empty the installer was
-   a no-op (that `add` then stages nothing) — report "already current" and
-   skip the commit for that tool.
+   **Loom staged through `--output`** (`$APPLY != $LAND`). Use the final
+   staging recipe from this invocation's **successful apply**. If it reports
+   “Commit recipe withheld”, stop and inspect the index. If it explicitly
+   reports “no resync output to commit”, skip the add. Missing or ambiguous
+   output also stops the run. A checkout hook can leave foreign files here.
 
-   **This recipe is unchanged whether step 4 ran a resync or a full installer
-   re-run for a `layout_version` bump** — `post − pre` captures whatever the
-   installer actually touched either way, moved/new/rewired files included; a
-   real Repo Skills `layout_version` re-run staged 39 files this way with no
-   change to the recipe itself.
+   For a printed `git --literal-pathspecs add -- …` recipe, use its exact
+   shell-quoted path arguments in the block below. Replace the placeholder
+   with those arguments, preserving the quoting. Before staging, check that
+   the detached staging HEAD is still the base recorded in step 4 and that
+   its index is clean. On a retry with an existing update commit, skip the
+   add and resume at **Shape tooling** with the same `LAND_BASE` and `APPLY`.
+
+   ```bash
+   (
+     cd "$APPLY" || exit 1
+     [ "$(git rev-parse HEAD)" = "${LAND_BASE:?use the base from step 4}" ] || exit 1
+     git diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- ||
+       { echo "Staging index already contains changes or is unreadable. Inspect it before continuing." >&2; exit 1; }
+     git --literal-pathspecs add -- <exact quoted path arguments from the apply>
+   ) || exit 1
+   ```
+
+   **For a direct update this recipe is unchanged whether step 4 ran a resync
+   or a full installer re-run for a `layout_version` bump** — `post − pre`
+   captures whatever the installer actually touched either way, moved/new/
+   rewired files included; a real Repo Skills `layout_version` re-run staged
+   39 files this way with no change to the recipe itself.
 
 2. **Cross-check the flagged set before committing.** Staging is the last point
    at which a dropped repo-local patch is still cheap to recover, so show the
@@ -47,11 +77,9 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    touched:
 
    ```bash
-   git -C "$LAND" diff --stat --cached -- $(cat /tmp/update-tools-changed.txt)
-   # Net line delta per changed file (added - removed), most-negative first —
-   # a resync that dropped a local patch shows up as a large negative number:
-   git -C "$LAND" diff --numstat --cached -- $(cat /tmp/update-tools-changed.txt) \
-     | awk '{printf "%+d\t%s\n", $(1) - $(2), $(3)}' | sort -n
+   git -C "$APPLY" diff --cached --stat
+   git -C "$APPLY" diff --cached --no-renames --numstat |
+     awk -F '\t' '$1 == "-" {print "binary\t" $3; next} {printf "%+d\t%s\n", $1 - $2, $3}' | sort -n
    ```
 
    **Any file from step 4's `LOCAL MODIFICATIONS` set whose net delta is
@@ -69,6 +97,11 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    flagged") so the absence is a reported result rather than an unasked
    question.
 
+   Review the entire index. If re-patching, stage only the reviewed paths
+   again and repeat the index review. For a direct update with an empty index,
+   report “already current” and finish this tool here. For staged Loom, always
+   complete the containment and cleanup checks below, including on retries.
+
 3. **Commit + land on the checkout step 4 selected — without ever committing
    straight to the default branch.**
 
@@ -80,10 +113,12 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    cherry-pick it onto a fresh branch off `origin/$DEFAULT`, open a PR, and
    reset local `$DEFAULT` afterwards (repo#530). That is why step 4 selected
    the checkout *before* the update ran: on the `tooling` shape the updater,
-   the footprint snapshot and the commit all happen in the worktree, so
-   neither local `$DEFAULT` nor the feature branch the run started on is ever
-   written to. Exactly one of the three blocks below fires, keyed on
-   `$LAND_SHAPE`:
+   the footprint snapshot and the commit all happen in the worktree — for
+   Loom, in the `--output` staging worktree its resync wrote into, whose
+   commit the block below fast-forwards onto the tooling branch — so neither
+   local `$DEFAULT` nor the feature branch the run started on is ever written
+   to, and for Loom nor is the primary checkout. Exactly one of the three
+   blocks below fires, keyed on `$LAND_SHAPE`:
 
    ```bash
    MSG="chore(tooling): update <tool> <old>→<new>"
@@ -146,12 +181,43 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    **Shape `tooling` — the default branch is protected, or `--branch` forced
    it from either branch:**
 
+   Keep the landing checkout private during publication. In a shared checkout
+   all worktree writers must use the common `repo-worktree-write.lock`
+   directory described in the branch deletion guide. If another process can
+   write that checkout outside the lock, keep the detached commit and report
+   its SHA until the checkout is available. Git's ref transaction protects
+   the selected branch against other ref writers. The writer lock covers
+   the separate update of the checkout's index and files.
+
    ```bash
    if [ "$LAND_SHAPE" = "tooling" ]; then
-     git -C "$LAND" commit -m "$MSG"
-     echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
+     if [ "$APPLY" != "$LAND" ]; then
+       # On retry, reuse the original values, including the full base SHA.
+       (cd "$LAND" && python3 scripts/repo-skills-refs.py land "$BRANCH" "${LAND_BASE:?}" "$APPLY" "$MSG") ||
+         { echo "Inspect $LAND and the staging worktree $APPLY at $(git -C "$APPLY" rev-parse HEAD). Retry with base $LAND_BASE." >&2; exit 1; }
+     else
+       [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "refs/heads/$BRANCH" ] ||
+         { echo "Landing checkout changed branch. Inspect $LAND before committing." >&2; exit 1; }
+       staged=0
+       git -C "$LAND" diff --cached --quiet HEAD -- || staged=$?
+       case "$staged" in
+         0) echo "already current" ;;
+         1) git -C "$LAND" commit -m "$MSG" || exit 1
+            echo "Landed on '$BRANCH' in $LAND ($PROTECTION_SOURCE)." ;;
+         *) exit "$staged" ;;
+       esac
+     fi
    fi
    ```
+
+   On a staged landing the helper prepares a Git transaction for the full
+   branch ref at the original base. It checks the selected checkout, applies
+   the update with a protected detached checkout, publishes the ref and
+   reattaches the checkout to that branch. Overlapping
+   edits and untracked or ignored files prevent the checkout. The detached
+   commit remains in `$APPLY` on refusal. Use the original step 4 values when
+   retrying. If the branch diverged, inspect the saved commit for manual
+   integration before removing the staging worktree.
 
    Fast-forward-merging into local `$DEFAULT` here would be worse than useless
    — the commit would exist only where the operator cannot push it, and
@@ -183,7 +249,9 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    (`default` / `feature` / `tooling` — on `tooling`, quote
    `$PROTECTION_SOURCE` as the detector set it, e.g. "ruleset rule(s):
    pull_request", and name `$BRANCH`, the branch actually landed on, which
-   the `worktree.sh` path `feature/`-prefixes), and — for the two shapes that
+   the `worktree.sh` path `feature/`-prefixes; for Loom, that it was staged
+   through `--output` and the primary checkout was not written), and — for
+   the two shapes that
    stop at a local commit (`default`, `feature`) — a reminder that it has
    **not** been pushed (run `git push` explicitly to share it). The `tooling`
    shape's PR, once opened, is already shared; report its URL instead of a

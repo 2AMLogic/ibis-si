@@ -6091,6 +6091,274 @@ command_has_shell_segment() {
     }'
 }
 
+# =============================================================================
+# SUBSHELL AND PROCESS-SUBSTITUTION OPENERS (repo#1134)
+#
+# The command-position anchor `(^|[;&|[:space:]])` — of ALWAYS_BLOCK_PATTERNS's
+# two `gh` entries and of six ASK_PATTERNS entries — is read as "a command
+# starts here". bash starts a command at three more places, and none of the
+# three is in that class: right after a subshell opener `(gh repo delete o/r)`,
+# and right after a process substitution opener `<(gh repo delete o/r)` /
+# `>(gh repo delete o/r)`, which may stand anywhere a word can (`echo >(…)`,
+# `cat <(…)`, `x=<(…)`, `arr=(<(…))`, `gh api x 2>(…)`). With the verb glued
+# to the opener neither the raw nor the dequoted copy matched, and the command
+# was ALLOWED although bash runs it. A blank after the opener was never a gap:
+# the anchor's `[:space:]` branch already matches `( gh repo delete o/r)`.
+#
+# group_command_positions() lists the text that directly follows every LIVE
+# opener — one record per opener, the first 128 bytes of the rest of its line
+# — and the callers grep the list with `^` in place of the anchor, IN
+# ADDITION to the scans they run over unchanged copies. An opener the walk
+# does not list leaves the verdict this guard gives today; a listed record can
+# only add a deny or an ask. The records are printed as the walk finds them,
+# never gathered, and each is bounded, so the list costs time linear in the
+# command. Gathered into one string it grew with the square of the number of
+# openers: under mawk the walk took 1.0 s on a 44 KB command holding 2000 of
+# them, and takes 0.04 s now. Its third argument asks for the DEQUOTED form
+# instead (below).
+#
+# It walks the ORIGINAL command, never a redacted copy. The walk is
+# quote-aware and needs no redaction, and the data-sink redaction pairs quotes
+# without modelling `$'…'` (repo#992): handed `echo $'it\'s (gh …)'` after
+# that pass, this walk saw the opener as unquoted.
+#
+# LIVE, as bash reads it:
+#   - single quotes, `$'…'` (ANSI-C, backslash escapes included) and a
+#     backslash make an opener literal text, and so does an opener glued to an
+#     escaped byte (`\<(x)`, which bash rejects);
+#   - inside double quotes a bare `(`, `<(` and `>(` are literal — bash
+#     performs no process substitution there (measured: `echo "<(touch x)"`
+#     runs nothing) — while `$(…)` and a backtick still open a nested parse;
+#   - a `#` that begins a word comments out the rest of its line, and a
+#     backslash at the end of a comment does not continue it (measured: the
+#     next line runs);
+#   - `$( … )` and a backtick span open a frame with a fresh quote state, so
+#     an inner quote can neither close an outer string early nor open one;
+#     `))`-terminated arithmetic `$(( … ))` is a frame that exposes nothing
+#     (bash evaluates it; it runs no command).
+# Three openers start no command and expose nothing of their own:
+#   - `name=(` / `name+=(` — a compound assignment; its words are data, though
+#     a process substitution among them is live and is still listed
+#     (`arr=(<(gh repo delete o/r))` denies);
+#   - the inner `(` of `$((`;
+#   - `<<(` — a heredoc delimiter word.
+# Everything else unquoted is listed, including shapes bash rejects (`case $x
+# in (gh repo delete o/r)` is a syntax error) or does not run
+# (`((gh repo delete o/r))` is an arithmetic error; a function body nobody
+# calls). The walk cannot tell those from `then(gh …)`, `!(gh …)`,
+# `time(gh …)` and `((gh …); x)`, which bash does run, so it lists them all.
+# Heredoc bodies are skipped, not walked: bash never parses them as this
+# shell's syntax, and an apostrophe in a body must not end a string early on a
+# later line. The opener is read with the segmenters' own hd_opener(); a body
+# is skipped only when its terminator line is in the buffer (an unterminated or
+# mis-read opener has its text walked like any other); `<<<` and an all-digit
+# delimiter are not openers, so `$((1 << 3))` stays arithmetic.
+#
+# shield = 0 — a shell segment is present (command_has_shell_segment()), so
+# quoted data may reach an interpreter: `echo '(gh repo delete o/r)' | sh`,
+# `bash -c '(gh repo delete o/r)'`, `bash <<'EOF' … EOF`,
+# `cat <<'EOF' … EOF | bash`. Nothing shields then: every `(` that is not a
+# compound-assignment or `$((` opener exposes its tail, comments and heredoc
+# bodies included. That is the data-sink redaction's own gate, and the raw
+# scan's own treatment of the neighbouring shapes — `echo 'gh repo delete o/r'
+# | sh`, and a `# gh repo delete o/r` line in a `bash <<'EOF'` body, already
+# deny through it.
+#
+# A quoted verb reaches the callers' dequoted pass: `("gh" repo delete o/r)`,
+# `(gh "repo" delete o/r)` and `("gh" "repo" "delete" o/r)` run and deny;
+# `("gh repo delete o/r")` is one word, runs nothing, and denies exactly as
+# the quoted phrase does without the subshell. That pass is the same walk run
+# a second time with its third argument set, which lists each record's head
+# dequoted, and only when that head holds a quote. dequote_inert_spans() over
+# the whole list instead spent time growing with the square of its length:
+# under mawk it took 3.7 s on the 195 KB list of an 8.8 KB command holding
+# 400 openers and 177 s on the 1 MB list of a 44 KB one, longer than any hook
+# timeout — and a PreToolUse hook killed at its timeout emits no decision,
+# which reads as allow. The second walk takes 0.05 s on the larger command.
+#
+# NOT THIS PASS (each still allowed, each measured): `echo $(gh repo delete
+# o/r)` and its backtick spelling — the command-substitution opener,
+# repo#1103; a verb split by a backslash (`\gh repo delete o/r`), which the
+# anchor misses at a command position too; a heredoc body that reaches a shell
+# with no shell word in the command (`. /dev/stdin <<'EOF'`, `$SHELL <<'EOF'`)
+# or an interpreter that shells out — the interpreter-mediated class of
+# repo#1110.
+# =============================================================================
+group_command_positions() {
+    printf '%s' "$1" | awk -v shield="${2:-1}" -v dqmode="${3:-}" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_ML_QSPLIT_AWK"'
+    function push(k) { nf++; FK[nf] = k; FD[nf] = (k == "B") ? 0 : 1; FQ[nf] = ""; FA[nf] = 0; boundary = 1 }
+    function isname(ch) { return ch ~ /^[A-Za-z0-9_]$/ }
+    # True when the `(` at i is the opener of a compound assignment (`name=(`,
+    # `name+=(`): its words are data, not a command.
+    function assign_open(i) {
+        if (C[i-1] != "=") return 0
+        if (isname(C[i-2])) return 1
+        return (C[i-2] == "+" && isname(C[i-3]))
+    }
+    # The line that terminates the heredoc body starting on line k, or 0 when
+    # no line of the buffer is that terminator.
+    function body_end(k, delim, strip,    line) {
+        for (; k <= nl; k++) {
+            line = L[k]
+            if (strip) sub(/^\t+/, "", line)
+            if (line == delim) return k
+        }
+        return 0
+    }
+    # dequote_inert_spans() over one short record: the quote characters around
+    # an inert span come out, a span carrying a command substitution stays
+    # quoted, and an unterminated span is emitted verbatim from its quote.
+    function dequoted(h,   o, rest, i, j, c, e, inner) {
+        o = ""; rest = h
+        while (rest != "") {
+            i = index(rest, DQ); j = index(rest, SQ)
+            if (i == 0) i = j; else if (j > 0 && j < i) i = j
+            if (i == 0) { o = o rest; break }
+            o = o substr(rest, 1, i - 1)
+            c = substr(rest, i, 1)
+            e = index(substr(rest, i + 1), c)
+            if (e == 0) { o = o substr(rest, i); break }
+            inner = substr(rest, i + 1, e - 1)
+            if (index(inner, "$(") == 0 && index(inner, "`") == 0) o = o inner
+            else o = o c inner c
+            rest = substr(rest, i + e + 1)
+        }
+        return o
+    }
+    # One record per opener: the first 128 bytes of the rest of the opener
+    # line, printed as it is found rather than gathered, so the list costs
+    # time linear in the command — bash reads a command substitution one byte
+    # at a time, so a long list is slow to capture even once it is built. A
+    # record only has to carry the first words after the opener: the longest
+    # entry is `cat` and a path, the others two or three words. With dqmode
+    # set (the callers dequoted pass) a record is that head dequoted, and
+    # only when it holds a quote: the verb is the first words of a record, so
+    # a quote further along hides nothing.
+    function emit(i,    rest, e, lim) {
+        lim = 128
+        rest = substr(buf, i + 1, lim + 1)
+        e = index(rest, "\n")
+        if (e > 0) rest = substr(rest, 1, e - 1)
+        else if (length(rest) > lim) rest = substr(rest, 1, lim)
+        if (dqmode) {
+            if (index(rest, DQ) == 0 && index(rest, SQ) == 0) return
+            rest = dequoted(rest)
+        }
+        print rest
+    }
+    BEGIN { SQ = sprintf("%c", 39); DQ = sprintf("%c", 34) }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        n = split(buf, C, "")
+        nf = 0; FD[0] = 0; FQ[0] = ""; FA[0] = 0
+        boundary = 1; esc = 0; hd = 0
+        if (index(buf, "<<") > 0) {
+            nl = split(buf, L, "\n")
+            OFF[1] = 1
+            for (k = 2; k <= nl; k++) OFF[k] = OFF[k-1] + length(L[k-1]) + 1
+        } else {
+            nl = 0
+        }
+        ln = 1
+        for (i = 1; i <= n; i++) {
+            c = C[i]
+            if (c == "\n") ln++
+            # esc: 1 = this byte is backslash-escaped (skip it), 2 = the byte
+            # before this one was (so it cannot be an operator for this byte).
+            if (esc == 1) { esc = 2; boundary = 0; continue }
+            pe = (esc == 2); esc = 0
+            if (!shield) {
+                if (c == "(" && !assign_open(i) && !(C[i-1] == "(" && C[i-2] == "$")) emit(i)
+                continue
+            }
+            if (nf > 0 && FK[nf] == "A") {
+                if (c == "$" && C[i+1] == "(") { push("S"); i++; if (C[i+1] == "(") { push("A"); i++ } }
+                else if (c == "`") push("B")
+                else if (c == "(") FD[nf]++
+                else if (c == ")") { if (FD[nf] > 1) FD[nf]--; else nf-- }
+                continue
+            }
+            if (FA[nf]) {
+                if (c == "\\") esc = 1
+                else if (c == SQ) { FA[nf] = 0; boundary = 0 }
+                continue
+            }
+            if (FQ[nf] == SQ) {
+                if (c == SQ) { FQ[nf] = ""; boundary = 0 }
+                continue
+            }
+            if (FQ[nf] == DQ) {
+                if (c == "\\") { esc = 1; continue }
+                if (c == DQ) { FQ[nf] = ""; boundary = 0; continue }
+                if (c == "$" && C[i+1] == "(") { push("S"); i++; if (C[i+1] == "(") { push("A"); i++ }; continue }
+                if (c == "`") { if (nf > 0 && FK[nf] == "B") nf--; else push("B") }
+                continue
+            }
+            if (c == "\\") { if (C[i+1] == "\n") { i++; ln++ } else esc = 1; continue }
+            if (c == "$") {
+                if (C[i+1] == SQ) { FA[nf] = 1; boundary = 0; i++; continue }
+                if (C[i+1] == "(") { push("S"); i++; if (C[i+1] == "(") { push("A"); i++ }; continue }
+                if (C[i+1] == DQ) { FQ[nf] = DQ; boundary = 0; i++; continue }
+                boundary = 0; continue
+            }
+            if (c == SQ) { FQ[nf] = SQ; boundary = 0; continue }
+            if (c == DQ) { FQ[nf] = DQ; boundary = 0; continue }
+            if (c == "`") { if (nf > 0 && FK[nf] == "B") nf--; else push("B"); continue }
+            if (c == "#") {
+                if (boundary) { while (i < n && C[i+1] != "\n") i++; continue }
+                boundary = 0; continue
+            }
+            if (c == "<" && C[i+1] == "<") {
+                j = hd_opener(buf, n, i, HD)
+                if (j > 0) {
+                    hd++; HD_D[hd] = HD["delim"]; HD_S[hd] = HD["strip"]
+                    split("", HD)
+                    i = j - 1; boundary = 0
+                } else {
+                    i++; boundary = 1
+                }
+                continue
+            }
+            if (c == "(") {
+                # An opener glued to an escaped byte (`\<(x)`, `\=(x)`) only
+                # ends a word, which bash rejects; it starts nothing.
+                if (pe) { boundary = 0; continue }
+                p = C[i - 1]
+                if ((p == "<" || p == ">") && C[i-2] != "<") { emit(i); push("P"); continue }
+                if (assign_open(i)) { FD[nf]++; boundary = 1; continue }
+                emit(i); FD[nf]++; boundary = 1; continue
+            }
+            if (c == ")") {
+                if (nf > 0) { if (FD[nf] > 1) FD[nf]--; else if (FK[nf] != "B") nf-- }
+                else if (FD[0] > 0) FD[0]--
+                boundary = 1; continue
+            }
+            if (c == "\n") {
+                boundary = 1
+                # The bodies of every heredoc opened on the line that just
+                # ended start on line ln, in order. They are skipped only when
+                # each terminator line is in the buffer; otherwise the text is
+                # walked like any other line.
+                if (hd > 0) {
+                    start = ln; ok = 1
+                    for (h = 1; h <= hd; h++) {
+                        t = body_end(start, HD_D[h], HD_S[h])
+                        if (t == 0) { ok = 0; break }
+                        start = t + 1
+                    }
+                    hd = 0
+                    if (ok) {
+                        ln = start - 1
+                        i = (ln >= nl) ? n : OFF[ln + 1] - 1
+                    }
+                }
+                continue
+            }
+            boundary = (c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "<" || c == ">")
+        }
+    }'
+}
+
 # Mask the bodies of direct file-write heredocs (`cat > file <<'EOF' ... EOF`)
 # for the catastrophic scan (#9870) and the primary-checkout guard (#15487).
 # A fixture or note written with a QUOTED-delimiter heredoc used to deny when its body
@@ -6483,7 +6751,10 @@ ALWAYS_BLOCK_PATTERNS=(
     # false never silently allows IAM deletion, and an unattended session still
     # blocks (an ask nobody can answer is rejected — the fleet evidence is on
     # issue #914). Mass object/bucket deletion and stack teardown stay here.
-    'aws s3 rm.*--recursive'
+    # Match ASCII spaces and tabs between aws, s3 and rm, as in the
+    # sibling rules (#1392, #1393). Unicode blanks can be part of a
+    # filename, and a newline starts another command.
+    'aws[ 	]+s3[ 	]+rm.*--recursive'
     # These AWS and Docker rules use the same ASCII word separators (#1392).
     'aws[ 	]+s3[ 	]+rb'
     'aws[ 	]+cloudformation[ 	]+delete-stack'
@@ -6551,9 +6822,13 @@ fi
 # catastrophic scan. See strip_datasink_literals()'s contract.
 if [[ "$COMMAND" == *"echo"* || "$COMMAND" == *"printf"* || \
       "$COMMAND" == *"jq"* || "$COMMAND" == *"grep"* || "$COMMAND" == *"rg"* || \
-      "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]] && \
-   [[ "$(command_has_shell_segment "$COMMAND")" == "no" ]]; then
-    apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_datasink_literals query
+      "$COMMAND" == *"sed"* || "$COMMAND" == *"awk"* ]]; then
+    # Kept in a variable: the group-opener pass below asks the same question.
+    # `||` matters: a failing awk must not reach the ERR trap, which exits 0.
+    _COMMAND_SHELL_SEGMENT="$(command_has_shell_segment "$COMMAND")" || _COMMAND_SHELL_SEGMENT=""
+    if [[ "$_COMMAND_SHELL_SEGMENT" == "no" ]]; then
+        apply_scan_mask COMMAND_NO_LITERAL_TEXT strip_datasink_literals query
+    fi
 fi
 # Loom check-duplicate.sh positional dedup arguments (loom#5838/#7515).
 if [[ "$COMMAND" == *"check-duplicate.sh"* ]]; then
@@ -6637,6 +6912,75 @@ for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
         deny "BLOCKED: Command matches dangerous pattern: $pattern (quoting an argument does not change what the shell runs)" "catastrophic-dequoted:$pattern"
     fi
 done
+
+# =============================================================================
+# THE SAME PATTERNS AT A SUBSHELL / PROCESS-SUBSTITUTION OPENER (repo#1134)
+#
+# The loop above reads `(^|[;&|[:space:]])` as the start of a command. bash
+# also starts one right after `(`, `<(` and `>(`, so `(gh repo delete o/r)`,
+# `echo <(gh repo delete o/r)` and `cat <(gh repo archive o/r)` matched
+# neither copy and were ALLOWED although bash runs them. group_command_positions()
+# lists the text that follows every live opener (what is live — quotes,
+# comments, heredoc bodies, compound assignments, a shell downstream — is
+# specified on the function), and the command-position-anchored entries are
+# matched here with `^` in place of their anchor, over the list and over its
+# dequoted form.
+#
+# Scoped IN ADDITION to the loop above: an opener the walk does not list
+# leaves the verdict this guard gives today, and a listed record can only add
+# a deny. Only an entry whose anchor is exactly `(^|[;&|[:space:]])` is read
+# here; an entry that widened its own anchor class (the pipe-to-shell entry
+# carries `(`) already matches at these openers through the loop above.
+# =============================================================================
+_COMMAND_ANCHOR='(^|[;&|[:space:]])'
+COMMAND_GROUP_POSITIONS=""
+if [[ "$COMMAND" == *"("* ]]; then
+    if [[ -z "${_COMMAND_SHELL_SEGMENT:-}" ]]; then
+        _COMMAND_SHELL_SEGMENT="$(command_has_shell_segment "$COMMAND")" || _COMMAND_SHELL_SEGMENT=""
+    fi
+    if [[ "$_COMMAND_SHELL_SEGMENT" == "yes" ]]; then
+        _COMMAND_GROUP_SHIELD=0
+    else
+        _COMMAND_GROUP_SHIELD=1
+    fi
+    COMMAND_GROUP_POSITIONS="$(group_command_positions "$COMMAND" "$_COMMAND_GROUP_SHIELD")" || COMMAND_GROUP_POSITIONS=""
+fi
+if [[ -n "$COMMAND_GROUP_POSITIONS" ]]; then
+    # One grep over every anchored entry; the entry that matched is looked up
+    # only on a hit, which is the only path that needs it for the decision tag.
+    _GROUP_RES=""
+    for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
+        [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+        _GROUP_RES+="|(${pattern#"$_COMMAND_ANCHOR"})"
+    done
+    if [[ -n "$_GROUP_RES" ]]; then
+        _GROUP_RE="^(${_GROUP_RES#|})"
+        _GROUP_HIT=""; _GROUP_DEQUOTED=""
+        if printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qiE "$_GROUP_RE"; then
+            _GROUP_HIT="listed"
+        elif [[ "$COMMAND_GROUP_POSITIONS" == *'"'* || "$COMMAND_GROUP_POSITIONS" == *"'"* ]]; then
+            # Fail toward the listed text: an awk failure only loses the dequoted pass.
+            _GROUP_DEQUOTED=$(group_command_positions "$COMMAND" "$_COMMAND_GROUP_SHIELD" dequoted) || _GROUP_DEQUOTED=""
+            if [[ -n "$_GROUP_DEQUOTED" ]] && \
+               printf '%s\n' "$_GROUP_DEQUOTED" | grep -qiE "$_GROUP_RE"; then
+                _GROUP_HIT="dequoted"
+            fi
+        fi
+        if [[ -n "$_GROUP_HIT" ]]; then
+            for pattern in "${ALWAYS_BLOCK_PATTERNS[@]}"; do
+                [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+                _group_re="^${pattern#"$_COMMAND_ANCHOR"}"
+                if [[ "$_GROUP_HIT" == "listed" ]] && printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qiE "$_group_re"; then
+                    deny "BLOCKED: Command matches dangerous pattern: $pattern (a subshell or process substitution runs its body)" "catastrophic-group:$pattern"
+                fi
+                if [[ "$_GROUP_HIT" == "dequoted" ]] && \
+                   printf '%s\n' "$_GROUP_DEQUOTED" | grep -qiE "$_group_re"; then
+                    deny "BLOCKED: Command matches dangerous pattern: $pattern (a subshell or process substitution runs its body; quoting an argument does not change what the shell runs)" "catastrophic-group-dequoted:$pattern"
+                fi
+            done
+        fi
+    fi
+fi
 
 # =============================================================================
 # COMMENT-STRIPPED WORKING COPY - used by the checks below the catastrophic
@@ -7539,7 +7883,129 @@ fi
 #     /usr, /home, /opt, /bin, …) are blocked. A scoped subpath such as
 #     `rm -rf /tmp/whatever` or `rm -rf /var/foo` is allowed — the guard stops
 #     obliteration of a whole system/root directory, not cleanup of a subpath.
+#
+# The text gate and extract_rm_targets() both read rm_join_continuations()
+# output, never $COMMAND as written (repo#1577).
 # =============================================================================
+
+# rm_join_continuations() -- the command with the line continuations bash
+# removes removed (repo#1577). bash deletes a backslash and the newline after
+# it wherever the two are not quoted: outside quotes, inside double quotes and
+# in the body of a heredoc whose delimiter is unquoted. ml_segment() ends a
+# segment at that newline all the same, so `rm -rf \` + newline + `/opt/x`
+# reached the scan as an rm without an operand and then a path of its own,
+# and the text gate in front of the scan, a line-based grep, never matched
+# `rm \` + newline + `-rf /opt/x`. Only the rm scan reads the joined text.
+#
+# Left as written, because bash leaves both bytes in place there:
+#   - inside single quotes;
+#   - inside a comment, which ends at the newline: `# note \` + newline +
+#     `rm -rf /opt/x` runs the rm and must keep denying;
+#   - inside the body of a heredoc with a quoted delimiter, where a join
+#     would move the terminator line and hide a real command after it.
+# A body with a bare delimiter is joined as bash joins it, so the terminator
+# is found where bash finds it.
+#
+# This walk shares nothing with ml_segment() and only ever deletes a
+# `\<newline>` pair, so for a shape it misreads the rm scan sees the command
+# as it does today: one more segment boundary, never one fewer.
+rm_join_continuations() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK"'
+    function rm_join_cont(s,   n, out, i, c, nx, pc, q, SQ, DQ, incmt, arith, hdc, b, k,
+                          delim, strip, quoted, hdo, eol, ln, line, t, nb, cont) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        n = length(s)
+        out = ""
+        q = ""
+        incmt = 0
+        arith = 0
+        hdc = 0
+        i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            nx = (i < n) ? substr(s, i + 1, 1) : ""
+            # A comment runs to the end of its line, backslash or not.
+            if (incmt) {
+                if (c == "\n") incmt = 0
+                out = out c; i++
+                continue
+            }
+            # Between single quotes a backslash is an ordinary byte.
+            if (q == SQ) {
+                if (c == SQ) q = ""
+                out = out c; i++
+                continue
+            }
+            if (q == DQ) {
+                if (c == "\\" && nx == "\n") { i += 2; continue }
+                if (c == "\\") { out = out c nx; i += 2; continue }
+                if (c == DQ) q = ""
+                out = out c; i++
+                continue
+            }
+            # Unquoted: first the continuation itself, then an escaped byte,
+            # which opens no quote and is no operator.
+            if (c == "\\" && nx == "\n") { i += 2; continue }
+            if (c == "\\") { out = out c nx; i += 2; continue }
+            if (c == SQ || c == DQ) { q = c; out = out c; i++; continue }
+            # A word-initial hash opens a comment. The byte before it is read
+            # from the joined text, so `x\<newline>#y` stays one word.
+            if (c == "#") {
+                pc = (out == "") ? "\n" : substr(out, length(out), 1)
+                if (pc ~ /[ \t\n;&|()<>]/) { incmt = 1; out = out c; i++; continue }
+            }
+            if (c == "\n") {
+                arith = 0
+                out = out c; i++
+                if (hdc == 0) continue
+                # The bodies of every heredoc opened on the line that just
+                # ended, in opener order. A body line is copied through its
+                # terminator; only an unquoted delimiter continues a line, and
+                # the terminator is then the whole logical line.
+                for (b = 1; b <= hdc; b++) {
+                    t = ""
+                    while (i <= n) {
+                        eol = index(substr(s, i), "\n")
+                        ln = (eol == 0) ? n - i + 1 : eol - 1
+                        line = substr(s, i, ln)
+                        nb = 0
+                        if (!quoted[b] && eol > 0) while (nb < ln && substr(line, ln - nb, 1) == "\\") nb++
+                        cont = (nb % 2)
+                        if (cont) line = substr(line, 1, ln - 1)
+                        out = out line (cont || eol == 0 ? "" : "\n")
+                        i += ln + (eol > 0 ? 1 : 0)
+                        if (t == "" && strip[b]) sub(/^\t+/, "", line)
+                        t = t line
+                        if (cont) continue
+                        if (t == delim[b]) break
+                        t = ""
+                    }
+                }
+                hdc = 0
+                continue
+            }
+            # A `<<` inside `$((` / `((` is a shift, as in ml_segment().
+            if (c ~ /[;&|]/) arith = 0
+            if (c == "(" && nx == "(") arith++
+            if (c == ")" && substr(out, length(out), 1) == ")") arith--
+            if (c == "<" && nx == "<" && arith <= 0) {
+                k = hd_opener(s, n, i, hdo)
+                if (k > 0) {
+                    hdc++
+                    delim[hdc] = hdo["delim"]; strip[hdc] = hdo["strip"]; quoted[hdc] = hdo["quoted"]
+                    out = out substr(s, i, k - i)
+                    i = k
+                    continue
+                }
+            }
+            out = out c; i++
+        }
+        return out
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END { printf "%s", rm_join_cont(buf) }'
+}
 
 extract_rm_targets() {
     # Emit NUL-delimited raw operands for local rm -r/-f invocations.
@@ -7548,10 +8014,17 @@ extract_rm_targets() {
     # unquoted group delimiters, even when they touch a word. Redirections are
     # taken out of the words before the command word is resolved.
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
+    # Whether a word names rm once bash has removed its quotes and the
+    # backslashes it removes (cw_decode): \rm, "rm", r\m and /bin/\rm all run
+    # rm, while the backslash in S\rmS (S = single quote) names a command of
+    # its own. The caller passes the text with line continuations joined.
+    function rm_is_word(t) {
+        return cw_base(cw_decode(t)) == "rm"
+    }
     # Without a resolved command position, any word can be the rm command.
     function rm_ambiguous_word(rt, n,    p) {
         for (p = 1; p <= n; p++)
-            if (cw_base(cw_unq(rt[p])) == "rm") return p
+            if (rm_is_word(rt[p])) return p
         return 0
     }
     # Remove each redirection operator and its destination. The lexer emits
@@ -7566,28 +8039,139 @@ extract_rm_targets() {
         for (j = n + 1; j <= m; j++) delete toks[j]
         return n
     }
+    # Whether a word is the recursive or the force flag of rm: a short option
+    # cluster holding r, R, f or F, or the long --recursive / --force, which
+    # GNU getopt lets be abbreviated. The other options of rm hold an r or an
+    # f too (--verbose, --interactive) and make a plain rm of their own.
+    # bash removes quotes and backslashes before rm reads the word, so the
+    # test reads the decoded word: S-rfS, "-rf" and \-rf are that flag too.
+    # The words are only read; operands are still emitted as written.
+    function rm_rf_flag(t,    p) {
+        t = cw_decode(t)
+        if (substr(t, 1, 2) == "--") {
+            p = substr(t, 3)
+            return p != "" && (index("recursive", p) == 1 || index("force", p) == 1)
+        }
+        return substr(t, 1, 1) == "-" && t ~ /[rRfF]/
+    }
+    # env -S STRING, env --split-string=STRING and env --split-string STRING
+    # hand STRING to the word splitter inside env, so the command env runs is
+    # written inside ONE shell word (repo#1577). rm_env_split(toks, m) rewrites
+    # toks in place and returns its new length: STRING is split on blanks and
+    # its words put in front of the operands that follow, which is the list
+    # env runs; the options before it stay. env reads no option past STRING, so
+    # the walk stops at the first one. env reads STRING after the shell removed
+    # its quotes, so the words are decoded. Only blank splitting is modelled: a
+    # quote or a backslash env would read inside STRING stays in its word. An
+    # option this grammar does not know ends the walk where the option list
+    # could not be proved to end; the words read so far are kept and
+    # cw_resolve() reports the rest ambiguous as before.
+    function rm_env_split(toks, m,   out, n, k, nj, stop, j, t, eq, name, rest, ch, drop, argnext,
+                          payload, w, nw, opts, dt) {
+        n = 0
+        for (k = 1; k <= m; k++) {
+            if (cw_base(cw_decode(toks[k])) != "env") { out[++n] = toks[k]; continue }
+            split("", opts)
+            for (j = k + 1; j <= m; j++) dt[j] = cw_decode(toks[j])
+            nj = cw_skip_opts(dt, m, k + 1, "0iv", "uCPS",
+                " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
+                " --unset --chdir --split-string ", opts)
+            stop = (nj < 0) ? opts["unknown"] : nj
+            out[++n] = toks[k]
+            payload = ""
+            for (j = k + 1; j < stop; j++) {
+                t = dt[j]
+                if (substr(t, 1, 2) == "--") {
+                    eq = index(t, "=")
+                    name = (eq > 0) ? substr(t, 1, eq - 1) : t
+                    if (name == "--split-string") {
+                        if (eq > 0) payload = substr(t, eq + 1)
+                        else { j++; payload = dt[j] }
+                        break
+                    }
+                    out[++n] = toks[j]
+                    # --unset and --chdir take their argument in the next word.
+                    if (eq == 0 && (name == "--unset" || name == "--chdir")) { j++; out[++n] = toks[j] }
+                    continue
+                }
+                # A short option cluster. 0, i and v are flags; S, u, C and P
+                # take an argument, the rest of this word or the next one.
+                rest = substr(t, 2)
+                drop = 0
+                argnext = 0
+                while (rest != "") {
+                    ch = substr(rest, 1, 1)
+                    rest = substr(rest, 2)
+                    if (index("0iv", ch)) continue
+                    drop = (ch == "S")
+                    argnext = (rest == "")
+                    break
+                }
+                if (drop) {
+                    payload = rest
+                    if (argnext) { j++; payload = dt[j] }
+                    break
+                }
+                out[++n] = toks[j]
+                if (argnext) { j++; out[++n] = toks[j] }
+            }
+            if (j < stop) stop = j + 1
+            if (payload != "") {
+                nw = split(payload, w, /[ \t\n]+/)
+                for (j = 1; j <= nw; j++)
+                    if (w[j] != "") out[++n] = w[j]
+            }
+            k = stop - 1
+        }
+        split("", toks)
+        for (k = 1; k <= n; k++) toks[k] = out[k]
+        return n
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         segc = ml_segment(buf, segs)
+        flow_ml_kinds(buf, segc, kinds)
         for (si = 1; si <= segc; si++) {
-            m = shell_words(segs[si], stoks, 0, kinds, 1)
+            # ml_segment() ends a segment at every ampersand, the one of 2>&1,
+            # >&, &> and &>> included (kind R), so an operand behind such a
+            # redirection landed in a fragment whose command word is not rm
+            # (#1517). The fragment is the same simple command and is read
+            # with it. &> and &>> differ from > and >> only in the streams
+            # they redirect, so that ampersand is left out on the way.
+            seg = segs[si]
+            while (si < segc && kinds[si + 1] == "R") {
+                sep = ml_segsep[si]
+                seg = seg (substr(buf, sep + 1, 1) == ">" ? "" : substr(buf, sep, 1)) segs[++si]
+            }
+            m = shell_words(seg, stoks, 0, kinds, 1)
             m = rm_drop_redirs(stoks, m)
             n = cw_rm_body_words(stoks, m, rt)
+            n = rm_env_split(rt, n)
             c = cw_resolve(rt, n, 1)
             if (c < 0) c = rm_ambiguous_word(rt, n)
             if (c <= 0) continue
             # A substitution in executable position is treated like rm when
             # it carries a force or recursive flag (#72).
-            if (cw_base(cw_unq(rt[c])) != "rm" && rt[c] !~ /^(\$\(|\140)/) continue
+            if (!rm_is_word(rt[c]) && rt[c] !~ /^(\$\(|\140)/) continue
 
             has_rf = 0
             # A group close ends the operand list before any group redirection.
             # Quoted parentheses and substitution delimiters stay in their word.
-            for (last = c + 1; last <= n && rt[last] != ")"; last++)
-                if (rt[last] ~ /^-/ && rt[last] ~ /[rRfF]/) has_rf = 1
+            # Behind -- every word is an operand, a flag-shaped one included.
+            no_flags = 0
+            for (last = c + 1; last <= n && rt[last] != ")"; last++) {
+                if (rt[last] == "--") no_flags = 1
+                else if (!no_flags && rm_rf_flag(rt[last])) has_rf = 1
+            }
             if (!has_rf) continue
-            for (j = c + 1; j < last; j++)
+            # Operands are emitted as written. A word that is an option once
+            # decoded (S-rfS, "-rf") is not one; a word behind -- is.
+            no_flags = 0
+            for (j = c + 1; j < last; j++) {
+                if (rt[j] == "--") no_flags = 1
+                else if (!no_flags && substr(cw_decode(rt[j]), 1, 1) == "-") continue
                 if (rt[j] !~ /^-/) printf "%s%c", rt[j], 0
+            }
         }
     }'
 }
@@ -11385,6 +11969,47 @@ mask_scan_heredocs() {
 # =============================================================================
 _CMDWORD_AWK='
 function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
+# cw_decode(t) -- the word as bash hands it to the command (repo#1577). Quote
+# characters are removed; outside single quotes a backslash before a newline
+# goes with the newline and a backslash before another byte drops that
+# backslash; inside double quotes a backslash stays unless it precedes a
+# dollar, a backtick, a double quote, a backslash or a newline. So \rm, "r"m,
+# r\m and /bin/\rm all read rm, while the backslash in S\rmS is an ordinary
+# byte and names a command of its own (S stands for the single quote this
+# source cannot hold). The rm scan reads it to tell a flag and the rm word
+# after bash quote removal; the other scans keep cw_unq().
+function cw_decode(t,   out, n, i, c, nc, q, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    out = ""
+    n = length(t)
+    q = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(t, i, 1)
+        if (q == SQ) {
+            if (c == SQ) q = ""
+            else out = out c
+            continue
+        }
+        if (c == "\\") {
+            nc = (i < n) ? substr(t, i + 1, 1) : ""
+            if (nc == "\n") { i++; continue }
+            if (nc == "" || (q == DQ && nc != "$" && nc != BQ && nc != DQ && nc != "\\")) { out = out c; continue }
+            out = out nc
+            i++
+            continue
+        }
+        if (q == DQ) {
+            if (c == DQ) q = ""
+            else out = out c
+            continue
+        }
+        if (c == SQ || c == DQ) { q = c; continue }
+        out = out c
+    }
+    return out
+}
 function cw_assignment(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ }
 function cw_base(w,   k) {
     k = index(w, "/")
@@ -11547,7 +12172,12 @@ function cw_resolve_raw(toks, m, rm_scan, literal_placeholder,   j, t, b, nj, k,
         t = toks[j]
         if (t == "") { j++; continue }
         if (cw_assignment(t)) { j++; continue }
-        b = cw_base(words[j])
+        # The rm scan names a launcher after backslash removal too (repo#1577):
+        # bash runs sudo for \sudo, so its options are stepped over and the
+        # walk goes on to the command behind them. The backslash then makes the
+        # segment ambiguous all the same (cw_rm_unstable, below), so every
+        # word is still read as a candidate rm.
+        b = cw_base(rm_scan ? cw_decode(t) : words[j])
         if (cw_shell_opener(b)) {
             j++; continue
         }
@@ -11575,6 +12205,10 @@ function cw_resolve_raw(toks, m, rm_scan, literal_placeholder,   j, t, b, nj, k,
                 if (cw_rm_unstable(toks[k])) return -1
             return j
         }
+        # env takes NAME=value words before the command it runs. The shell
+        # does not read those, so a quoted one is an assignment once unquoted.
+        if (rm_scan && b == "env")
+            while (nj <= m && cw_assignment(words[nj])) nj++
         j = nj
     }
     return 0
@@ -15778,14 +16412,40 @@ expand_leading_tilde() {
 }
 
 # Cheap pre-check keeps awk off the hot path for the ~99% of commands that have
-# no recursive/force rm at all. The first alternative matches a literal `rm`
-# command word; the second admits a command-word *substitution* (#72) — a
-# closing `)` or backtick immediately followed by a recursive/force flag, as in
-# `$(which rm) -rf /` or `` `which rm` -rf / `` — so extract_rm_targets() is
-# invoked for that shape too. This gate is only an optimization: a false match
-# here is harmless because extract_rm_targets() emits a target only for a real
-# rm-flavored (substitution/rm command word + recursive-force flag) segment.
-if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-zA-Z]*[rf]'; then
+# no recursive/force rm at all. The scan runs once the command holds an rm word
+# — the bare word, with the quotes or the backslash bash strips from it or a
+# path in front (`"rm"`, `\rm`, `/bin/rm`) — and, behind it, a flag holding r,
+# R, f or F (#1517). The flag may sit anywhere after the command word: a
+# redirection can stand between the two (`rm 2> /dev/null -rf x`), it can
+# follow its operand (`rm x -rf`) and it can be long (`rm --recursive x`). A
+# second alternative admits a command-word *substitution* (#72) whose text
+# names no rm — a closing `)` or backtick immediately followed by a
+# recursive/force flag, as in `$(which ls) -rf /`. This gate is only an
+# optimization: a false match here is harmless because extract_rm_targets()
+# emits a target only for a real rm-flavored (substitution/rm command word +
+# recursive-force flag) segment. bash removes a backslash and the newline after
+# it before it reads the command, and the grep is line-based, so `rm \` +
+# newline + `-rf /opt/x` never reached the extractor at all (repo#1577). A
+# command with the pair is therefore grepped twice: as written, and with every
+# pair removed. The second spelling is a pre-filter only: a pair bash keeps (in
+# a comment, in single quotes, in a quoted heredoc body) can only cost a false
+# match, which the gate is allowed, and the first spelling is kept because a
+# removed pair can glue a word onto rm (`#note\` + newline + `rm -rf /opt/x`).
+# The extractor reads the command joined where bash joins it
+# (rm_join_continuations()), and only once the gate has matched, so a command
+# without the shape runs no awk.
+_RM_CONT=$'\\\n'
+_RM_SCAN="$COMMAND"
+if [[ "$_RM_SCAN" == *"$_RM_CONT"* ]]; then
+    _RM_GATE="$COMMAND"$'\n'"${_RM_SCAN//"$_RM_CONT"/}"
+else
+    _RM_GATE="$_RM_SCAN"
+fi
+if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])["'"'"'\\]*r["'"'"'\\]*m[^A-Za-z0-9_](-[^[:space:]]*[rRfF]|.*[^A-Za-z0-9_]-[^[:space:]]*[rRfF])'; then
+    _RM_JOINED="$COMMAND"
+    if [[ "$_RM_GATE" != "$COMMAND" ]]; then
+        _RM_JOINED=$(rm_join_continuations "$COMMAND") || _RM_JOINED="$COMMAND"
+    fi
     # Keep whitespace and glob characters within the operand the lexer found.
     while IFS= read -r -d '' target; do
         # Skip empty targets
@@ -16014,7 +16674,7 @@ if echo "$COMMAND" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]|[)`][[:space:]]+-[a-
                 fi
             fi
         fi
-    done < <(extract_rm_targets "$COMMAND")
+    done < <(extract_rm_targets "$_RM_JOINED")
 fi
 
 # =============================================================================
@@ -17948,6 +18608,30 @@ for pattern in "${ASK_PATTERNS[@]}"; do
         ask "Command requires confirmation: $COMMAND" "ask:$pattern"
     fi
 done
+# The same openers for the ask entries whose anchor is exactly
+# `(^|[;&|[:space:]])` (repo#1134): `(kubectl delete pod x)` and
+# `echo <(kubectl delete pod x)` are commands bash runs, and were allowed
+# while the bare command asks. See group_command_positions() and the
+# catastrophic-tier call site for what is listed; it is the SAME list, so the
+# walk has already run.
+if [[ -n "$COMMAND_GROUP_POSITIONS" ]]; then
+    # One grep over every anchored entry; the entry that matched is looked up
+    # only on a hit, which is the only path that needs it for the decision tag.
+    _ASK_GROUP_RES=""
+    for pattern in "${ASK_PATTERNS[@]}"; do
+        [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+        _ASK_GROUP_RES+="|(${pattern#"$_COMMAND_ANCHOR"})"
+    done
+    if [[ -n "$_ASK_GROUP_RES" ]] && \
+       printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qE "^(${_ASK_GROUP_RES#|})"; then
+        for pattern in "${ASK_PATTERNS[@]}"; do
+            [[ "$pattern" == "$_COMMAND_ANCHOR"* ]] || continue
+            if printf '%s\n' "$COMMAND_GROUP_POSITIONS" | grep -qE "^${pattern#"$_COMMAND_ANCHOR"}"; then
+                ask "Command requires confirmation: $COMMAND" "ask-group:$pattern"
+            fi
+        done
+    fi
+fi
 
 # Shell-word segmentation and unquoting shared by argument-aware ask checks
 # (gh_release_delete_ask, docker_rm_volumes_ask). Splits via qsplit() with
