@@ -142,6 +142,15 @@ reproduce the comparison.
 | Isolated-pulse estimate | 2.744553 | 1.480 |
 | Measured minus estimate | −1.101366 | −0.480 |
 
+For independent, equiprobable bits, `Request::statistical` reports a BER
+bathtub at the receiver threshold and a height, width and contour for
+each requested BER. It models Gaussian voltage noise, Gaussian sampling
+jitter and two equally likely bounded timing offsets. Both conditional
+error probabilities must meet the target for a phase to be open. The
+JSON report includes the voltage binning error bound and accepts a point
+cap per contour. The [statistical eye example](ibis-si/src/eye/statistical.rs)
+shows the Rust API and documents its timing and voltage resolution.
+
 ## Check an eye against a mask
 
 [`eye::mask`](ibis-si/src/eye/mask.rs) checks a waveform, pulse or equalized

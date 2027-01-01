@@ -1,10 +1,8 @@
-use std::ops::RangeInclusive;
-
 use serde::Serialize;
 
 use crate::link::{Crossing, MAX_BITS, MAX_SAMPLES};
 
-use super::{interpolate, mask, opening, phase_grid, validate_timing, Error, Width};
+use super::{interpolate, mask, phase_grid, validate_timing, Error, Grid, Width};
 use Error::Invalid;
 
 /// Fold a uniformly sampled receiver voltage by the bits that launched it.
@@ -124,7 +122,9 @@ impl WaveformRequest<'_> {
         } = fold;
         let boundary = |k: usize| (k as f64).mul_add(ui, delay);
         let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
-        let (best, width) = opening(&phases, self.step_s, self.threshold_v, |p| *p);
+        let (best, width) = fold.grid.voltage_opening(&phases, self.threshold_v, |p| {
+            (p.worst_one_v, p.worst_zero_v)
+        });
         let offsets = (first_bit + 1..=last_bit)
             .filter(|&k| self.bits[k] != self.bits[k - 1])
             .filter_map(|k| {
@@ -163,7 +163,7 @@ impl WaveformRequest<'_> {
         }
         let half = fold.ui / 2.0;
         let last = (self.samples.len() - 1) as f64;
-        let mut outer = mask::Outer::new(fold.grid.clone(), self.step_s, center_s);
+        let mut outer = mask::Outer::new(fold.grid.sample_offsets(), self.step_s, center_s);
         for k in fold.first_bit..=fold.last_bit {
             let centre = (k as f64 + 0.5).mul_add(fold.ui, fold.delay);
             // The trace of this bit bends only at its samples.
@@ -205,7 +205,7 @@ impl WaveformRequest<'_> {
         }
         let grid = phase_grid(self.ui_s, self.step_s)?;
         let ui = sample_units(self.ui_s, self.step_s);
-        let reach = *grid.end() as f64;
+        let reach = grid.reach as f64;
         let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
         let first_phase = centre(0) - reach;
         let last_phase = centre(self.bits.len().saturating_sub(1)) + reach;
@@ -249,10 +249,9 @@ impl WaveformRequest<'_> {
             last_bit,
             ..
         } = *fold;
-        let grid = fold.grid.clone();
         let centre = |k: usize| (k as f64 + 0.5).mul_add(ui, delay);
-        let mut phases = Vec::with_capacity(grid.clone().count());
-        for j in grid {
+        let mut phases = Vec::with_capacity(fold.grid.len());
+        for j in fold.grid.sample_offsets() {
             let offset = j as f64;
             let (mut worst_one_v, mut worst_zero_v) = (f64::INFINITY, f64::NEG_INFINITY);
             for k in first_bit..=last_bit {
@@ -300,7 +299,7 @@ impl WaveformRequest<'_> {
 struct Fold {
     delay: f64,
     ui: f64,
-    grid: RangeInclusive<i64>,
+    grid: Grid,
     first_bit: usize,
     last_bit: usize,
     ones: usize,

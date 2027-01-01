@@ -201,7 +201,7 @@ fn equal_height_and_width_ties_choose_the_earlier_phase() {
 
 #[test]
 fn superposed_pattern_envelopes_equal_or_bound_peak_distortion() {
-    use ibis_si::eye::Request;
+    use ibis_si::eye::{statistical::Options, Request};
     use ibis_si::pattern::{Polynomial, Prbs};
 
     // Four samples/UI. The peak is at 6, so phases 4..=8 can see only
@@ -276,4 +276,25 @@ fn superposed_pattern_envelopes_equal_or_bound_peak_distortion() {
     assert_eq!(all.best, worst.best);
     assert_eq!(all.width, worst.width);
     assert!(all.width.width_s > 0.);
+
+    // Each of the 16 four-bit contexts is more likely than this BER.
+    // With no noise or jitter, the contour must trace the measured extrema.
+    let report = pulse
+        .statistical(&Options {
+            bers: &[1e-6],
+            bin_width_v: 1.0 / 64.0,
+            noise_sigma_v: 0.0,
+            random_jitter_sigma_s: 0.0,
+            deterministic_jitter_s: 0.0,
+            max_contour_points: 2 * all.phases.len(),
+        })
+        .unwrap();
+    let eye = &report.eyes[0];
+    assert_eq!((eye.best, eye.width), (all.best, all.width));
+    assert_eq!(eye.contour.len(), all.phases.len());
+    for (slice, phase) in eye.contour.iter().zip(&all.phases) {
+        assert_eq!(slice.offset_s, phase.offset_s);
+        assert!((slice.one_v - phase.worst_one_v).abs() < TOL_V);
+        assert!((slice.zero_v - phase.worst_zero_v).abs() < TOL_V);
+    }
 }

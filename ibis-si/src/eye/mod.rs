@@ -1,5 +1,6 @@
 //! Eye openings of a two-level link. [`WaveformRequest`] folds a recorded
-//! pattern. [`Request`] estimates the worst case by pulse superposition.
+//! pattern. [`Request`] computes worst-case and [statistical] openings on
+//! the same pulse-response phase grid.
 //!
 //! The pulse analysis is implemented from B. Casper, M. Haycock and R. Mooney, "An accurate and
 //! efficient analysis method for multi-Gb/s chip-to-chip signaling schemes",
@@ -91,6 +92,8 @@
 
 pub mod mask;
 mod measured;
+pub mod statistical;
+
 pub use measured::{CrossingSpread, MeasuredPhase, MeasuredReport, WaveformRequest};
 
 use std::{fmt, ops::RangeInclusive};
@@ -208,6 +211,8 @@ impl std::error::Error for Error {}
 struct Pulse<'a> {
     samples: &'a [f64],
     step_s: f64,
+    /// Reference sample for the phase window.
+    main: i64,
     /// Time of the last sample.
     t_max: f64,
 }
@@ -222,19 +227,20 @@ impl Pulse<'_> {
     }
 
     /// Index of the main-cursor sample.
-    fn main_sample(&self) -> usize {
+    fn main_sample(samples: &[f64]) -> i64 {
         let mut first = 0;
-        for (i, &s) in self.samples.iter().enumerate() {
-            if s > self.samples[first] {
+        for (i, &s) in samples.iter().enumerate() {
+            if s > samples[first] {
                 first = i;
             }
         }
-        let peak = self.samples[first];
-        let run = self.samples[first..]
-            .iter()
-            .take_while(|&&s| s == peak)
-            .count();
-        first + run / 2
+        let peak = samples[first];
+        let run = samples[first..].iter().take_while(|&&s| s == peak).count();
+        (first + run / 2) as i64
+    }
+
+    fn time_at(&self, sample_offset: i64) -> f64 {
+        (self.main + sample_offset) as f64 * self.step_s
     }
 
     /// Calls `read` with every cursor index `k` and its value at `phase`.
@@ -254,75 +260,105 @@ impl Pulse<'_> {
     }
 }
 
-impl Request<'_> {
-    /// Worst-case eye over the phase window. See the module documentation.
-    pub fn analyse(&self) -> Result<Report, Error> {
-        self.analyse_with(&[])
+/// Sampling offsets relative to the pulse peak or the aligned bit centre.
+struct Grid {
+    reach: i64,
+    step: f64,
+}
+
+impl Grid {
+    fn len(&self) -> usize {
+        (2 * self.reach + 1) as usize
     }
 
-    /// [`Self::analyse`] with decision feedback: cursor `k` in
-    /// `1..=feedback.len()` reads `p_k - feedback[k - 1]` at every phase.
-    pub(crate) fn analyse_with(&self, feedback: &[f64]) -> Result<Report, Error> {
-        let pulse = self.pulse()?;
-        let reduce = |k, p| reduce(feedback, k, p);
+    fn sample_offsets(&self) -> RangeInclusive<i64> {
+        -self.reach..=self.reach
+    }
 
-        let main = pulse.main_sample();
-        let grid = phase_grid(self.ui_s, self.step_s)?;
-        let first = *grid.start();
-        let step = pulse.step_s;
-        let mut phases = Vec::with_capacity(grid.clone().count());
-        for j in grid {
-            let time = (main as i64 + j) as f64 * step;
-            if !time.is_finite() {
-                return Err(Invalid("the phase window must have finite times"));
+    fn offset(&self, i: usize) -> f64 {
+        (i as i64 - self.reach) as f64 * self.step
+    }
+
+    fn voltage_opening<T>(
+        &self,
+        phases: &[T],
+        threshold_v: f64,
+        rails: impl Fn(&T) -> (f64, f64),
+    ) -> (usize, Width) {
+        let best = self.best(phases.iter().map(&rails).map(|(one, zero)| one - zero));
+        let width = self.width(
+            threshold_v,
+            phases
+                .iter()
+                .map(rails)
+                .map(|(one, zero)| one > threshold_v && threshold_v > zero),
+        );
+        (best, width)
+    }
+
+    fn best(&self, heights: impl Iterator<Item = f64>) -> usize {
+        heights
+            .enumerate()
+            .max_by(|(i, a), (j, b)| {
+                a.total_cmp(b)
+                    .then_with(|| self.offset(*j).abs().total_cmp(&self.offset(*i).abs()))
+                    .then_with(|| j.cmp(i))
+            })
+            .unwrap()
+            .0
+    }
+
+    fn width(&self, threshold_v: f64, open: impl Iterator<Item = bool>) -> Width {
+        let mut widest = None;
+        let mut start = None;
+        for (i, open) in open.chain([false]).enumerate() {
+            if open {
+                start.get_or_insert(i);
+            } else if let Some(s) = start.take() {
+                widest = wider(widest, (s, i - 1));
             }
-            phases.push(self.phase(&pulse, feedback, time, j as f64 * step)?);
         }
+        Width {
+            threshold_v,
+            width_s: widest.map_or(0.0, |(s, e)| (e - s) as f64 * self.step),
+            open: widest.map(|(s, e)| (self.offset(s), self.offset(e))),
+        }
+    }
+}
 
-        let (best, width) = opening(&phases, step, self.threshold_v, |p| MeasuredPhase {
-            offset_s: p.offset_s,
-            worst_one_v: p.worst_one_v,
-            worst_zero_v: p.worst_zero_v,
-            height_v: p.height_v,
-        });
-
-        let best_time = (main as i64 + best as i64 + first) as f64 * step;
-        let mut one_bits = Vec::new();
-        let mut zero_bits = Vec::new();
-        pulse.cursors(best_time, self.ui_s, |k, p| {
-            let p = reduce(k, p);
-            if k == 0 || p < 0.0 {
-                one_bits.push(k);
-            } else if p > 0.0 {
-                zero_bits.push(k);
-            }
-        })?;
-
-        Ok(Report {
-            peak_time_s: main as f64 * step,
-            phases,
-            best,
-            width,
-            worst_one: Pattern { bits: one_bits },
-            worst_zero: Pattern { bits: zero_bits },
-        })
+impl Request<'_> {
+    fn prepare(&self) -> Result<(Pulse<'_>, Grid), Error> {
+        let pulse = self.pulse()?;
+        let grid = phase_grid(self.ui_s, self.step_s)?;
+        if !pulse.time_at(grid.reach).is_finite() {
+            return Err(Invalid("the phase window must have finite times"));
+        }
+        Ok((pulse, grid))
     }
 
-    /// The worst case of the pulse read at `time`.
+    /// The worst case at `time`, with the `feedback` taps of
+    /// [`Self::analyse_with`] applied. `side_cursor` sees every nonzero one.
     fn phase(
         &self,
         pulse: &Pulse<'_>,
-        feedback: &[f64],
         time: f64,
         offset_s: f64,
+        feedback: &[f64],
+        mut side_cursor: impl FnMut(f64),
     ) -> Result<Phase, Error> {
         let swing = self.high_v - self.low_v;
         let (mut cursor, mut negative, mut positive) = (0.0, 0.0, 0.0);
-        pulse.cursors(time, self.ui_s, |k, p| match reduce(feedback, k, p) {
-            p if k == 0 => cursor = p,
-            p if p < 0.0 => negative -= p,
-            p if p > 0.0 => positive += p,
-            _ => {}
+        pulse.cursors(time, self.ui_s, |k, p| {
+            let p = reduce(feedback, k, p);
+            if k != 0 && p != 0.0 {
+                side_cursor(p);
+            }
+            match k {
+                0 => cursor = p,
+                _ if p < 0.0 => negative -= p,
+                _ if p > 0.0 => positive += p,
+                _ => {}
+            }
         })?;
         let cursor_v = swing * cursor;
         let worst_one_v = self.low_v + swing * (cursor - negative);
@@ -345,6 +381,47 @@ impl Request<'_> {
         })
     }
 
+    /// Worst-case eye over the phase window. See the module documentation.
+    pub fn analyse(&self) -> Result<Report, Error> {
+        self.analyse_with(&[])
+    }
+
+    /// [`Self::analyse`] with decision feedback: cursor `k` in
+    /// `1..=feedback.len()` reads `p_k - feedback[k - 1]` at every phase.
+    pub(crate) fn analyse_with(&self, feedback: &[f64]) -> Result<Report, Error> {
+        let (pulse, grid) = self.prepare()?;
+        let phases: Vec<_> = grid
+            .sample_offsets()
+            .map(|j| {
+                let offset_s = j as f64 * grid.step;
+                self.phase(&pulse, pulse.time_at(j), offset_s, feedback, |_| {})
+            })
+            .collect::<Result<_, _>>()?;
+        let (best, width) = grid.voltage_opening(&phases, self.threshold_v, |p| {
+            (p.worst_one_v, p.worst_zero_v)
+        });
+        let best_time = pulse.time_at(best as i64 - grid.reach);
+        let mut one_bits = Vec::new();
+        let mut zero_bits = Vec::new();
+        pulse.cursors(best_time, self.ui_s, |k, p| {
+            let p = reduce(feedback, k, p);
+            if k == 0 || p < 0.0 {
+                one_bits.push(k);
+            } else if p > 0.0 {
+                zero_bits.push(k);
+            }
+        })?;
+
+        Ok(Report {
+            peak_time_s: pulse.time_at(0),
+            phases,
+            best,
+            width,
+            worst_one: Pattern { bits: one_bits },
+            worst_zero: Pattern { bits: zero_bits },
+        })
+    }
+
     /// The inner and outer envelopes of every pattern over one UI centred
     /// `center_s` after the main-cursor sample, for a [`mask`] check. Phases
     /// are at offsets `center_s + j * step_s` for the `j` of
@@ -362,14 +439,13 @@ impl Request<'_> {
         let pulse = self.pulse()?;
         mask::check_center(center_s, self.ui_s)?;
         let grid = phase_grid(self.ui_s, self.step_s)?;
-        let main = pulse.main_sample();
         let step = pulse.step_s;
-        let origin = |j: i64| (main as i64 + j) as f64 * step + center_s;
+        let origin = |j| pulse.time_at(j) + center_s;
 
-        let mut inner = Vec::with_capacity(grid.clone().count());
-        for j in grid.clone() {
+        let mut inner = Vec::with_capacity(grid.len());
+        for j in grid.sample_offsets() {
             let offset = j as f64 * step + center_s;
-            let phase = self.phase(&pulse, feedback, origin(j), offset)?;
+            let phase = self.phase(&pulse, origin(j), offset, feedback, |_| {})?;
             inner.push(MeasuredPhase::from(&phase));
         }
 
@@ -377,13 +453,17 @@ impl Request<'_> {
         // every such offset into one UI, in sample units from the centre.
         let ui = self.ui_s / step;
         let half = ui / 2.0;
-        let shift = main as f64 + center_s / step;
+        let shift = pulse.main as f64 + center_s / step;
         let mut breaks: Vec<f64> = (0..self.samples.len())
             .map(|i| {
                 let r = i as f64 - shift;
                 mask::snap(r - (r / ui).round() * ui)
             })
-            .chain(grid.clone().map(|j| j as f64).filter(|j| j.abs() < half))
+            .chain(
+                grid.sample_offsets()
+                    .map(|j| j as f64)
+                    .filter(|j| j.abs() < half),
+            )
             .chain([-half, half])
             .collect();
         breaks.sort_by(f64::total_cmp);
@@ -394,7 +474,7 @@ impl Request<'_> {
         }
 
         let swing = self.high_v - self.low_v;
-        let mut outer = mask::Outer::new(grid, step, center_s);
+        let mut outer = mask::Outer::new(grid.sample_offsets(), step, center_s);
         for u in breaks {
             let (mut negative, mut positive) = (0.0, 0.0);
             pulse.cursors(origin(0) + u * step, self.ui_s, |k, p| {
@@ -419,7 +499,7 @@ impl Request<'_> {
     pub(crate) fn post_cursors(&self, count: usize) -> Result<Vec<f64>, Error> {
         let pulse = self.pulse()?;
         let mut cursors = vec![0.0; count];
-        let time = pulse.main_sample() as f64 * pulse.step_s;
+        let time = pulse.time_at(0);
         pulse.cursors(time, self.ui_s, |k, p| {
             if k >= 1 && (k as usize) <= count {
                 cursors[k as usize - 1] = p;
@@ -448,6 +528,7 @@ impl Request<'_> {
         let pulse = Pulse {
             samples: self.samples,
             step_s: self.step_s,
+            main: Pulse::main_sample(self.samples),
             t_max: (n - 1) as f64 * self.step_s,
         };
         if !pulse.t_max.is_finite() {
@@ -490,7 +571,7 @@ fn interpolate(samples: &[f64], pos: f64) -> f64 {
 }
 
 /// Phase indices on either side of the reference, just reaching half a UI.
-fn phase_grid(ui_s: f64, step_s: f64) -> Result<RangeInclusive<i64>, Error> {
+fn phase_grid(ui_s: f64, step_s: f64) -> Result<Grid, Error> {
     let half = ui_s / 2.0;
     let estimate = (half / step_s).ceil();
     if !estimate.is_finite() || estimate > (MAX_PHASES / 2) as f64 {
@@ -506,54 +587,10 @@ fn phase_grid(ui_s: f64, step_s: f64) -> Result<RangeInclusive<i64>, Error> {
     if 2 * a + 1 > MAX_PHASES {
         return Err(Error::PhaseLimit);
     }
-    Ok(-(a as i64)..=a as i64)
-}
-
-/// Both analyses rank the same voltage envelopes and measure width on the grid.
-fn opening<T>(
-    phases: &[T],
-    step: f64,
-    threshold_v: f64,
-    levels: impl Fn(&T) -> MeasuredPhase,
-) -> (usize, Width) {
-    let best = phases
-        .iter()
-        .map(&levels)
-        .enumerate()
-        .max_by(|(i, a), (j, b)| {
-            a.height_v
-                .total_cmp(&b.height_v)
-                .then_with(|| b.offset_s.abs().total_cmp(&a.offset_s.abs()))
-                .then_with(|| j.cmp(i))
-        })
-        .map_or(0, |(i, _)| i);
-
-    let mut widest: Option<(usize, usize)> = None;
-    let mut start: Option<usize> = None;
-    for (i, p) in phases.iter().map(&levels).enumerate() {
-        if p.worst_one_v > threshold_v && threshold_v > p.worst_zero_v {
-            start.get_or_insert(i);
-        } else if let Some(s) = start.take() {
-            widest = wider(widest, (s, i - 1));
-        }
-    }
-    if let Some(s) = start {
-        widest = wider(widest, (s, phases.len() - 1));
-    }
-    let width = match widest {
-        Some((s, e)) => Width {
-            threshold_v,
-            width_s: (e - s) as f64 * step,
-            open: Some((levels(&phases[s]).offset_s, levels(&phases[e]).offset_s)),
-        },
-        None => Width {
-            threshold_v,
-            width_s: 0.0,
-            open: None,
-        },
-    };
-
-    (best, width)
+    Ok(Grid {
+        reach: a as i64,
+        step: step_s,
+    })
 }
 
 /// The longer of two runs of phases, the first on a tie.
