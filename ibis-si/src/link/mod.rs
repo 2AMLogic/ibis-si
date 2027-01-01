@@ -1003,7 +1003,7 @@ pub struct LineFit {
 }
 
 /// What a receiver's die voltage did over the run.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ReceiverReport {
     pub overshoot: Overshoot,
     /// The maximum absolute value of the sum of the ground and power clamp currents.
@@ -1016,14 +1016,14 @@ pub struct ReceiverReport {
 
 /// How far the die voltage went beyond each rail, in volts, zero when it
 /// did not.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Overshoot {
     pub above_high_rail: f64,
     pub below_low_rail: f64,
 }
 
 /// The times at which the die voltage crossed one threshold.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Crossings {
     pub threshold_v: f64,
     /// How many crossings the run had.
@@ -1034,7 +1034,7 @@ pub struct Crossings {
     pub times_s: Vec<Crossing>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Crossing {
     /// Between the samples `k − 1` and `k`, at `(k − ½ + f) · step_s`.
     pub time_s: f64,

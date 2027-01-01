@@ -530,6 +530,10 @@ pub struct Component<'a> {
     /// the reader does not read, which §7.2 ranks above every other form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interconnect: Option<Located<&'a str>>,
+    /// The line of a `[Circuit Call]`, which connects pins to an
+    /// `[External Circuit]` the reader does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_call: Option<usize>,
     #[serde(serialize_with = "preview")]
     pub pins: Vec<Pin<'a>>,
     /// The `[Diff Pin]` pairs in file order, empty without the keyword.
@@ -971,6 +975,17 @@ pub struct ModelSection<'a> {
     pub rising: Vec<WaveformSection>,
     #[serde(serialize_with = "preview")]
     pub falling: Vec<WaveformSection>,
+    /// The first keyword under this `[Model]` that replaces or adds to its
+    /// electrical behaviour and that the reader does not read: `[External
+    /// Model]`, `[Driver Schedule]`, `[Rgnd]`,
+    /// `[Rpower]`, `[Rac]` or `[Cac]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_behaviour: Option<&'a str>,
+    /// The `[Model Spec]` or `[Receiver Thresholds]` keyword under this
+    /// `[Model]` that states receiver thresholds. The reader keeps the
+    /// section as text, so `vinl` and `vinh` do not reflect it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_thresholds: Option<&'a str>,
     /// The `[Add Submodel]` rows in file order.
     #[serde(serialize_with = "preview")]
     pub submodels: Vec<AddedSubmodelRow<'a>>,

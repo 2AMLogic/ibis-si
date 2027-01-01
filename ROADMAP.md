@@ -8,8 +8,10 @@ the live queue is the issue tracker.
 
 ## Where it stands
 
-The CLI inspects IBIS file structure and reports line-numbered diagnostics.
-The library checks in-memory buffer tables, derives the switching
+The CLI inspects IBIS file structure and reports line-numbered diagnostics,
+and runs an IBIS driver through a link into IBIS receivers from a JSON
+request with `simulate`. The library checks in-memory buffer tables,
+derives the switching
 coefficients of an edge from its V-T waveforms, replays the edge into a
 load or through a link of ideal or lossy lines from its DC operating
 point, drives a link with a bit pattern of both edges, simulates links

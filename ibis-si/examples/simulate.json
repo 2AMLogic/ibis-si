@@ -1,0 +1,16 @@
+{
+  "files": ["link.ibs"],
+  "driver": {
+    "component": "Port", "pin": "A", "corner": "typ", "node": "tx",
+    "pattern": {"ui_s": 2e-9, "prbs": {"polynomial": "prbs7", "seed": 1, "length": 16}}
+  },
+  "receivers": [
+    {"component": "Port", "pin": "A", "corner": "typ", "node": "rx"}
+  ],
+  "netlist": {
+    "step_s": 10e-12, "samples": 3400,
+    "nodes": [{"name": "tx"}, {"name": "rx"}],
+    "lines": [{"from": "tx", "to": "rx", "z_ohm": 50, "delay_s": 1e-9}]
+  },
+  "waveform_file": "waveform.json"
+}

@@ -1255,6 +1255,8 @@ fn cases() -> Vec<Case> {
             .filter(|path| path.extension() == Some(OsStr::new("ibs")))
             .collect();
     paths.sort();
+    // The README's simulate example.
+    paths.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/link.ibs"));
     for path in paths {
         cases.push(Case {
             name: path.file_name().unwrap().to_str().unwrap().to_owned(),

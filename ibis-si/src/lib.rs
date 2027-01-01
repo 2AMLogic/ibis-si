@@ -16,7 +16,9 @@
 //! from a pulse response, and the [`equalize`] module applies transmit and
 //! receive equalization to a pulse response and searches settings for the best
 //! eye. [`eye::mask`] checks an eye against a mask, including the USB 2.0
-//! high-speed templates.
+//! high-speed templates. The [`request`] module runs one link from a JSON
+//! request that names the `.ibs` files, the driver, the receivers and the
+//! netlist, as the `simulate` command reads it.
 
 pub mod buffer;
 pub mod check;
@@ -26,3 +28,4 @@ pub mod link;
 pub mod model;
 pub mod parse;
 pub mod pattern;
+pub mod request;

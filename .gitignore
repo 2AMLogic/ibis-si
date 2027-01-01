@@ -117,3 +117,6 @@ __pycache__/
 
 # Repo Skills Codex-side machine-local install metadata (never committed)
 .agents/skills/repo/.install-local.json
+
+# The waveform of the committed simulate example
+ibis-si/examples/waveform.json
